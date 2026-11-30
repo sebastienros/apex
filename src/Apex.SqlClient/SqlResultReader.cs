@@ -37,3 +37,12 @@ internal interface ISqlRecordsAffectedReader
 {
     int RecordsAffected { get; }
 }
+
+/// <summary>
+/// Exposes the underlying native reader of a lease/pool wrapper so adapters can read
+/// fields and rows directly without paying a wrapper interface hop per cell.
+/// </summary>
+internal interface ISqlDelegatedRowReader
+{
+    ISqlRowReader InnerReader { get; }
+}

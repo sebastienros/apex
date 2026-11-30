@@ -1,4 +1,5 @@
 using System.IO.Hashing;
+using System.Runtime.CompilerServices;
 using Apex.SqlClient;
 using Apex.SqlClient.Internal;
 
@@ -9,10 +10,13 @@ internal sealed class TdsResultShape
 {
     internal static readonly TdsResultShape Empty = new([]);
 
+    private MsSqlRowDecoder? _cachedDecoder;
+    private SqlRowContext? _cachedContext;
+
     internal TdsResultShape(TdsColumn[] columns)
     {
         Columns = columns;
-        var sqlColumns = new SqlColumn[columns.Length];
+        var sqlColumns = columns.Length == 0 ? [] : new SqlColumn[columns.Length];
         for (var i = 0; i < columns.Length; i++)
         {
             sqlColumns[i] = columns[i].Column;
@@ -27,28 +31,38 @@ internal sealed class TdsResultShape
     internal SqlColumn[] SqlColumns { get; }
 
     internal SqlColumnOrdinalMap Ordinals { get; }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal SqlRowContext GetContext(MsSqlRowDecoder decoder)
+    {
+        if (ReferenceEquals(_cachedDecoder, decoder) && _cachedContext is { } cached)
+        {
+            return cached;
+        }
+
+        SqlRowContext context = new(SqlColumns, Ordinals, decoder);
+        if (_cachedDecoder is null)
+        {
+            _cachedContext = context;
+            _cachedDecoder = decoder;
+        }
+
+        return context;
+    }
 }
 
 /// <summary>
 /// Remembers the column metadata of recent result sets on one connection, keyed by the raw bytes
-/// of their COLMETADATA token. Repeated executions of a statement then reuse the parsed columns,
-/// their names, the <see cref="SqlColumn"/> array and the ordinal map instead of decoding them for
-/// every result.
+/// of their COLMETADATA token. Uses 32 sets x 2 ways (64 slots) to avoid direct-mapped thrashing.
 /// </summary>
-/// <remarks>
-/// Identical metadata bytes always parse to identical columns, so a hit can never change what a
-/// result reports. Shapes are immutable, which is what makes sharing them between result sets
-/// (including buffered results read on other threads) safe. Results of the same shape share one
-/// <see cref="TdsResultShape"/>, so result boundaries must never be detected by comparing column
-/// lists; readers count results instead. The cache is owned by one connection and used only by
-/// its receive path, which runs one command at a time, so it needs no locking.
-/// </remarks>
 internal sealed class TdsResultShapeCache
 {
-    private const int SlotCount = 16;
+    private const int SetCount = 32;
+    private const int SetMask = SetCount - 1;
     internal const int MaximumCachedKeyLength = 16 * 1024;
     private const int RetainedScratchLimit = 64 * 1024;
-    private readonly Shape?[] _shapes = new Shape?[SlotCount];
+    private readonly Shape?[] _shapes = new Shape?[SetCount * 2];
+    private readonly byte[] _victimWay = new byte[SetCount];
     private byte[] _scratch = [];
 
     /// <summary>
@@ -58,18 +72,30 @@ internal sealed class TdsResultShapeCache
     internal TdsResultShape GetOrAdd(ReadOnlySpan<byte> metadata)
     {
         var hash = XxHash3.HashToUInt64(metadata);
-        var slot = (int)(hash & (SlotCount - 1));
-        var cached = _shapes[slot];
-        if (cached is not null && cached.Hash == hash && metadata.SequenceEqual(cached.Key))
+        var setIndex = (int)hash & SetMask;
+        var slot0 = setIndex << 1;
+
+        var cached0 = _shapes[slot0];
+        if (cached0 is not null && cached0.Hash == hash && metadata.SequenceEqual(cached0.Key))
         {
-            return cached.Result;
+            _victimWay[setIndex] = 1;
+            return cached0.Result;
+        }
+
+        var cached1 = _shapes[slot0 + 1];
+        if (cached1 is not null && cached1.Hash == hash && metadata.SequenceEqual(cached1.Key))
+        {
+            _victimWay[setIndex] = 0;
+            return cached1.Result;
         }
 
         var result = Parse(metadata);
         // Only a shape that will be cached needs its own copy of the key.
         if (metadata.Length <= MaximumCachedKeyLength)
         {
-            _shapes[slot] = new Shape(hash, metadata.ToArray(), result);
+            int targetWay = cached0 is null ? 0 : cached1 is null ? 1 : _victimWay[setIndex];
+            _shapes[slot0 + targetWay] = new Shape(hash, metadata.ToArray(), result);
+            _victimWay[setIndex] = (byte)(1 - targetWay);
         }
 
         return result;
@@ -89,10 +115,6 @@ internal sealed class TdsResultShapeCache
         return columns.Length == 0 ? TdsResultShape.Empty : new TdsResultShape(columns);
     }
 
-    /// <summary>
-    /// Returns a reusable buffer of at least <paramref name="length"/> bytes that keeps its first
-    /// <paramref name="preserve"/> bytes, for collecting a token that spans packets.
-    /// </summary>
     internal byte[] GetScratch(int length, int preserve)
     {
         if (_scratch.Length < length)
@@ -105,7 +127,6 @@ internal sealed class TdsResultShapeCache
         return _scratch;
     }
 
-    /// <summary>Drops a scratch buffer that grew past the retained limit.</summary>
     internal void TrimScratch()
     {
         if (_scratch.Length > RetainedScratchLimit)

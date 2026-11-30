@@ -221,13 +221,14 @@ class Apex.MySqlClient.MySqlException : Apex.SqlClient.SqlClientException, Syste
   Property: Boolean IsInterrupted
   Property: Int32 ErrorNumber
   Property: System.String SqlState
-class Apex.MySqlClient.MySqlPool : Apex.SqlClient.ISqlClient, Apex.SqlClient.ISqlPool, System.IAsyncDisposable
+class Apex.MySqlClient.MySqlPool : Apex.SqlClient.ISqlClient, Apex.SqlClient.ISqlPool, Apex.SqlClient.ISqlResultReaderConnection, System.IAsyncDisposable
   Method: Apex.MySqlClient.MySqlPool Create(Apex.MySqlClient.MySqlConnectOptions, Apex.SqlClient.SqlPoolOptions)
   Method: Apex.MySqlClient.MySqlPool Create(System.String, Apex.SqlClient.SqlPoolOptions)
   Method: Int32 get_Size()
   Method: System.Collections.Generic.IAsyncEnumerable`1[Apex.SqlClient.SqlRow] StreamAsync(System.String, Apex.SqlClient.SqlParameters, Int32, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask DisposeAsync()
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.ISqlConnection] GetConnectionAsync(System.Threading.CancellationToken)
+  Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.ISqlRowReader] ExecuteReaderAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlCommandResult] ExecuteAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlCommandResult] ExecuteAsync(System.String, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlRowSet] QueryAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)

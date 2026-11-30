@@ -130,21 +130,12 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
         CancellationToken cancellationToken = default) =>
       GetConnection().ExecuteAsync(sql, parameters, cancellationToken);
 
-    public async IAsyncEnumerable<SqlRow> StreamAsync(
+    public IAsyncEnumerable<SqlRow> StreamAsync(
         string sql,
         SqlParameters parameters = default,
         int fetchSize = 50,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        await foreach (var row in GetConnection().StreamAsync(
-                           sql,
-                           parameters,
-                           fetchSize,
-                           cancellationToken).ConfigureAwait(false))
-        {
-            yield return row;
-        }
-    }
+        CancellationToken cancellationToken = default) =>
+      GetConnection().StreamAsync(sql, parameters, fetchSize, cancellationToken);
 
     public async ValueTask<ISqlPreparedStatement> PrepareAsync(
         string sql,

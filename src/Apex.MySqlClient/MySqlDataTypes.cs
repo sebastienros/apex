@@ -108,7 +108,6 @@ public sealed record MySqlColumnMetadata(
     /// </summary>
     public static MySqlColumnMetadata FromColumn(SqlColumn column)
     {
-        ArgumentNullException.ThrowIfNull(column);
         return new MySqlColumnMetadata(
           column.Name,
           column.Name,

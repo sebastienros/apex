@@ -14,12 +14,32 @@ namespace Apex.MySqlClient;
 public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderConnection
 {
     private static readonly Encoding s_utf8 = new UTF8Encoding(false, true);
+    private static readonly Func<MySqlConnection, CancellationToken, ValueTask> s_sendPing =
+        static (conn, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            conn._writer.WriteCommand(MySqlCommand.Ping);
+            return conn._writer.FlushAsync(CancellationToken.None);
+        };
+    private static readonly Func<MySqlConnection, CancellationToken, ValueTask<bool>> s_receivePing =
+        static (conn, _) => conn.ReceivePingAsync();
+    private static readonly Func<MySqlConnection, CancellationToken, ValueTask> s_sendReset =
+        static (conn, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            conn._writer.WriteCommand(MySqlCommand.ResetConnection);
+            return conn._writer.FlushAsync(CancellationToken.None);
+        };
+    private static readonly Func<MySqlConnection, CancellationToken, ValueTask<bool>> s_receiveReset =
+        static (conn, _) => conn.ReceiveResetAsync();
+
     private readonly MySqlConnectOptions _options;
     private readonly Socket _socket;
     private readonly Stream _stream;
     private readonly MySqlPacketReader _reader;
     private readonly MySqlPacketWriter _writer;
     private readonly MySqlPayloadWriter _payload = new();
+    private readonly SqlRowPageCollectionBuilder _rowBuilder = new(null!, retainScratchOnReset: true);
     private readonly Utf8StringCache _strings;
     private readonly BoundedOrderedCommandScheduler _scheduler;
     private readonly object _statementCacheGate = new();
@@ -58,8 +78,8 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
         _scheduler = new BoundedOrderedCommandScheduler(
           options.PipeliningLimit,
           (int)Math.Max(16, Math.Min(4096, (long)options.PipeliningLimit * 4)),
-                    IsFatalConnectionError,
-          FlushSchedulerBatchAsync,
+          IsFatalConnectionError,
+          _writer.FlushAsync,
           abortTransport: socket.Dispose);
         _statementCache = options.CachePreparedStatements && options.PreparedStatementCacheSize > 0
           ? new LruCache<string, MySqlStatement>(options.PreparedStatementCacheSize, StringComparer.Ordinal)
@@ -77,11 +97,6 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
 
     /// <summary>Gets the server side identifier of this session, used by <c>KILL QUERY</c>.</summary>
     public uint ConnectionId => _connectionId;
-
-    private async ValueTask FlushSchedulerBatchAsync(CancellationToken cancellationToken)
-    {
-        await _writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
 
     /// <summary>Gets the session status flags reported by the most recent command.</summary>
     public MySqlServerStatus ServerStatus => _status;
@@ -111,57 +126,41 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
     internal bool DeprecateEof => (_capabilities & MySqlCapabilities.DeprecateEof) != 0;
 
     /// <inheritdoc />
-    public async ValueTask<SqlRowSet> QueryAsync(
+    public ValueTask<SqlRowSet> QueryAsync(
         string sql,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        var result = await ExecuteQueryCoreAsync(
-          sql,
-          default,
-          cancellationToken).ConfigureAwait(false);
-        return result.Rows;
+        return ExecuteQueryRowsCoreAsync(sql, default, cancellationToken);
     }
 
     /// <inheritdoc />
-    public async ValueTask<SqlRowSet> QueryAsync(
+    public ValueTask<SqlRowSet> QueryAsync(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        var result = await ExecuteQueryCoreAsync(
-          sql,
-          parameters,
-          cancellationToken).ConfigureAwait(false);
-        return result.Rows;
+        return ExecuteQueryRowsCoreAsync(sql, parameters, cancellationToken);
     }
 
     /// <inheritdoc />
-    public async ValueTask<SqlCommandResult> ExecuteAsync(
+    public ValueTask<SqlCommandResult> ExecuteAsync(
         string sql,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        var result = await ExecuteQueryCoreAsync(
-          sql,
-          default,
-          cancellationToken).ConfigureAwait(false);
-        return result.ToCommandResult();
+        return ExecuteNonQueryCoreAsync(sql, default, cancellationToken);
     }
 
     /// <inheritdoc />
-    public async ValueTask<SqlCommandResult> ExecuteAsync(
+    public ValueTask<SqlCommandResult> ExecuteAsync(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        var result = await ExecuteQueryCoreAsync(
-          sql,
-          parameters,
-          cancellationToken).ConfigureAwait(false);
-        return result.ToCommandResult();
+        return ExecuteNonQueryCoreAsync(sql, parameters, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -170,36 +169,18 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
     /// as they arrive and the reader applies backpressure to the connection. The fetch size is
     /// validated but does not change how much the server sends ahead.
     /// </remarks>
-    public async IAsyncEnumerable<SqlRow> StreamAsync(
+    public IAsyncEnumerable<SqlRow> StreamAsync(
         string sql,
         SqlParameters parameters = default,
         int fetchSize = 50,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fetchSize);
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (parameters.Count == 0)
-        {
-            await foreach (var row in StreamTextRowsAsync(
-                             sql,
-                             fetchSize,
-                             cancellationToken).ConfigureAwait(false))
-            {
-                yield return row;
-            }
-
-            yield break;
-        }
-
-        await foreach (var row in StreamPreparedRowsAsync(
-                         sql,
-                         parameters,
-                         fetchSize,
-                         cancellationToken).ConfigureAwait(false))
-        {
-            yield return row;
-        }
+        return parameters.Count == 0
+            ? StreamTextRowsAsync(sql, fetchSize, cancellationToken)
+            : StreamPreparedRowsAsync(sql, parameters, fetchSize, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -246,22 +227,19 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
     public async ValueTask PingAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        await _scheduler.ExecuteAsync(
-          async token =>
-          {
-              token.ThrowIfCancellationRequested();
-              _writer.WriteCommand(MySqlCommand.Ping);
-              await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-          },
-          async _ =>
-          {
-              using var packet = await _reader.ReadAsync(CancellationToken.None)
-            .ConfigureAwait(false);
-              HandleCompletionPacket(packet.Span);
-              return true;
-          },
+        _ = await _scheduler.ExecuteAsync(
+          this,
+          s_sendPing,
+          s_receivePing,
           barrier: true,
           cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<bool> ReceivePingAsync()
+    {
+        using var packet = await _reader.ReadAsync(CancellationToken.None).ConfigureAwait(false);
+        HandleCompletionPacket(packet.Span);
+        return true;
     }
 
     /// <summary>Sends COM_RESET_CONNECTION, clearing session state and prepared statements.</summary>
@@ -269,32 +247,29 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
     public async ValueTask ResetAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        await _scheduler.ExecuteAsync(
-          async token =>
-          {
-              token.ThrowIfCancellationRequested();
-              _writer.WriteCommand(MySqlCommand.ResetConnection);
-              await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-          },
-          async _ =>
-          {
-              using (var packet = await _reader.ReadAsync(CancellationToken.None)
-                .ConfigureAwait(false))
-              {
-                  HandleCompletionPacket(packet.Span);
-              }
-
-              // The server destroyed every prepared statement. Forget the cached ones before the
-              // barrier is released, so no later command can look one up and execute it.
-              ClearStatementCache();
-
-              // COM_RESET_CONNECTION also resets session variables, so re-apply the configured
-              // ones inside the same barrier before any other command runs.
-              await ApplySessionVariablesAsync(CancellationToken.None).ConfigureAwait(false);
-              return true;
-          },
+        _ = await _scheduler.ExecuteAsync(
+          this,
+          s_sendReset,
+          s_receiveReset,
           barrier: true,
           cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask<bool> ReceiveResetAsync()
+    {
+        using (var packet = await _reader.ReadAsync(CancellationToken.None).ConfigureAwait(false))
+        {
+            HandleCompletionPacket(packet.Span);
+        }
+
+        // The server destroyed every prepared statement. Forget the cached ones before the
+        // barrier is released, so no later command can look one up and execute it.
+        ClearStatementCache();
+
+        // COM_RESET_CONNECTION also resets session variables, so re-apply the configured
+        // ones inside the same barrier before any other command runs.
+        await ApplySessionVariablesAsync(CancellationToken.None).ConfigureAwait(false);
+        return true;
     }
 
     /// <inheritdoc />
@@ -310,11 +285,11 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
             if (Volatile.Read(ref _broken) == 0)
             {
                 await _scheduler.CloseAsync(
-                  async token =>
+                  token =>
                   {
                       token.ThrowIfCancellationRequested();
                       _writer.WriteCommand(MySqlCommand.Quit);
-                      await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                      return _writer.FlushAsync(CancellationToken.None);
                   }).ConfigureAwait(false);
             }
         }
@@ -333,6 +308,7 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
             {
                 _socket.Dispose();
                 _payload.Release();
+                _rowBuilder.Release();
                 _strings.Disable();
             }
         }

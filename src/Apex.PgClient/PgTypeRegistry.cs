@@ -81,10 +81,10 @@ public sealed class PgTypeRegistry
     }
 
     internal bool CanDecode(uint oid, Type clrType) =>
-        _codecs.TryGetValue(oid, out var codec) && clrType.IsAssignableFrom(codec.ClrType);
+        _hasCodecs && _codecs.TryGetValue(oid, out var codec) && clrType.IsAssignableFrom(codec.ClrType);
 
     internal bool CanEncode(uint oid, object value) =>
-        _codecs.TryGetValue(oid, out var codec) && codec.ClrType.IsInstanceOfType(value);
+        _hasCodecs && _codecs.TryGetValue(oid, out var codec) && codec.ClrType.IsInstanceOfType(value);
 
     internal void RegisterType(PgType type)
     {

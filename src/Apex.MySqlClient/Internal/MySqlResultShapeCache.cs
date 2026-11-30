@@ -1,27 +1,22 @@
 using System.Buffers.Binary;
 using System.IO.Hashing;
-using Apex.SqlClient.Internal;
 
 namespace Apex.MySqlClient.Internal;
 
 /// <summary>
 /// Remembers the column definitions of recent result sets on one connection, keyed by their raw
 /// packet bytes. A repeated query shape then reuses the parsed metadata, the
-/// <see cref="Apex.SqlClient.SqlColumn"/> array and the row decoder instead of decoding six
-/// strings and allocating two records per column for every result.
+/// <see cref="Apex.SqlClient.SqlColumn"/> array, the ordinal map, and the row decoder instead of
+/// decoding six strings and allocating metadata per column for every result.
 /// </summary>
-/// <remarks>
-/// Identical definition bytes always produce identical metadata, so a hit can never change what a
-/// result reports. Decoders are immutable after construction, which is what makes sharing them
-/// between result sets (including buffered results read on other threads) safe. The cache is
-/// owned by a single connection and is only used by its receive path, so it needs no locking.
-/// </remarks>
 internal sealed class MySqlResultShapeCache
 {
-    private const int SlotCount = 16;
+    private const int SetCount = 32; // 32 sets x 2 ways = 64 cached result shapes
+    private const int SetMask = SetCount - 1;
     private const int MaximumCachedKeyLength = 16 * 1024;
     private const int RetainedScratchLimit = 64 * 1024;
-    private readonly Shape?[] _shapes = new Shape?[SlotCount];
+    private readonly Shape?[] _shapes = new Shape?[SetCount * 2];
+    private readonly byte[] _victimWay = new byte[SetCount];
     private readonly Utf8StringCache _strings;
     private readonly MySqlZeroDateBehavior _zeroDates;
     private byte[] _scratch = new byte[1024];
@@ -55,26 +50,47 @@ internal sealed class MySqlResultShapeCache
     {
         var key = _scratch.AsSpan(0, _length);
         var hash = XxHash3.HashToUInt64(key);
-        var slot = (int)(hash & (SlotCount - 1));
-        var shape = _shapes[slot];
-        if (shape is null || shape.Hash != hash || !key.SequenceEqual(shape.Key))
+        var setIndex = (int)hash & SetMask;
+        var slot0 = setIndex << 1;
+
+        var shape = _shapes[slot0];
+        if (shape is not null && shape.Hash == hash && key.SequenceEqual(shape.Key))
         {
-            // Only a shape that will be cached needs its own copy of the key.
-            var cacheable = key.Length <= MaximumCachedKeyLength;
-            shape = new Shape(hash, cacheable ? key.ToArray() : [], Parse(key, columnCount));
-            if (cacheable)
-            {
-                _shapes[slot] = shape;
-            }
+            _victimWay[setIndex] = 1;
+            ResetScratch();
+            return shape.GetDecoder(binary, _strings, _zeroDates);
         }
 
+        var shape1 = _shapes[slot0 + 1];
+        if (shape1 is not null && shape1.Hash == hash && key.SequenceEqual(shape1.Key))
+        {
+            _victimWay[setIndex] = 0;
+            ResetScratch();
+            return shape1.GetDecoder(binary, _strings, _zeroDates);
+        }
+
+        // Only a shape that will be cached needs its own copy of the key.
+        var cacheable = key.Length <= MaximumCachedKeyLength;
+        var created = new Shape(hash, cacheable ? key.ToArray() : [], Parse(key, columnCount));
+        if (cacheable)
+        {
+            int targetWay = shape is null ? 0 : shape1 is null ? 1 : _victimWay[setIndex];
+            _shapes[slot0 + targetWay] = created;
+            _victimWay[setIndex] = (byte)(1 - targetWay);
+        }
+
+        ResetScratch();
+        return created.GetDecoder(binary, _strings, _zeroDates);
+    }
+
+    private void ResetScratch()
+    {
         if (_scratch.Length > RetainedScratchLimit)
         {
             _scratch = new byte[1024];
         }
 
         _length = 0;
-        return shape.GetDecoder(binary, _strings, _zeroDates);
     }
 
     private static MySqlColumnMetadata[] Parse(ReadOnlySpan<byte> key, int columnCount)

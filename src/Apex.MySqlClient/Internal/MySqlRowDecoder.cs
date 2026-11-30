@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using Apex.SqlClient;
 using Apex.SqlClient.Internal;
@@ -20,10 +21,34 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     private const sbyte BytePrefixedWidth = -1;
     private const sbyte LengthEncodedWidth = -2;
     private const int PooledJsonLimit = 1024 * 1024;
+    private static uint s_mutationEpoch = 1;
+
+    [ThreadStatic]
+    private static FieldCursor t_cursor;
+
+    private struct FieldCursor
+    {
+        public byte[]? Array;
+        public MySqlRowDecoder? Decoder;
+        public uint Epoch;
+        public int RowOffset;
+        public int RowLength;
+        public int LastOrdinal;
+        public int LastOffset;
+        public int LastLength;
+        public int NextPosition;
+        public bool LastIsNull;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void NotifyBufferMutated() =>
+        Interlocked.Increment(ref s_mutationEpoch);
+
     private readonly Utf8StringCache _strings;
     private readonly MySqlZeroDateBehavior _zeroDates;
     private MySqlColumnMetadata[] _metadata = [];
     private SqlColumn[] _columns = [];
+    private SqlRowContext _context;
     private bool _binary;
     private int _nullBitmapLength;
     private sbyte[] _binaryWidths = [];
@@ -32,9 +57,12 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         _strings = strings;
         _zeroDates = zeroDates;
+        _context = new SqlRowContext([], SqlColumnOrdinalMap.Empty, this);
     }
 
     internal SqlColumn[] Columns => _columns;
+
+    internal SqlRowContext Context => _context;
 
     internal MySqlColumnMetadata[] Metadata => _metadata;
 
@@ -47,8 +75,8 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         _metadata = metadata;
         _binary = binary;
         _nullBitmapLength = (metadata.Length + 9) / 8;
-        SqlColumn[] columns = new SqlColumn[metadata.Length];
-        var widths = binary ? new sbyte[metadata.Length] : [];
+        SqlColumn[] columns = metadata.Length == 0 ? [] : new SqlColumn[metadata.Length];
+        var widths = binary && metadata.Length > 0 ? new sbyte[metadata.Length] : [];
         for (var i = 0; i < columns.Length; i++)
         {
             columns[i] = MySqlColumnCodec.ToColumn(metadata[i], binary);
@@ -60,6 +88,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         _columns = columns;
         _binaryWidths = widths;
+        _context = new SqlRowContext(columns, SqlColumnOrdinalMapCache.GetOrAdd(columns), this);
     }
 
     /// <summary>
@@ -190,7 +219,28 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
     public bool IsNull(ReadOnlyMemory<byte> row, int ordinal)
     {
-        var value = GetField(row.Span, ordinal, out var isNull);
+        if (_binary)
+        {
+            if ((uint)ordinal >= (uint)_metadata.Length)
+            {
+                throw new ArgumentOutOfRangeException(nameof(ordinal));
+            }
+
+            if (_zeroDates != MySqlZeroDateBehavior.Null ||
+                !IsTemporalZeroType(_metadata[ordinal].Type))
+            {
+                var span = row.Span;
+                var baseOffset = 1 + _nullBitmapLength;
+                if (span.Length < baseOffset || span[0] != MySqlProtocol.OkHeader)
+                {
+                    throw new InvalidDataException("MySQL binary row header is invalid.");
+                }
+
+                return IsNullInBitmap(span.Slice(1, _nullBitmapLength), ordinal);
+            }
+        }
+
+        var value = GetField(row, ordinal, out var isNull);
         return isNull || IsNullZeroDate(value, ordinal);
     }
 
@@ -200,7 +250,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         var metadata = EnsureColumn(ordinal, column, typeof(object));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         if (isNull)
         {
             return null;
@@ -284,7 +334,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         var metadata = EnsureSignedType(ordinal, column, typeof(bool?), MySqlType.Tiny);
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : ReadInt64(value, metadata) != 0;
     }
 
@@ -305,7 +355,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureSignedIntegerType(ordinal, column, typeof(short?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : checked((short)ReadInt64(value, metadata));
     }
 
@@ -326,7 +376,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureSignedIntegerType(ordinal, column, typeof(int?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : checked((int)ReadInt64(value, metadata));
     }
 
@@ -347,7 +397,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureSignedIntegerType(ordinal, column, typeof(long?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : ReadInt64(value, metadata);
     }
 
@@ -368,7 +418,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureNumericType(ordinal, column, typeof(float?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : (float)ReadDouble(value, metadata);
     }
 
@@ -389,7 +439,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureNumericType(ordinal, column, typeof(double?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : ReadDouble(value, metadata);
     }
 
@@ -410,7 +460,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureNumericType(ordinal, column, typeof(decimal?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : ReadDecimal(value, metadata);
     }
 
@@ -421,7 +471,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata = EnsureColumn(ordinal, column, typeof(string));
         EnsureStringType(metadata, column, typeof(string));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : _strings.GetString(value);
     }
 
@@ -432,7 +482,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata = EnsureColumn(ordinal, column, typeof(byte[]));
         EnsureBytesType(metadata, column, typeof(byte[]));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : value.ToArray();
     }
 
@@ -474,7 +524,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata = EnsureColumn(ordinal, column, typeof(Guid?));
         EnsureGuidType(metadata, column, typeof(Guid?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : ReadGuid(value, metadata);
     }
 
@@ -495,7 +545,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureDateType(ordinal, column, typeof(DateOnly?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull || IsNullZeroDate(value, ordinal) ? null : ReadDateOnly(value, metadata);
     }
 
@@ -516,7 +566,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureTimeType(ordinal, column, typeof(TimeOnly?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull || IsNullZeroDate(value, ordinal) ? null : ReadTimeOnly(value, metadata);
     }
 
@@ -537,7 +587,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureDateType(ordinal, column, typeof(DateTime?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull || IsNullZeroDate(value, ordinal) ? null : ReadDateTime(value, metadata);
     }
 
@@ -558,7 +608,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         var metadata =
           EnsureDateType(ordinal, column, typeof(DateTimeOffset?));
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull || IsNullZeroDate(value, ordinal)
           ? null
           : new DateTimeOffset(ReadDateTime(value, metadata), TimeSpan.Zero);
@@ -579,7 +629,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         _ = EnsureType(ordinal, column, typeof(JsonElement?), MySqlType.Json);
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : DecodeJson(value);
     }
 
@@ -894,7 +944,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         _ = EnsureType(ordinal, column, typeof(MySqlDecimal?), MySqlType.Decimal, MySqlType.NewDecimal);
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : MySqlDecimal.Parse(value);
     }
 
@@ -913,7 +963,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         var metadata = EnsureSignedType(ordinal, column, typeof(sbyte?), MySqlType.Tiny);
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : checked((sbyte)ReadInt64(value, metadata));
     }
 
@@ -932,7 +982,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         var metadata = EnsureUnsignedType(ordinal, column, typeof(byte?), MySqlType.Tiny);
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : checked((byte)ReadUInt64(value, metadata));
     }
 
@@ -951,7 +1001,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         var metadata = EnsureUnsignedType(ordinal, column, typeof(ushort?), MySqlType.Short);
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : checked((ushort)ReadUInt64(value, metadata));
     }
 
@@ -970,7 +1020,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         var metadata = EnsureUnsignedType(ordinal, column, typeof(uint?), MySqlType.Int24, MySqlType.Long);
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : checked((uint)ReadUInt64(value, metadata));
     }
 
@@ -1001,7 +1051,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
             throw CannotRead(column, typeof(ulong?));
         }
 
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : ReadUInt64(value, metadata);
     }
 
@@ -1020,13 +1070,13 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         SqlColumn column)
     {
         var metadata = EnsureType(ordinal, column, typeof(TimeSpan?), MySqlType.Time, MySqlType.Time2);
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         return isNull ? null : ReadTimeSpan(value, metadata);
     }
 
     private ReadOnlySpan<byte> GetRequiredField(ReadOnlyMemory<byte> row, int ordinal)
     {
-        var value = GetField(row.Span, ordinal, out var isNull);
+        var value = GetField(row, ordinal, out var isNull);
         if (isNull || IsNullZeroDate(value, ordinal))
         {
             throw new InvalidCastException($"Column {ordinal} contains NULL.");
@@ -1051,14 +1101,20 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         int ordinal,
         out bool isNull)
     {
-        var (offset, length) = LocateField(row.Span, ordinal, out isNull);
+        var (offset, length) = LocateField(row, ordinal, out isNull);
         return isNull ? default : row.Slice(offset, length);
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsTemporalZeroType(MySqlType type) =>
+        type is MySqlType.Date or MySqlType.NewDate or MySqlType.DateTime or
+            MySqlType.DateTime2 or MySqlType.Timestamp or MySqlType.Timestamp2;
 
     private bool IsNullZeroDate(ReadOnlySpan<byte> value, int ordinal) =>
       _zeroDates == MySqlZeroDateBehavior.Null &&
       IsZeroTemporal(value, _metadata[ordinal].Type);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private MySqlColumnMetadata EnsureColumn(
         int ordinal,
         SqlColumn column,
@@ -1066,17 +1122,25 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         if ((uint)ordinal >= (uint)_metadata.Length)
         {
-            throw new ArgumentOutOfRangeException(nameof(ordinal));
+            ThrowOrdinalOutOfRange();
         }
 
-        var metadata = _metadata[ordinal];
-        if (!Equals(column, _columns[ordinal]))
+        ref readonly var expected = ref _columns[ordinal];
+        if (!ReferenceEquals(column.Name, expected.Name) && column.Name != expected.Name ||
+            column.TypeId != expected.TypeId ||
+            column.TypeSize != expected.TypeSize ||
+            column.TypeModifier != expected.TypeModifier ||
+            column.Format != expected.Format)
         {
             throw CannotRead(column, requestedType);
         }
 
-        return metadata;
+        return _metadata[ordinal];
     }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void ThrowOrdinalOutOfRange() =>
+        throw new ArgumentOutOfRangeException("ordinal");
 
     private MySqlColumnMetadata EnsureType(
         int ordinal,
@@ -1360,6 +1424,26 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     private static TTo Cast<TFrom, TTo>(TFrom value) =>
       Unsafe.As<TFrom, TTo>(ref value);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ReadOnlySpan<byte> GetField(ReadOnlyMemory<byte> row, int ordinal, out bool isNull)
+    {
+        var (offset, length) = LocateField(row, ordinal, out isNull);
+        return isNull ? default : row.Span.Slice(offset, length);
+    }
+
+    private (int Offset, int Length) LocateField(ReadOnlyMemory<byte> row, int ordinal, out bool isNull)
+    {
+        if ((uint)ordinal >= (uint)_metadata.Length)
+        {
+            ThrowOrdinalOutOfRange();
+        }
+
+        var span = row.Span;
+        return _binary
+          ? LocateBinaryFieldCached(row, span, ordinal, out isNull)
+          : LocateTextFieldCached(row, span, ordinal, out isNull);
+    }
+
     /// <summary>Locates one field inside a row payload of the bound protocol.</summary>
     internal ReadOnlySpan<byte> GetField(ReadOnlySpan<byte> row, int ordinal, out bool isNull)
     {
@@ -1376,12 +1460,179 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
     {
         if ((uint)ordinal >= (uint)_metadata.Length)
         {
-            throw new ArgumentOutOfRangeException(nameof(ordinal));
+            ThrowOrdinalOutOfRange();
         }
 
         return _binary
           ? LocateBinaryField(row, ordinal, out isNull)
           : LocateTextField(row, ordinal, out isNull);
+    }
+
+    private (int Offset, int Length) LocateTextFieldCached(
+        ReadOnlyMemory<byte> row,
+        ReadOnlySpan<byte> span,
+        int ordinal,
+        out bool isNull)
+    {
+        var startOrdinal = 0;
+        var position = 0;
+        var hasSegment = MemoryMarshal.TryGetArray(row, out var segment) && segment.Array is not null;
+        var epoch = Volatile.Read(ref s_mutationEpoch);
+        ref var cursor = ref t_cursor;
+        if (hasSegment &&
+            cursor.Epoch == epoch &&
+            ReferenceEquals(cursor.Array, segment.Array) &&
+            ReferenceEquals(cursor.Decoder, this) &&
+            cursor.RowOffset == segment.Offset &&
+            cursor.RowLength == segment.Count)
+        {
+            if (ordinal == cursor.LastOrdinal)
+            {
+                isNull = cursor.LastIsNull;
+                return (cursor.LastOffset, cursor.LastLength);
+            }
+
+            if (ordinal > cursor.LastOrdinal && (uint)cursor.NextPosition <= (uint)span.Length)
+            {
+                startOrdinal = cursor.LastOrdinal + 1;
+                position = cursor.NextPosition;
+            }
+        }
+
+        for (var i = startOrdinal; i < ordinal; i++)
+        {
+            position = SkipLengthEncoded(span, position);
+        }
+
+        int valueOffset;
+        int valueLength;
+        int nextPosition;
+        var first = ReadPrefix(span, position);
+        if (first < MySqlProtocol.NullHeader)
+        {
+            valueOffset = position + 1;
+            valueLength = first;
+            nextPosition = valueOffset + first;
+            if ((uint)nextPosition > (uint)span.Length)
+            {
+                throw TruncatedRow();
+            }
+
+            isNull = false;
+        }
+        else if (first == MySqlProtocol.NullHeader)
+        {
+            valueOffset = 0;
+            valueLength = 0;
+            nextPosition = position + 1;
+            isNull = true;
+        }
+        else
+        {
+            MySqlPayloadReader reader = new(SliceFrom(span, position));
+            var value = reader.ReadLengthEncodedSpan(out isNull);
+            valueLength = value.Length;
+            nextPosition = position + reader.Position;
+            valueOffset = nextPosition - valueLength;
+        }
+
+        if (hasSegment)
+        {
+            cursor.Array = segment.Array;
+            cursor.Decoder = this;
+            cursor.Epoch = epoch;
+            cursor.RowOffset = segment.Offset;
+            cursor.RowLength = segment.Count;
+            cursor.LastOrdinal = ordinal;
+            cursor.LastOffset = valueOffset;
+            cursor.LastLength = valueLength;
+            cursor.NextPosition = nextPosition;
+            cursor.LastIsNull = isNull;
+        }
+
+        return (valueOffset, valueLength);
+    }
+
+    private (int Offset, int Length) LocateBinaryFieldCached(
+        ReadOnlyMemory<byte> row,
+        ReadOnlySpan<byte> span,
+        int ordinal,
+        out bool isNull)
+    {
+        var baseOffset = 1 + _nullBitmapLength;
+        if (span.Length < baseOffset || span[0] != MySqlProtocol.OkHeader)
+        {
+            throw new InvalidDataException("MySQL binary row header is invalid.");
+        }
+
+        var bitmap = span.Slice(1, _nullBitmapLength);
+        if (IsNullInBitmap(bitmap, ordinal))
+        {
+            isNull = true;
+            return default;
+        }
+
+        isNull = false;
+        var startOrdinal = 0;
+        var position = baseOffset;
+        var hasSegment = MemoryMarshal.TryGetArray(row, out var segment) && segment.Array is not null;
+        var epoch = Volatile.Read(ref s_mutationEpoch);
+        ref var cursor = ref t_cursor;
+        if (hasSegment &&
+            cursor.Epoch == epoch &&
+            ReferenceEquals(cursor.Array, segment.Array) &&
+            ReferenceEquals(cursor.Decoder, this) &&
+            cursor.RowOffset == segment.Offset &&
+            cursor.RowLength == segment.Count)
+        {
+            if (ordinal == cursor.LastOrdinal)
+            {
+                return (cursor.LastOffset, cursor.LastLength);
+            }
+
+            if (ordinal > cursor.LastOrdinal && (uint)cursor.NextPosition <= (uint)span.Length)
+            {
+                startOrdinal = cursor.LastOrdinal + 1;
+                position = cursor.NextPosition;
+            }
+        }
+
+        var widths = _binaryWidths;
+        for (var i = startOrdinal; i < ordinal; i++)
+        {
+            if (IsNullInBitmap(bitmap, i))
+            {
+                continue;
+            }
+
+            var width = widths[i];
+            position = width switch
+            {
+                >= 0 => position + width,
+                BytePrefixedWidth => position + 1 + ReadPrefix(span, position),
+                _ => SkipLengthEncoded(span, position),
+            };
+        }
+
+        MySqlPayloadReader reader = new(SliceFrom(span, position));
+        var value = ReadBinaryValue(ref reader, _metadata[ordinal].Type);
+        var nextPosition = position + reader.Position;
+        var valueOffset = nextPosition - value.Length;
+        if (hasSegment)
+        {
+            cursor.Array = segment.Array;
+            cursor.Decoder = this;
+            cursor.Epoch = epoch;
+            cursor.RowOffset = segment.Offset;
+            cursor.RowLength = segment.Count;
+            cursor.LastOrdinal = ordinal;
+            cursor.LastOffset = valueOffset;
+            cursor.LastLength = value.Length;
+            cursor.NextPosition = nextPosition;
+            cursor.LastIsNull = false;
+        }
+
+        return (valueOffset, value.Length);
     }
 
     private static (int Offset, int Length) LocateTextField(

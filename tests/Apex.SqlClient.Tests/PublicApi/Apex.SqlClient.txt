@@ -47,6 +47,7 @@ interface Apex.SqlClient.ISqlPipelinePool : Apex.SqlClient.ISqlClient, System.IA
 interface Apex.SqlClient.ISqlPool : Apex.SqlClient.ISqlClient, System.IAsyncDisposable
   Method: Int32 get_Size()
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.ISqlConnection] GetConnectionAsync(System.Threading.CancellationToken)
+  Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.ISqlRowReader] ExecuteReaderAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[TResult] WithConnectionAsync[TResult](System.Func`3[Apex.SqlClient.ISqlConnection,System.Threading.CancellationToken,System.Threading.Tasks.ValueTask`1[TResult]], System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[TResult] WithTransactionAsync[TResult](System.Func`3[Apex.SqlClient.ISqlConnection,System.Threading.CancellationToken,System.Threading.Tasks.ValueTask`1[TResult]], System.Threading.CancellationToken)
   Property: Int32 Size
@@ -131,9 +132,8 @@ class Apex.SqlClient.SqlClientExtensions
   Method: System.Collections.Generic.IAsyncEnumerable`1[T] StreamMappedAsync[T](Apex.SqlClient.ISqlClient, System.String, System.Func`2[Apex.SqlClient.SqlRow,T], Apex.SqlClient.SqlParameters, Int32, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[System.Collections.Generic.IReadOnlyList`1[T]] QueryMappedAsync[T](Apex.SqlClient.ISqlClient, System.String, System.Func`2[Apex.SqlClient.SqlRow,T], Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[T] QueryCollectedAsync[T](Apex.SqlClient.ISqlClient, System.String, System.Func`2[System.Collections.Generic.IReadOnlyList`1[Apex.SqlClient.SqlRow],T], Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
-class Apex.SqlClient.SqlColumn : System.IEquatable`1[Apex.SqlClient.SqlColumn]
+struct Apex.SqlClient.SqlColumn : System.IEquatable`1[Apex.SqlClient.SqlColumn]
   Constructor: Void .ctor(System.String, UInt32, Int16, Int32, Apex.SqlClient.SqlDataFormat)
-  Method: Apex.SqlClient.SqlColumn <Clone>$()
   Method: Apex.SqlClient.SqlDataFormat get_Format()
   Method: Boolean Equals(Apex.SqlClient.SqlColumn)
   Method: Boolean Equals(System.Object)
@@ -234,17 +234,22 @@ enum Apex.SqlClient.SqlDataFormat : System.IComparable, System.IConvertible, Sys
   Field: Apex.SqlClient.SqlDataFormat Text
   Field: Int16 value__
 struct Apex.SqlClient.SqlParameters : System.Collections.Generic.IEnumerable`1[Apex.SqlClient.SqlValue], System.Collections.Generic.IReadOnlyCollection`1[Apex.SqlClient.SqlValue], System.Collections.Generic.IReadOnlyList`1[Apex.SqlClient.SqlValue], System.Collections.IEnumerable
+  Method: Apex.SqlClient.SqlParameters Create(Apex.SqlClient.SqlValue)
   Method: Apex.SqlClient.SqlParameters Create(Apex.SqlClient.SqlValue[])
   Method: Apex.SqlClient.SqlParameters Create(System.ReadOnlySpan`1[Apex.SqlClient.SqlValue])
   Method: Apex.SqlClient.SqlParameters From(System.ReadOnlySpan`1[Apex.SqlClient.SqlValue])
   Method: Apex.SqlClient.SqlParameters FromObjects(System.ReadOnlySpan`1[System.Object])
   Method: Apex.SqlClient.SqlParameters get_Empty()
   Method: Apex.SqlClient.SqlValue get_Item(Int32)
+  Method: Enumerator GetEnumerator()
   Method: Int32 get_Count()
-  Method: System.Collections.Generic.IEnumerator`1[Apex.SqlClient.SqlValue] GetEnumerator()
   Property: Apex.SqlClient.SqlParameters Empty
   Property: Apex.SqlClient.SqlValue Item [Int32]
   Property: Int32 Count
+struct Apex.SqlClient.SqlParameters+Enumerator
+  Method: Apex.SqlClient.SqlValue get_Current()
+  Method: Boolean MoveNext()
+  Property: Apex.SqlClient.SqlValue Current
 class Apex.SqlClient.SqlPipelinePoolOptions : System.IEquatable`1[Apex.SqlClient.SqlPipelinePoolOptions]
   Constructor: Void .ctor()
   Method: Apex.SqlClient.SqlPipelinePoolOptions <Clone>$()
@@ -326,9 +331,9 @@ class Apex.SqlClient.SqlRowSet : System.Collections.Generic.IEnumerable`1[Apex.S
   Method: Apex.SqlClient.SqlRow get_Item(Int32)
   Method: Apex.SqlClient.SqlRowSet get_Empty()
   Method: Apex.SqlClient.SqlRowSet get_Next()
+  Method: Enumerator GetEnumerator()
   Method: Int32 get_Count()
   Method: Int64 get_AffectedRows()
-  Method: System.Collections.Generic.IEnumerator`1[Apex.SqlClient.SqlRow] GetEnumerator()
   Method: System.Collections.Generic.IReadOnlyList`1[Apex.SqlClient.SqlColumn] get_Columns()
   Method: System.String get_CommandTag()
   Property: Apex.SqlClient.SqlRow Item [Int32]
@@ -338,6 +343,10 @@ class Apex.SqlClient.SqlRowSet : System.Collections.Generic.IEnumerable`1[Apex.S
   Property: Int64 AffectedRows
   Property: System.Collections.Generic.IReadOnlyList`1[Apex.SqlClient.SqlColumn] Columns
   Property: System.String CommandTag
+struct Apex.SqlClient.SqlRowSet+Enumerator
+  Method: Apex.SqlClient.SqlRow get_Current()
+  Method: Boolean MoveNext()
+  Property: Apex.SqlClient.SqlRow Current
 struct Apex.SqlClient.SqlValue
   Method: Apex.SqlClient.SqlValue From(System.Object)
   Method: Apex.SqlClient.SqlValue get_Null()

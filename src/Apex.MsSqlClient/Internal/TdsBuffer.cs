@@ -1,5 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace Apex.MsSqlClient.Internal;
@@ -96,9 +98,23 @@ internal static class TdsBufferWriterExtensions
 
     // UTF-16 always encodes to two bytes per char (Encoding.Unicode replaces a lone surrogate
     // with U+FFFD), so the size is known without a GetByteCount pass.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void WriteUtf16(this IBufferWriter<byte> writer, ReadOnlySpan<char> value)
     {
-        var destination = writer.GetSpan(checked(value.Length * 2));
+        if (value.IsEmpty)
+        {
+            return;
+        }
+
+        var byteCount = checked(value.Length * 2);
+        var destination = writer.GetSpan(byteCount);
+        if (BitConverter.IsLittleEndian && !value.ContainsAnyInRange('\uD800', '\uDFFF'))
+        {
+            MemoryMarshal.AsBytes(value).CopyTo(destination);
+            writer.Advance(byteCount);
+            return;
+        }
+
         var written = Encoding.Unicode.GetBytes(value, destination);
         writer.Advance(written);
     }

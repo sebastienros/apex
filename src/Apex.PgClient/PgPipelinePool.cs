@@ -69,21 +69,12 @@ public sealed class PgPipelinePool : ISqlPipelinePool
         CancellationToken cancellationToken = default) =>
       _pool.ExecuteAsync(sql, parameters, cancellationToken);
 
-    public async IAsyncEnumerable<SqlRow> StreamAsync(
+    public IAsyncEnumerable<SqlRow> StreamAsync(
         string sql,
         SqlParameters parameters = default,
         int fetchSize = 50,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        await foreach (var row in _pool.StreamAsync(
-                           sql,
-                           parameters,
-                           fetchSize,
-                           cancellationToken).ConfigureAwait(false))
-        {
-            yield return row;
-        }
-    }
+        CancellationToken cancellationToken = default) =>
+      _pool.StreamAsync(sql, parameters, fetchSize, cancellationToken);
 
     public ValueTask DisposeAsync() => _pool.DisposeAsync();
 }

@@ -28,6 +28,11 @@ internal sealed class Utf8StringCache
 
     internal string GetString(ReadOnlySpan<byte> value)
     {
+        if (value.IsEmpty)
+        {
+            return string.Empty;
+        }
+
         var table = Volatile.Read(ref _table);
         if (table is null || value.Length > _maximumByteLength)
         {

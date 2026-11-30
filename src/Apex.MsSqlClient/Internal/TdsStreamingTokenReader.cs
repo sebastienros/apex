@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 namespace Apex.MsSqlClient.Internal;
 
@@ -68,6 +69,7 @@ internal sealed class TdsStreamingTokenReader
         return ReadColumnMetadataSlowAsync(cache);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TdsResultShape> ReadColumnMetadataSlowAsync(TdsResultShapeCache? cache)
     {
         try
@@ -151,13 +153,13 @@ internal sealed class TdsStreamingTokenReader
     private static ReadOnlySpan<TdsColumn> AsSpan(IReadOnlyList<TdsColumn> columns) =>
       columns as TdsColumn[] ?? [.. columns];
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ReadRowSlowAsync(
         IReadOnlyList<TdsColumn> columns,
         bool nullCompressed,
         TdsRowBuffer row)
     {
-        row.Clear();
-        row.WriteUInt16LittleEndian(checked((ushort)columns.Count));
+        row.BeginRow(columns.Count);
         if (nullCompressed)
         {
             var bitmapLength = (columns.Count + 7) / 8;
@@ -177,11 +179,11 @@ internal sealed class TdsStreamingTokenReader
               (_nullBitmap[i >> 3] & (1 << (i & 7))) != 0;
             if (isNull)
             {
-                row.WriteNull();
+                row.WriteRowNull();
                 continue;
             }
 
-            await WriteFieldAsync(row, columns[i].Layout).ConfigureAwait(false);
+            await WriteRowFieldAsync(row, columns[i].Layout).ConfigureAwait(false);
         }
     }
 
@@ -198,6 +200,7 @@ internal sealed class TdsStreamingTokenReader
         return ReadDoneSlowAsync();
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TdsDoneToken> ReadDoneSlowAsync()
     {
         TdsDoneStatus status =
@@ -347,8 +350,120 @@ internal sealed class TdsStreamingTokenReader
           TdsTypeCodec.ReadTypeInfo(ref reader));
     }
 
-    internal async ValueTask SkipReturnValueAsync() =>
-      _ = await ReadReturnValueAsync().ConfigureAwait(false);
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask SkipReturnValueAsync()
+    {
+        var typeInfo = TryReadReturnValueTypeInfo(out var parsed)
+          ? parsed
+          : ParseReturnValueTypeInfo(
+              (await CollectAsync(s_measureReturnValueHeader, cache: null).ConfigureAwait(false)).Span);
+        await SkipFieldAsync(TdsFieldLayout.For(typeInfo)).ConfigureAwait(false);
+    }
+
+    private bool TryReadReturnValueTypeInfo(out TdsTypeInfo typeInfo)
+    {
+        var buffered = _reader.GetBufferedPayload();
+        var length = TdsTypeCodec.MeasureReturnValueHeader(buffered);
+        if (length < 0)
+        {
+            typeInfo = default;
+            return false;
+        }
+
+        typeInfo = ParseReturnValueTypeInfo(buffered[..length]);
+        _reader.AdvancePayload(length);
+        return true;
+    }
+
+    private static TdsTypeInfo ParseReturnValueTypeInfo(ReadOnlySpan<byte> source)
+    {
+        TdsPayloadReader reader = new(source);
+        reader.Skip(sizeof(ushort));
+        int nameChars = reader.ReadByte();
+        reader.Skip(nameChars * 2);
+        reader.Skip(1 + sizeof(uint) + sizeof(ushort));
+        return TdsTypeCodec.ReadTypeInfo(ref reader);
+    }
+
+    private async ValueTask SkipFieldAsync(TdsFieldLayout layout)
+    {
+        int length;
+        switch (layout.Kind)
+        {
+            case TdsFieldKind.Fixed:
+                length = layout.FixedLength;
+                break;
+            case TdsFieldKind.ByteLength:
+                length = await ReadByteAsync().ConfigureAwait(false);
+                if (length == 0)
+                {
+                    return;
+                }
+
+                break;
+            case TdsFieldKind.UShortLength:
+                length = await ReadUInt16LittleEndianAsync().ConfigureAwait(false);
+                if (length == ushort.MaxValue)
+                {
+                    return;
+                }
+
+                break;
+            case TdsFieldKind.Plp:
+                var totalLength = await ReadUInt64LittleEndianAsync().ConfigureAwait(false);
+                if (totalLength == ulong.MaxValue)
+                {
+                    return;
+                }
+
+                ulong skipped = 0;
+                while (true)
+                {
+                    var chunkLength = await ReadUInt32LittleEndianAsync().ConfigureAwait(false);
+                    if (chunkLength == 0)
+                    {
+                        break;
+                    }
+
+                    if (chunkLength > int.MaxValue)
+                    {
+                        throw new InvalidDataException("A SQL Server PLP chunk is too large.");
+                    }
+
+                    await SkipAsync((int)chunkLength).ConfigureAwait(false);
+                    skipped += chunkLength;
+                }
+
+                if (totalLength != TdsRowCodec.UnknownPlpLength && totalLength != skipped)
+                {
+                    throw new InvalidDataException(
+                      $"SQL Server PLP value declared {totalLength} bytes but contained {skipped}.");
+                }
+
+                return;
+            case TdsFieldKind.TextPointer:
+                int pointerLength = await ReadByteAsync().ConfigureAwait(false);
+                if (pointerLength == 0)
+                {
+                    return;
+                }
+
+                await SkipAsync(pointerLength + 8).ConfigureAwait(false);
+                length = await ReadInt32LittleEndianAsync().ConfigureAwait(false);
+                if (length < 0)
+                {
+                    throw TdsRowCodec.NegativeLobLength();
+                }
+
+                break;
+            case TdsFieldKind.Null:
+                return;
+            default:
+                throw layout.Unsupported();
+        }
+
+        await SkipAsync(length).ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Collects a token body that continues past the received bytes, one receive at a time, into
@@ -434,8 +549,100 @@ internal sealed class TdsStreamingTokenReader
     }
 
     /// <summary>
-    /// Appends one field, reading across packets. This is the incremental counterpart of
-    /// <see cref="TdsRowCodec.TryReadRow"/> and must accept the same layouts.
+    /// Appends one row field using the O(1) offset directory format, reading across packets.
+    /// </summary>
+    private async ValueTask WriteRowFieldAsync(TdsRowBuffer row, TdsFieldLayout layout)
+    {
+        int length;
+        switch (layout.Kind)
+        {
+            case TdsFieldKind.Fixed:
+                length = layout.FixedLength;
+                break;
+            case TdsFieldKind.ByteLength:
+                length = await ReadByteAsync().ConfigureAwait(false);
+                if (length == 0)
+                {
+                    row.WriteRowNull();
+                    return;
+                }
+
+                break;
+            case TdsFieldKind.UShortLength:
+                length = await ReadUInt16LittleEndianAsync().ConfigureAwait(false);
+                if (length == ushort.MaxValue)
+                {
+                    row.WriteRowNull();
+                    return;
+                }
+
+                break;
+            case TdsFieldKind.Plp:
+                await WritePlpRowAsync(row).ConfigureAwait(false);
+                return;
+            case TdsFieldKind.TextPointer:
+                int pointerLength = await ReadByteAsync().ConfigureAwait(false);
+                if (pointerLength == 0)
+                {
+                    row.WriteRowNull();
+                    return;
+                }
+
+                await SkipAsync(pointerLength + 8).ConfigureAwait(false);
+                length = await ReadInt32LittleEndianAsync().ConfigureAwait(false);
+                if (length < 0)
+                {
+                    throw TdsRowCodec.NegativeLobLength();
+                }
+
+                break;
+            case TdsFieldKind.Null:
+                row.WriteRowNull();
+                return;
+            default:
+                throw layout.Unsupported();
+        }
+
+        var destination = row.GetMemory(length)[..length];
+        await ReadExactlyAsync(destination).ConfigureAwait(false);
+        row.Advance(length);
+        row.CompleteRowVariableField();
+    }
+
+    private async ValueTask WritePlpRowAsync(TdsRowBuffer row)
+    {
+        var totalLength = await ReadUInt64LittleEndianAsync().ConfigureAwait(false);
+        if (totalLength == ulong.MaxValue)
+        {
+            row.WriteRowNull();
+            return;
+        }
+
+        var valueOffset = row.WrittenCount;
+        while (true)
+        {
+            var chunkLength = await ReadUInt32LittleEndianAsync().ConfigureAwait(false);
+            if (chunkLength == 0)
+            {
+                break;
+            }
+
+            if (chunkLength > int.MaxValue)
+            {
+                throw new InvalidDataException("A SQL Server PLP chunk is too large.");
+            }
+
+            var length = checked((int)chunkLength);
+            var destination = row.GetMemory(length)[..length];
+            await ReadExactlyAsync(destination).ConfigureAwait(false);
+            row.Advance(length);
+        }
+
+        TdsRowCodec.CompleteRowPlp(row, valueOffset, totalLength);
+    }
+
+    /// <summary>
+    /// Appends one standalone field (used by RETURNVALUE), reading across packets.
     /// </summary>
     private async ValueTask WriteFieldAsync(TdsRowBuffer row, TdsFieldLayout layout)
     {

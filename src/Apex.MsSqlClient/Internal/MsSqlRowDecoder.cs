@@ -32,8 +32,21 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
         return BinaryPrimitives.ReadUInt16LittleEndian(row);
     }
 
-    public bool IsNull(ReadOnlyMemory<byte> row, int ordinal) =>
-      GetField(row, ordinal).IsNull;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsNull(ReadOnlyMemory<byte> row, int ordinal)
+    {
+        var span = row.Span;
+        Ensure(span, 0, sizeof(ushort));
+        int count = BinaryPrimitives.ReadUInt16LittleEndian(span);
+        if ((uint)ordinal >= (uint)count)
+        {
+            ThrowOrdinalOutOfRange();
+        }
+
+        int dirPos = sizeof(ushort) + (ordinal << 2);
+        Ensure(span, dirPos, sizeof(int));
+        return BinaryPrimitives.ReadInt32LittleEndian(span[dirPos..]) < 0;
+    }
 
     public object? DecodeObject(
         ReadOnlyMemory<byte> row,
@@ -1148,6 +1161,7 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
         return field.Value;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Field GetField(ReadOnlyMemory<byte> row, int ordinal)
     {
         var span = row.Span;
@@ -1155,36 +1169,29 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
         int count = BinaryPrimitives.ReadUInt16LittleEndian(span);
         if ((uint)ordinal >= (uint)count)
         {
-            throw new ArgumentOutOfRangeException(nameof(ordinal));
+            ThrowOrdinalOutOfRange();
         }
 
-        int position = sizeof(ushort);
-        for (int i = 0; i < count; i++)
+        int payloadBase = sizeof(ushort) + (count << 2);
+        Ensure(span, 0, payloadBase);
+        int dirPos = sizeof(ushort) + (ordinal << 2);
+        int entry = BinaryPrimitives.ReadInt32LittleEndian(span[dirPos..]);
+        if (entry < 0)
         {
-            Ensure(span, position, sizeof(int));
-            int length = BinaryPrimitives.ReadInt32LittleEndian(span[position..]);
-            position += sizeof(int);
-            if (length < 0)
-            {
-                if (i == ordinal)
-                {
-                    return new Field(default, IsNull: true);
-                }
-
-                continue;
-            }
-
-            Ensure(span, position, length);
-            if (i == ordinal)
-            {
-                return new Field(row.Slice(position, length), IsNull: false);
-            }
-
-            position += length;
+            return new Field(default, IsNull: true);
         }
 
-        throw new InvalidDataException("SQL Server row ended before the requested field.");
+        int startRel = ordinal == 0
+          ? 0
+          : BinaryPrimitives.ReadInt32LittleEndian(span[(dirPos - sizeof(int))..]) & TdsRowBuffer.DirectoryOffsetMask;
+        int length = entry - startRel;
+        Ensure(span, payloadBase + startRel, length);
+        return new Field(row.Slice(payloadBase + startRel, length), IsNull: false);
     }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void ThrowOrdinalOutOfRange() =>
+        throw new ArgumentOutOfRangeException("ordinal");
 
     private static bool IsZero(ReadOnlySpan<byte> value)
     {
