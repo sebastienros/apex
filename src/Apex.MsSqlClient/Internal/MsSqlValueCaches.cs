@@ -26,6 +26,11 @@ internal sealed class MsSqlStringCache
 
     internal string GetString(ReadOnlySpan<byte> value, int codePage)
     {
+        if (value.IsEmpty)
+        {
+            return string.Empty;
+        }
+
         var table = Volatile.Read(ref _table);
         if (table is null || value.Length > _maximumByteLength)
         {

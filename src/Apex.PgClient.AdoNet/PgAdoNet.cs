@@ -37,10 +37,14 @@ public sealed class PgDbConnection : ApexDbConnection
         _options = options;
         _pooledOpen = pooledOpen;
     }
-    protected override async Task<ISqlConnection> OpenCoreAsync(CancellationToken cancellationToken) =>
+    protected override Task<ISqlConnection> OpenCoreAsync(CancellationToken cancellationToken) =>
+        OpenCoreValueAsync(cancellationToken).AsTask();
+    internal override ValueTask<ISqlConnection> OpenCoreValueAsync(CancellationToken cancellationToken) =>
         _pooledOpen is not null
-            ? await _pooledOpen(cancellationToken).ConfigureAwait(false)
-            : await PgClient.ConnectAsync(_options, cancellationToken).ConfigureAwait(false);
+            ? _pooledOpen(cancellationToken)
+            : OpenUnpooledAsync(cancellationToken);
+    private async ValueTask<ISqlConnection> OpenUnpooledAsync(CancellationToken cancellationToken) =>
+        await PgClient.ConnectAsync(_options, cancellationToken).ConfigureAwait(false);
     protected override void SetConnectionStringCore(string connectionString)
     {
         _options = PgAdoConnectionString.Parse(connectionString);
@@ -85,6 +89,16 @@ public sealed class PgDbCommand : ApexDbCommand
         CancellationTokenSource operationCancellation,
         Func<ValueTask> onClose) =>
         new PgDbDataReader(reader, behavior, executedConnection, operationCancellation, onClose);
+    internal override ApexDbDataReader CreateReaderCore(
+        ISqlRowReader reader,
+        CommandBehavior behavior,
+        ExecutionConnection execution,
+        ApexOperationCancellation cancellation)
+    {
+        var result = new PgDbDataReader(reader, behavior, execution.ConnectionOwner);
+        result.ConfigureCommandCompletion(this, cancellation, execution.ConnectionOwner, execution.CloseWhenDone);
+        return result;
+    }
 }
 
 public sealed class PgDbParameter : ApexDbParameter { }
@@ -136,22 +150,24 @@ public sealed class PgDbDataSource : DbDataSource
     private readonly string _connectionString;
     private readonly PgConnectOptions _options;
     private readonly PgPool _pool;
+    private readonly Func<CancellationToken, ValueTask<ISqlConnection>> _pooledOpen;
     public PgDbDataSource(string connectionString) : this(connectionString, null) { }
     public PgDbDataSource(string connectionString, SqlPoolOptions? poolOptions)
     {
         _connectionString = connectionString;
         _options = PgAdoConnectionString.Parse(connectionString);
         _pool = PgPool.Create(_options, poolOptions);
+        _pooledOpen = _pool.GetConnectionAsync;
     }
 
     public override string ConnectionString => _connectionString;
     protected override DbConnection CreateDbConnection() =>
-        new PgDbConnection(_connectionString, _options, _pool.GetConnectionAsync);
+        new PgDbConnection(_connectionString, _options, _pooledOpen);
     protected override DbConnection OpenDbConnection() => throw ApexDbCommand.AsyncOnly();
     protected override async ValueTask<DbConnection> OpenDbConnectionAsync(CancellationToken cancellationToken = default)
     {
-        var connection = (PgDbConnection)CreateDbConnection();
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var connection = new PgDbConnection(_connectionString, _options, _pooledOpen);
+        await connection.OpenValueAsync(cancellationToken).ConfigureAwait(false);
         return connection;
     }
 
@@ -160,7 +176,7 @@ public sealed class PgDbDataSource : DbDataSource
         var command = new PgDbCommand(new PgDbConnection(
             _connectionString,
             _options,
-            _pool.GetConnectionAsync,
+            _pooledOpen,
             autoOpenForCommands: true));
         command.CommandText = commandText;
         return command;
@@ -171,18 +187,34 @@ public sealed class PgDbDataSource : DbDataSource
             Connection = new PgDbConnection(
                 _connectionString,
                 _options,
-                _pool.GetConnectionAsync,
+                _pooledOpen,
                 autoOpenForCommands: true),
         };
     protected override void Dispose(bool disposing)
     {
         if (disposing)
-            ApexExceptionBoundary.RunValueAsync(_pool.DisposeAsync, PgAdoErrors.Translate).AsTask().GetAwaiter().GetResult();
+        {
+            try
+            {
+                _pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+            catch (SqlClientException exception)
+            {
+                throw PgAdoErrors.Translate(exception);
+            }
+        }
         base.Dispose(disposing);
     }
     protected override async ValueTask DisposeAsyncCore()
     {
-        await ApexExceptionBoundary.RunValueAsync(_pool.DisposeAsync, PgAdoErrors.Translate).ConfigureAwait(false);
+        try
+        {
+            await _pool.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (SqlClientException exception)
+        {
+            throw PgAdoErrors.Translate(exception);
+        }
         await base.DisposeAsyncCore().ConfigureAwait(false);
     }
 }
@@ -197,7 +229,7 @@ internal sealed class PgAdoReaderFactory : ApexResultReaderFactory
     // as through a drained reader, without allocating result-boundary state. Multi-statement text keeps
     // the reader so RecordsAffected sums every statement, and so does RETURNING (even a false match in a
     // literal or identifier), whose rows ExecuteAsync would buffer instead of streaming past.
-    public override bool CanExecuteNonQuery(string sql) =>
+    public override bool CanExecuteNonQuery(string sql, ApexDbParameterCollection parameters) =>
         IsNonQueryKeyword(Internal.PgSqlText.GetLeadingKeyword(sql)) &&
         !sql.Contains("RETURNING", StringComparison.OrdinalIgnoreCase) &&
         Internal.PgSqlText.IsSingleStatement(sql);

@@ -1742,6 +1742,27 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
         return field;
     }
 
+    private static uint s_mutationEpoch = 1;
+
+    [ThreadStatic]
+    private static RowCursor t_cursor;
+
+    private struct RowCursor
+    {
+        public byte[]? Array;
+        public uint Epoch;
+        public int RowOffset;
+        public int RowLength;
+        public int Count;
+        public int LastOrdinal;
+        public int LastPos;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void NotifyBufferMutated() =>
+        Interlocked.Increment(ref s_mutationEpoch);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Field GetField(
         ReadOnlyMemory<byte> row,
         int ordinal)
@@ -1751,20 +1772,94 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
         int count = BinaryPrimitives.ReadUInt16BigEndian(span);
         if ((uint)ordinal >= (uint)count)
         {
-            throw new ArgumentOutOfRangeException(nameof(ordinal));
+            ThrowOrdinalOutOfRange();
         }
 
-        var position = sizeof(short);
-        for (var i = 0; i < count; i++)
+        if (ordinal == 0)
         {
+            Ensure(span, sizeof(short), sizeof(int));
+            var len0 = BinaryPrimitives.ReadInt32BigEndian(span[sizeof(short)..]);
+            if (len0 < 0)
+            {
+                return new Field(default, IsNull: true);
+            }
+
+            Ensure(span, sizeof(short) + sizeof(int), len0);
+            return new Field(row.Slice(sizeof(short) + sizeof(int), len0), IsNull: false);
+        }
+
+        if (ordinal == 1)
+        {
+            Ensure(span, sizeof(short), sizeof(int));
+            var len0 = BinaryPrimitives.ReadInt32BigEndian(span[sizeof(short)..]);
+            var pos1 = sizeof(short) + sizeof(int);
+            if (len0 >= 0)
+            {
+                Ensure(span, pos1, len0);
+                pos1 += len0;
+            }
+
+            Ensure(span, pos1, sizeof(int));
+            var len1 = BinaryPrimitives.ReadInt32BigEndian(span[pos1..]);
+            pos1 += sizeof(int);
+            if (len1 < 0)
+            {
+                return new Field(default, IsNull: true);
+            }
+
+            Ensure(span, pos1, len1);
+            return new Field(row.Slice(pos1, len1), IsNull: false);
+        }
+
+        return GetFieldCached(row, span, count, ordinal);
+    }
+
+    private static Field GetFieldCached(
+        ReadOnlyMemory<byte> row,
+        ReadOnlySpan<byte> span,
+        int count,
+        int ordinal)
+    {
+        var startOrdinal = 0;
+        var position = sizeof(short);
+        var hasSegment = System.Runtime.InteropServices.MemoryMarshal.TryGetArray(row, out var segment) &&
+                         segment.Array is not null;
+        var epoch = Volatile.Read(ref s_mutationEpoch);
+        ref var cursor = ref t_cursor;
+        if (hasSegment &&
+            cursor.Epoch == epoch &&
+            ReferenceEquals(cursor.Array, segment.Array) &&
+            cursor.RowOffset == segment.Offset &&
+            cursor.RowLength == segment.Count &&
+            cursor.Count == count &&
+            ordinal >= cursor.LastOrdinal &&
+            (uint)cursor.LastPos <= (uint)span.Length)
+        {
+            startOrdinal = cursor.LastOrdinal;
+            position = cursor.LastPos;
+        }
+
+        for (var i = startOrdinal; i < count; i++)
+        {
+            var headerPos = position;
             Ensure(span, position, sizeof(int));
-            var length =
-              BinaryPrimitives.ReadInt32BigEndian(span[position..]);
+            var length = BinaryPrimitives.ReadInt32BigEndian(span[position..]);
             position += sizeof(int);
             if (length < 0)
             {
                 if (i == ordinal)
                 {
+                    if (hasSegment)
+                    {
+                        cursor.Array = segment.Array;
+                        cursor.Epoch = epoch;
+                        cursor.RowOffset = segment.Offset;
+                        cursor.RowLength = segment.Count;
+                        cursor.Count = count;
+                        cursor.LastOrdinal = ordinal;
+                        cursor.LastPos = headerPos;
+                    }
+
                     return new Field(default, IsNull: true);
                 }
 
@@ -1774,6 +1869,17 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
             Ensure(span, position, length);
             if (i == ordinal)
             {
+                if (hasSegment)
+                {
+                    cursor.Array = segment.Array;
+                    cursor.Epoch = epoch;
+                    cursor.RowOffset = segment.Offset;
+                    cursor.RowLength = segment.Count;
+                    cursor.Count = count;
+                    cursor.LastOrdinal = ordinal;
+                    cursor.LastPos = headerPos;
+                }
+
                 return new Field(
                   row.Slice(position, length),
                   IsNull: false);
@@ -1785,6 +1891,10 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
         throw new InvalidDataException(
           "PostgreSQL row ended before the requested field.");
     }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void ThrowOrdinalOutOfRange() =>
+        throw new ArgumentOutOfRangeException("ordinal");
 
     private static bool DecodeBooleanValue(
         SqlDataFormat format,

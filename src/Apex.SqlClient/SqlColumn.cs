@@ -1,7 +1,7 @@
 namespace Apex.SqlClient;
 
 /// <summary>Describes one result column.</summary>
-public sealed record SqlColumn(
+public readonly record struct SqlColumn(
     string Name,
     uint TypeId,
     short TypeSize,

@@ -1,10 +1,9 @@
-using System.Runtime.CompilerServices;
 using Apex.SqlClient;
 using Apex.SqlClient.Internal;
 
 namespace Apex.PgClient;
 
-public sealed class PgPool : ISqlPool
+public sealed class PgPool : ISqlPool, ISqlResultReaderConnection
 {
     private readonly SqlConnectionPool<PgConnection> _pool;
 
@@ -30,6 +29,18 @@ public sealed class PgPool : ISqlPool
         CancellationToken cancellationToken = default) =>
         _pool.GetConnectionAsync(cancellationToken);
 
+    public ValueTask<ISqlRowReader> ExecuteReaderAsync(
+        string sql,
+        SqlParameters parameters = default,
+        CancellationToken cancellationToken = default) =>
+        _pool.ExecuteReaderAsync(sql, parameters, cancellationToken);
+
+    ValueTask<ISqlRowReader> ISqlResultReaderConnection.ExecuteResultReaderAsync(
+        string sql,
+        SqlParameters parameters,
+        CancellationToken cancellationToken) =>
+        ((ISqlResultReaderConnection)_pool).ExecuteResultReaderAsync(sql, parameters, cancellationToken);
+
     public ValueTask<SqlRowSet> QueryAsync(
         string sql,
         CancellationToken cancellationToken = default) =>
@@ -52,21 +63,12 @@ public sealed class PgPool : ISqlPool
         CancellationToken cancellationToken = default) =>
         _pool.ExecuteAsync(sql, parameters, cancellationToken);
 
-    public async IAsyncEnumerable<SqlRow> StreamAsync(
+    public IAsyncEnumerable<SqlRow> StreamAsync(
         string sql,
         SqlParameters parameters = default,
         int fetchSize = 50,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        await foreach (var row in _pool.StreamAsync(
-                           sql,
-                           parameters,
-                           fetchSize,
-                           cancellationToken).ConfigureAwait(false))
-        {
-            yield return row;
-        }
-    }
+        CancellationToken cancellationToken = default) =>
+        _pool.StreamAsync(sql, parameters, fetchSize, cancellationToken);
 
     public ValueTask DisposeAsync() => _pool.DisposeAsync();
 }

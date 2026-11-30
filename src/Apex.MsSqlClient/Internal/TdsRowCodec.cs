@@ -1,12 +1,14 @@
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 namespace Apex.MsSqlClient.Internal;
 
 /// <summary>
 /// Decodes ROW, NBCROW and RETURNVALUE values that are fully in memory into the
-/// <see cref="TdsRowBuffer"/> row format: a 2-byte field count, then per field a 4-byte length
-/// (-1 for null) and the value bytes. Field framing comes from <see cref="TdsFieldLayout"/>;
-/// <see cref="TdsStreamingTokenReader"/> decodes the same layouts across packets.
+/// <see cref="TdsRowBuffer"/> format. Rows use an O(1) offset directory: a 2-byte field count,
+/// then per field a 4-byte end offset relative to the payload start (with bit 31 set for NULL),
+/// followed by the concatenated field bytes. Standalone RETURNVALUE values keep a 4-byte length
+/// (-1 for NULL) followed by value bytes.
 /// </summary>
 internal static class TdsRowCodec
 {
@@ -54,17 +56,16 @@ internal static class TdsRowCodec
             position = bitmapLength;
         }
 
-        row.Clear();
-        row.WriteUInt16LittleEndian(checked((ushort)count));
+        row.BeginRow(count);
         for (var i = 0; i < count; i++)
         {
             if (nullCompressed && (nullBitmap[i >> 3] & (1 << (i & 7))) != 0)
             {
-                row.WriteNull();
+                row.WriteRowNull();
                 continue;
             }
 
-            if (!TryReadField(source, ref position, columns[i].Layout, row))
+            if (!TryReadRowField(source, ref position, columns[i].Layout, row))
             {
                 return false;
             }
@@ -81,7 +82,7 @@ internal static class TdsRowCodec
     {
         value.Clear();
         var position = 0;
-        if (!TryReadField(reader.RemainingSpan, ref position, TdsFieldLayout.For(typeInfo), value))
+        if (!TryReadStandaloneField(reader.RemainingSpan, ref position, TdsFieldLayout.For(typeInfo), value))
         {
             throw InvalidRow();
         }
@@ -89,11 +90,81 @@ internal static class TdsRowCodec
         reader.Position += position;
     }
 
-    /// <summary>
-    /// Appends one field from <paramref name="source"/> at <paramref name="position"/>. Returns
-    /// <see langword="false"/> when the field is incomplete or invalid.
-    /// </summary>
-    private static bool TryReadField(
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryReadRowField(
+        ReadOnlySpan<byte> source,
+        ref int position,
+        TdsFieldLayout layout,
+        TdsRowBuffer row)
+    {
+        int length;
+        switch (layout.Kind)
+        {
+            case TdsFieldKind.Fixed:
+                length = layout.FixedLength;
+                break;
+            case TdsFieldKind.ByteLength:
+                if (position >= source.Length)
+                {
+                    return false;
+                }
+
+                length = source[position++];
+                if (length == 0)
+                {
+                    row.WriteRowNull();
+                    return true;
+                }
+
+                break;
+            case TdsFieldKind.UShortLength:
+                if (source.Length - position < sizeof(ushort))
+                {
+                    return false;
+                }
+
+                length = BinaryPrimitives.ReadUInt16LittleEndian(source[position..]);
+                position += sizeof(ushort);
+                if (length == ushort.MaxValue)
+                {
+                    row.WriteRowNull();
+                    return true;
+                }
+
+                break;
+            case TdsFieldKind.Plp:
+                return TryReadPlpRow(source, ref position, row);
+            case TdsFieldKind.TextPointer:
+                if (!TryReadTextPointerLength(source, ref position, out length))
+                {
+                    return false;
+                }
+
+                if (length < 0)
+                {
+                    row.WriteRowNull();
+                    return true;
+                }
+
+                break;
+            case TdsFieldKind.Null:
+                row.WriteRowNull();
+                return true;
+            default:
+                throw layout.Unsupported();
+        }
+
+        if (length > source.Length - position)
+        {
+            return false;
+        }
+
+        row.WriteRowValue(source.Slice(position, length));
+        position += length;
+        return true;
+    }
+
+    private static bool TryReadStandaloneField(
         ReadOnlySpan<byte> source,
         ref int position,
         TdsFieldLayout layout,
@@ -135,7 +206,7 @@ internal static class TdsRowCodec
 
                 break;
             case TdsFieldKind.Plp:
-                return TryReadPlp(source, ref position, row);
+                return TryReadPlpStandalone(source, ref position, row);
             case TdsFieldKind.TextPointer:
                 if (!TryReadTextPointerLength(source, ref position, out length))
                 {
@@ -166,11 +237,6 @@ internal static class TdsRowCodec
         return true;
     }
 
-    /// <summary>
-    /// Reads a legacy LOB header. <paramref name="length"/> is -1 for a null value (no text
-    /// pointer). Returns <see langword="false"/> when the header is incomplete or its length is
-    /// negative.
-    /// </summary>
     private static bool TryReadTextPointerLength(
         ReadOnlySpan<byte> source,
         ref int position,
@@ -207,7 +273,56 @@ internal static class TdsRowCodec
         return true;
     }
 
-    private static bool TryReadPlp(ReadOnlySpan<byte> source, ref int position, TdsRowBuffer row)
+    private static bool TryReadPlpRow(ReadOnlySpan<byte> source, ref int position, TdsRowBuffer row)
+    {
+        if (source.Length - position < sizeof(ulong))
+        {
+            return false;
+        }
+
+        var totalLength = BinaryPrimitives.ReadUInt64LittleEndian(source[position..]);
+        position += sizeof(ulong);
+        if (totalLength == ulong.MaxValue)
+        {
+            row.WriteRowNull();
+            return true;
+        }
+
+        var valueOffset = row.WrittenCount;
+        while (true)
+        {
+            if (source.Length - position < sizeof(uint))
+            {
+                return false;
+            }
+
+            var chunkLength = BinaryPrimitives.ReadUInt32LittleEndian(source[position..]);
+            position += sizeof(uint);
+            if (chunkLength == 0)
+            {
+                break;
+            }
+
+            if (chunkLength > (uint)(source.Length - position))
+            {
+                return false;
+            }
+
+            row.Write(source.Slice(position, (int)chunkLength));
+            position += (int)chunkLength;
+        }
+
+        var valueLength = row.WrittenCount - valueOffset;
+        if (!PlpLengthMatches(totalLength, valueLength))
+        {
+            return false;
+        }
+
+        row.CompleteRowVariableField();
+        return true;
+    }
+
+    private static bool TryReadPlpStandalone(ReadOnlySpan<byte> source, ref int position, TdsRowBuffer row)
     {
         if (source.Length - position < sizeof(ulong))
         {
@@ -251,7 +366,6 @@ internal static class TdsRowCodec
         var valueLength = row.WrittenCount - valueOffset;
         if (!PlpLengthMatches(totalLength, valueLength))
         {
-            // Invalid; the incremental reader reports it.
             return false;
         }
 
@@ -259,7 +373,7 @@ internal static class TdsRowCodec
         return true;
     }
 
-    /// <summary>Checks a PLP value against its declared length and writes its field length.</summary>
+    /// <summary>Checks a standalone PLP value against its declared length and writes its field length.</summary>
     internal static void CompletePlp(
         TdsRowBuffer row,
         int lengthOffset,
@@ -274,6 +388,22 @@ internal static class TdsRowCodec
         }
 
         row.PatchInt32LittleEndian(lengthOffset, valueLength);
+    }
+
+    /// <summary>Checks a row PLP field against its declared length and records its end offset in the row directory.</summary>
+    internal static void CompleteRowPlp(
+        TdsRowBuffer row,
+        int valueOffset,
+        ulong totalLength)
+    {
+        var valueLength = checked(row.WrittenCount - valueOffset);
+        if (!PlpLengthMatches(totalLength, valueLength))
+        {
+            throw new InvalidDataException(
+              $"SQL Server PLP value declared {totalLength} bytes but contained {valueLength}.");
+        }
+
+        row.CompleteRowVariableField();
     }
 
     internal const ulong UnknownPlpLength = 0xFFFF_FFFF_FFFF_FFFE;

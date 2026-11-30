@@ -51,7 +51,9 @@ internal sealed class ApexOperationCancellation : IDisposable
 
     internal ApexOperationCancellation(CancellationToken callerToken, int timeoutSeconds)
     {
-        _source = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+        _source = callerToken.CanBeCanceled
+            ? CancellationTokenSource.CreateLinkedTokenSource(callerToken)
+            : new CancellationTokenSource();
         // Captured once: CancellationTokenSource.Token throws after disposal, which an exception filter would
         // swallow, silently skipping the translation.
         _token = _source.Token;
@@ -116,67 +118,4 @@ internal sealed class ApexOperationCancellation : IDisposable
     }
 
     public void Dispose() => _source.Dispose();
-}
-
-internal static class ApexExceptionBoundary
-{
-    internal static T Invoke<T>(Func<T> operation, Func<SqlClientException, DbException> translate)
-    {
-        try
-        {
-            return operation();
-        }
-        catch (SqlClientException exception)
-        {
-            throw translate(exception);
-        }
-    }
-
-    internal static async Task RunAsync(Func<Task> operation, Func<SqlClientException, DbException> translate)
-    {
-        try
-        {
-            await operation().ConfigureAwait(false);
-        }
-        catch (SqlClientException exception)
-        {
-            throw translate(exception);
-        }
-    }
-
-    internal static async Task<T> RunAsync<T>(Func<Task<T>> operation, Func<SqlClientException, DbException> translate)
-    {
-        try
-        {
-            return await operation().ConfigureAwait(false);
-        }
-        catch (SqlClientException exception)
-        {
-            throw translate(exception);
-        }
-    }
-
-    internal static async ValueTask RunValueAsync(Func<ValueTask> operation, Func<SqlClientException, DbException> translate)
-    {
-        try
-        {
-            await operation().ConfigureAwait(false);
-        }
-        catch (SqlClientException exception)
-        {
-            throw translate(exception);
-        }
-    }
-
-    internal static async ValueTask<T> RunValueAsync<T>(Func<ValueTask<T>> operation, Func<SqlClientException, DbException> translate)
-    {
-        try
-        {
-            return await operation().ConfigureAwait(false);
-        }
-        catch (SqlClientException exception)
-        {
-            throw translate(exception);
-        }
-    }
 }

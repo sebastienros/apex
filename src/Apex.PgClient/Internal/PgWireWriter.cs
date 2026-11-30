@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,6 +12,24 @@ namespace Apex.PgClient.Internal;
 internal sealed class PgWireWriter
 {
     private static readonly Encoding s_utf8 = new UTF8Encoding(false, true);
+
+    // Execute("", 0) + Sync: 'E' len=9 "" int32(0) + 'S' len=4
+    private static ReadOnlySpan<byte> ExecuteUnnamedAndSyncBytes =>
+        [(byte)'E', 0, 0, 0, 9, 0, 0, 0, 0, 0, (byte)'S', 0, 0, 0, 4];
+
+    // DescribePortal("") + Execute("", 0) + Sync
+    private static ReadOnlySpan<byte> DescribePortalExecuteUnnamedAndSyncBytes =>
+        [(byte)'D', 0, 0, 0, 6, (byte)'P', 0, (byte)'E', 0, 0, 0, 9, 0, 0, 0, 0, 0, (byte)'S', 0, 0, 0, 4];
+
+    // Unnamed Bind(0 params, binary result) + DescribePortal("") + Execute("", 0) + Sync
+    private static ReadOnlySpan<byte> UnnamedBindDescribeExecuteSyncNoParamsBytes =>
+    [
+        (byte)'B', 0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1,
+        (byte)'D', 0, 0, 0, 6, (byte)'P', 0,
+        (byte)'E', 0, 0, 0, 9, 0, 0, 0, 0, 0,
+        (byte)'S', 0, 0, 0, 4,
+    ];
+
     private readonly Stream _stream;
     private readonly ArrayBufferWriter<byte> _writer = new(16 * 1024);
     private readonly PgTypeRegistry _typeRegistry;
@@ -25,29 +44,35 @@ internal sealed class PgWireWriter
         PgConnectOptions options,
         CancellationToken cancellationToken)
     {
-        ArrayBufferWriter<byte> payload = new();
-        payload.WriteInt32(196608);
-        payload.WriteCString("user");
-        payload.WriteCString(options.Username);
-        payload.WriteCString("database");
-        payload.WriteCString(options.Database);
+        var start = _writer.WrittenCount;
+        _writer.GetSpan(sizeof(int));
+        _writer.Advance(sizeof(int));
+        _writer.WriteInt32(196608);
+        _writer.WriteCString("user");
+        _writer.WriteCString(options.Username);
+        _writer.WriteCString("database");
+        _writer.WriteCString(options.Database);
         foreach ((var key, var value) in options.Properties)
         {
-            payload.WriteCString(key);
-            payload.WriteCString(value);
+            _writer.WriteCString(key);
+            _writer.WriteCString(value);
         }
 
-        payload.WriteByte(0);
-        return WriteUntypedAsync(payload.WrittenMemory, cancellationToken);
+        _writer.WriteByte(0);
+        var length = checked(_writer.WrittenCount - start);
+        var written = MemoryMarshal.AsMemory(_writer.WrittenMemory).Span;
+        BinaryPrimitives.WriteInt32BigEndian(written.Slice(start, sizeof(int)), length);
+        return FlushAsync(cancellationToken);
     }
 
     public ValueTask WritePasswordAsync(
         string password,
         CancellationToken cancellationToken)
     {
-        ArrayBufferWriter<byte> payload = new();
-        payload.WriteCString(password);
-        return WriteTypedAsync((byte)'p', payload.WrittenMemory, cancellationToken);
+        var msg = BeginMessage((byte)'p');
+        _writer.WriteCString(password);
+        EndMessage(msg);
+        return FlushAsync(cancellationToken);
     }
 
     public ValueTask WriteSaslInitialAsync(
@@ -55,29 +80,41 @@ internal sealed class PgWireWriter
         string message,
         CancellationToken cancellationToken)
     {
-        ArrayBufferWriter<byte> payload = new();
-        payload.WriteCString(mechanism);
+        var msg = BeginMessage((byte)'p');
+        _writer.WriteCString(mechanism);
         var byteCount = s_utf8.GetByteCount(message);
-        payload.WriteInt32(byteCount);
-        payload.WriteUtf8(message);
-        return WriteTypedAsync((byte)'p', payload.WrittenMemory, cancellationToken);
+        _writer.WriteInt32(byteCount);
+        _writer.WriteUtf8(message);
+        EndMessage(msg);
+        return FlushAsync(cancellationToken);
     }
 
     public ValueTask WriteSaslResponseAsync(
         string message,
         CancellationToken cancellationToken)
     {
-        ArrayBufferWriter<byte> payload = new();
-        payload.WriteUtf8(message);
-        return WriteTypedAsync((byte)'p', payload.WrittenMemory, cancellationToken);
+        var msg = BeginMessage((byte)'p');
+        _writer.WriteUtf8(message);
+        EndMessage(msg);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WriteQueryAsync(
-        string sql,
-        CancellationToken cancellationToken,
-        bool flush = true)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void WriteQuery(string sql)
     {
         PgBufferWriterExtensions.ThrowIfContainsNull(sql);
+        if (sql.Length <= 2048)
+        {
+            var maxBytes = s_utf8.GetMaxByteCount(sql.Length);
+            var span = _writer.GetSpan(6 + maxBytes);
+            span[0] = (byte)'Q';
+            var written = s_utf8.GetBytes(sql, span[5..]);
+            span[5 + written] = 0;
+            BinaryPrimitives.WriteInt32BigEndian(span[1..], sizeof(int) + written + 1);
+            _writer.Advance(6 + written);
+            return;
+        }
+
         var byteCount = s_utf8.GetByteCount(sql);
         var messageLength = checked(sizeof(int) + byteCount + 1);
         var totalLength = checked(1 + messageLength);
@@ -86,33 +123,29 @@ internal sealed class PgWireWriter
         BinaryPrimitives.WriteInt32BigEndian(
           message[1..],
           messageLength);
-        var written = s_utf8.GetBytes(sql, message[5..]);
-        message[5 + written] = 0;
+        var actual = s_utf8.GetBytes(sql, message[5..]);
+        message[5 + actual] = 0;
         _writer.Advance(totalLength);
-        if (flush)
-        {
-            await FlushAsync(cancellationToken).ConfigureAwait(false);
-        }
     }
 
-    public async ValueTask WriteExtendedQueryAsync(
+    public ValueTask WriteQueryAsync(
         string sql,
-        SqlParameters parameters,
         CancellationToken cancellationToken,
         bool flush = true)
+    {
+        WriteQuery(sql);
+        return flush ? FlushAsync(cancellationToken) : ValueTask.CompletedTask;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void WriteExtendedQuery(string sql, SqlParameters parameters)
     {
         if (parameters.Count == 0)
         {
             WriteParseUnnamed(sql);
-            WriteBindDescribeExecuteNoParameters(
-              portalName: string.Empty,
-              statementName: string.Empty,
-              fetchSize: 0);
-            if (flush)
-            {
-                await FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-
+            var tail = _writer.GetSpan(UnnamedBindDescribeExecuteSyncNoParamsBytes.Length);
+            UnnamedBindDescribeExecuteSyncNoParamsBytes.CopyTo(tail);
+            _writer.Advance(UnnamedBindDescribeExecuteSyncNoParamsBytes.Length);
             return;
         }
 
@@ -120,21 +153,26 @@ internal sealed class PgWireWriter
         try
         {
             WriteParseUnnamed(sql);
-            WriteBindDescribeExecute(string.Empty, string.Empty, parameters, 0);
+            WriteBindDescribeExecuteUnnamedPortal(ReadOnlySpan<byte>.Empty, parameters, describePortal: true);
         }
         catch
         {
             RollbackTo(mark);
             throw;
         }
-
-        if (flush)
-        {
-            await FlushAsync(cancellationToken).ConfigureAwait(false);
-        }
     }
 
-    public async ValueTask WriteExtendedQueryAsync(
+    public ValueTask WriteExtendedQueryAsync(
+        string sql,
+        SqlParameters parameters,
+        CancellationToken cancellationToken,
+        bool flush = true)
+    {
+        WriteExtendedQuery(sql, parameters);
+        return flush ? FlushAsync(cancellationToken) : ValueTask.CompletedTask;
+    }
+
+    public ValueTask WriteExtendedQueryAsync(
         string sql,
         PgParameters parameters,
         CancellationToken cancellationToken)
@@ -151,10 +189,10 @@ internal sealed class PgWireWriter
             throw;
         }
 
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WriteBatchAsync(
+    public ValueTask WriteBatchAsync(
         PgBatch batch,
         CancellationToken cancellationToken)
     {
@@ -180,30 +218,57 @@ internal sealed class PgWireWriter
         }
 
         WriteTyped((byte)'S', ReadOnlySpan<byte>.Empty);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WritePrepareAsync(
+    public ValueTask WritePrepareAsync(
         string name,
         string sql,
         CancellationToken cancellationToken)
     {
-        ArrayBufferWriter<byte> parse = new();
-        parse.WriteCString(name);
-        parse.WriteCString(sql);
-        parse.WriteInt16(0);
-        WriteTyped((byte)'P', parse.WrittenSpan);
+        var parse = BeginMessage((byte)'P');
+        _writer.WriteCString(name);
+        _writer.WriteCString(sql);
+        _writer.WriteInt16(0);
+        EndMessage(parse);
         WriteDescribeStatement(name);
         WriteTyped((byte)'S', ReadOnlySpan<byte>.Empty);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WritePreparedQueryAsync(
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void WriteRawBytes(ReadOnlySpan<byte> wireBytes)
+    {
+        var dest = _writer.GetSpan(wireBytes.Length);
+        wireBytes.CopyTo(dest);
+        _writer.Advance(wireBytes.Length);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void WritePreparedQueryCString(
+        ReadOnlySpan<byte> statementNameCString,
+        SqlParameters parameters,
+        bool describePortal = false)
+    {
+        // Strip trailing NUL when passing to helper that writes statementNameBytes + NUL.
+        var nameWithoutNull = statementNameCString.Length > 0 && statementNameCString[^1] == 0
+            ? statementNameCString[..^1]
+            : statementNameCString;
+        if (parameters.Count == 0)
+        {
+            WriteBindDescribeExecuteUnnamedPortalNoParameters(nameWithoutNull, describePortal);
+        }
+        else
+        {
+            WriteBindDescribeExecuteUnnamedPortal(nameWithoutNull, parameters, describePortal);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void WritePreparedQuery(
         string name,
         SqlParameters parameters,
-        CancellationToken cancellationToken,
-        bool describePortal = true,
-        bool flush = true)
+        bool describePortal = true)
     {
         if (parameters.Count == 0)
         {
@@ -222,11 +287,17 @@ internal sealed class PgWireWriter
                 fetchSize: 0,
                 describePortal);
         }
+    }
 
-        if (flush)
-        {
-            await FlushAsync(cancellationToken).ConfigureAwait(false);
-        }
+    public ValueTask WritePreparedQueryAsync(
+        string name,
+        SqlParameters parameters,
+        CancellationToken cancellationToken,
+        bool describePortal = true,
+        bool flush = true)
+    {
+        WritePreparedQuery(name, parameters, describePortal);
+        return flush ? FlushAsync(cancellationToken) : ValueTask.CompletedTask;
     }
 
     // Drops messages appended after mark when building a command fails (for example a
@@ -244,45 +315,58 @@ internal sealed class PgWireWriter
         _writer.Advance(mark);
     }
 
-    public async ValueTask FlushAsync(CancellationToken cancellationToken)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ValueTask FlushAsync(CancellationToken cancellationToken)
     {
         if (_writer.WrittenCount == 0)
         {
-            return;
+            return ValueTask.CompletedTask;
         }
 
-        await _stream.WriteAsync(
-            _writer.WrittenMemory,
-            cancellationToken).ConfigureAwait(false);
+        var write = _stream.WriteAsync(_writer.WrittenMemory, cancellationToken);
+        if (write.IsCompletedSuccessfully)
+        {
+            write.GetAwaiter().GetResult();
+            _writer.ResetWrittenCount();
+            return ValueTask.CompletedTask;
+        }
+
+        return AwaitFlushAsync(write);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AwaitFlushAsync(ValueTask write)
+    {
+        await write.ConfigureAwait(false);
         // Clear() would zero every written byte on each flush; the bytes are overwritten anyway.
         _writer.ResetWrittenCount();
     }
 
-    public async ValueTask WriteCopyDataAsync(
+    public ValueTask WriteCopyDataAsync(
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken)
     {
         WriteTyped((byte)'d', payload.Span);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WriteCopyDoneAsync(CancellationToken cancellationToken)
+    public ValueTask WriteCopyDoneAsync(CancellationToken cancellationToken)
     {
         WriteTyped((byte)'c', ReadOnlySpan<byte>.Empty);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WriteCopyFailAsync(
+    public ValueTask WriteCopyFailAsync(
         string message,
         CancellationToken cancellationToken)
     {
-        ArrayBufferWriter<byte> payload = new();
-        payload.WriteCString(message);
-        WriteTyped((byte)'f', payload.WrittenSpan);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        var fail = BeginMessage((byte)'f');
+        _writer.WriteCString(message);
+        EndMessage(fail);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WriteOpenPortalAsync(
+    public ValueTask WriteOpenPortalAsync(
         string portalName,
         string statementName,
         SqlParameters parameters,
@@ -290,41 +374,41 @@ internal sealed class PgWireWriter
         CancellationToken cancellationToken)
     {
         WriteBindDescribeExecute(portalName, statementName, parameters, fetchSize);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WriteExecutePortalAsync(
+    public ValueTask WriteExecutePortalAsync(
         string portalName,
         int fetchSize,
         CancellationToken cancellationToken)
     {
         WriteExecute(portalName, fetchSize);
         WriteTyped((byte)'S', ReadOnlySpan<byte>.Empty);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WriteClosePortalAsync(
+    public ValueTask WriteClosePortalAsync(
         string portalName,
         CancellationToken cancellationToken)
     {
-        ArrayBufferWriter<byte> close = new();
-        close.WriteByte((byte)'P');
-        close.WriteCString(portalName);
-        WriteTyped((byte)'C', close.WrittenSpan);
+        var close = BeginMessage((byte)'C');
+        _writer.WriteByte((byte)'P');
+        _writer.WriteCString(portalName);
+        EndMessage(close);
         WriteTyped((byte)'S', ReadOnlySpan<byte>.Empty);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
-    public async ValueTask WriteCloseStatementAsync(
+    public ValueTask WriteCloseStatementAsync(
         string name,
         CancellationToken cancellationToken)
     {
-        ArrayBufferWriter<byte> close = new();
-        close.WriteByte((byte)'S');
-        close.WriteCString(name);
-        WriteTyped((byte)'C', close.WrittenSpan);
+        var close = BeginMessage((byte)'C');
+        _writer.WriteByte((byte)'S');
+        _writer.WriteCString(name);
+        EndMessage(close);
         WriteTyped((byte)'S', ReadOnlySpan<byte>.Empty);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
     public ValueTask WriteTerminateAsync(CancellationToken cancellationToken) =>
@@ -347,33 +431,104 @@ internal sealed class PgWireWriter
         return "md5" + Convert.ToHexStringLower(secondHash);
     }
 
-    private async ValueTask WriteUntypedAsync(
-        ReadOnlyMemory<byte> payload,
-        CancellationToken cancellationToken)
-    {
-        var length = _writer.GetSpan(sizeof(int));
-        BinaryPrimitives.WriteInt32BigEndian(length, checked(payload.Length + sizeof(int)));
-        _writer.Advance(sizeof(int));
-        _writer.Write(payload.Span);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async ValueTask WriteTypedAsync(
+    private ValueTask WriteTypedAsync(
         byte type,
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken)
     {
         WriteTyped(type, payload.Span);
-        await FlushAsync(cancellationToken).ConfigureAwait(false);
+        return FlushAsync(cancellationToken);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteTyped(byte type, ReadOnlySpan<byte> payload)
     {
-        var header = _writer.GetSpan(5);
+        var header = _writer.GetSpan(5 + payload.Length);
         header[0] = type;
         BinaryPrimitives.WriteInt32BigEndian(header[1..], checked(payload.Length + sizeof(int)));
-        _writer.Advance(5);
-        _writer.Write(payload);
+        payload.CopyTo(header[5..]);
+        _writer.Advance(5 + payload.Length);
+    }
+
+    private void WriteBindDescribeExecuteUnnamedPortalNoParameters(
+        ReadOnlySpan<byte> statementNameUtf8,
+        bool describePortal)
+    {
+        var trailer = describePortal ? DescribePortalExecuteUnnamedAndSyncBytes : ExecuteUnnamedAndSyncBytes;
+        // 'B' (1) + len (4) + portal "" (1) + stmt (N) + NUL (1) + 4x int16 (8) = 15 + N
+        var bindTotal = 15 + statementNameUtf8.Length;
+        var span = _writer.GetSpan(bindTotal + trailer.Length);
+        span[0] = (byte)'B';
+        BinaryPrimitives.WriteInt32BigEndian(span[1..], bindTotal - 1);
+        span[5] = 0; // unnamed portal
+        statementNameUtf8.CopyTo(span[6..]);
+        var pos = 6 + statementNameUtf8.Length;
+        span[pos] = 0;
+        span[pos + 1] = 0;
+        span[pos + 2] = 0;
+        span[pos + 3] = 0;
+        span[pos + 4] = 0;
+        span[pos + 5] = 0;
+        span[pos + 6] = 1;
+        span[pos + 7] = 0;
+        span[pos + 8] = 1;
+        trailer.CopyTo(span[bindTotal..]);
+        _writer.Advance(bindTotal + trailer.Length);
+    }
+
+    private void WriteBindDescribeExecuteUnnamedPortal(
+        ReadOnlySpan<byte> statementNameUtf8,
+        SqlParameters parameters,
+        bool describePortal)
+    {
+        var mark = _writer.WrittenCount;
+        try
+        {
+            var paramSpan = parameters.Span;
+            var count = paramSpan.Length;
+            // 'B' (1) + len (4) + portal "" (1) + stmt (N) + NUL (1) + formatsCount=0 (2) + paramCount (2) = 11 + N
+            var prefixLen = 11 + statementNameUtf8.Length;
+            var head = _writer.GetSpan(prefixLen);
+            head[0] = (byte)'B';
+            head[5] = 0; // unnamed portal
+            statementNameUtf8.CopyTo(head[6..]);
+            var p = 6 + statementNameUtf8.Length;
+            head[p] = 0;
+            head[p + 1] = 0;
+            head[p + 2] = 0;
+            BinaryPrimitives.WriteInt16BigEndian(head[(p + 3)..], checked((short)count));
+            _writer.Advance(prefixLen);
+
+            for (var i = 0; i < count; i++)
+            {
+                ref readonly var value = ref paramSpan[i];
+                if (value.IsNull)
+                {
+                    _writer.WriteInt32(-1);
+                    continue;
+                }
+
+                WriteTextParameter(in value);
+            }
+
+            var trailer = describePortal ? DescribePortalExecuteUnnamedAndSyncBytes : ExecuteUnnamedAndSyncBytes;
+            var tail = _writer.GetSpan(4 + trailer.Length);
+            tail[0] = 0;
+            tail[1] = 1;
+            tail[2] = 0;
+            tail[3] = 1;
+            trailer.CopyTo(tail[4..]);
+            _writer.Advance(4 + trailer.Length);
+
+            var bindPayloadLen = checked(_writer.WrittenCount - trailer.Length - mark - 1);
+            var written = MemoryMarshal.AsMemory(_writer.WrittenMemory).Span;
+            BinaryPrimitives.WriteInt32BigEndian(written.Slice(mark + 1, sizeof(int)), bindPayloadLen);
+        }
+        catch
+        {
+            RollbackTo(mark);
+            throw;
+        }
     }
 
     private void WriteBindDescribeExecute(
@@ -383,26 +538,34 @@ internal sealed class PgWireWriter
         int fetchSize,
         bool describePortal = true)
     {
-        // Bind is written straight into the connection buffer; a parameter that fails to format
-        // must not leave half a message behind for the next flush.
+        if (portalName.Length == 0 && fetchSize == 0 && statementName.Length <= 64)
+        {
+            PgBufferWriterExtensions.ThrowIfContainsNull(statementName);
+            Span<byte> nameUtf8 = stackalloc byte[256];
+            var nameLen = statementName.Length == 0 ? 0 : s_utf8.GetBytes(statementName, nameUtf8);
+            WriteBindDescribeExecuteUnnamedPortal(nameUtf8[..nameLen], parameters, describePortal);
+            return;
+        }
+
         var mark = _writer.WrittenCount;
         try
         {
+            var paramSpan = parameters.Span;
             var bind = BeginMessage((byte)'B');
             _writer.WriteCString(portalName);
             _writer.WriteCString(statementName);
             _writer.WriteInt16(0);
-            _writer.WriteInt16(checked((short)parameters.Count));
-            for (var i = 0; i < parameters.Count; i++)
+            _writer.WriteInt16(checked((short)paramSpan.Length));
+            for (var i = 0; i < paramSpan.Length; i++)
             {
-                var value = parameters[i];
+                ref readonly var value = ref paramSpan[i];
                 if (value.IsNull)
                 {
                     _writer.WriteInt32(-1);
                     continue;
                 }
 
-                WriteTextParameter(value);
+                WriteTextParameter(in value);
             }
 
             _writer.WriteInt16(1);
@@ -426,7 +589,8 @@ internal sealed class PgWireWriter
 
     // Writes a length-prefixed text parameter. Scalars format straight into the buffer with the
     // same invariant formatting PgTextCodec.FormatParameter uses; other kinds go through it.
-    private void WriteTextParameter(SqlValue value)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteTextParameter(in SqlValue value)
     {
         switch (value.Kind)
         {
@@ -447,6 +611,18 @@ internal sealed class PgWireWriter
                 return;
             case SqlValueKind.Guid when WriteFormatted(value.Get<Guid>(), 36, "D"):
                 return;
+            case SqlValueKind.DateOnly when WriteFormatted(value.Get<DateOnly>(), 16, "yyyy-MM-dd"):
+                return;
+            case SqlValueKind.TimeOnly when WriteFormatted(value.Get<TimeOnly>(), 20, "HH:mm:ss.fffffff"):
+                return;
+            case SqlValueKind.DateTimeOffset when WriteFormatted(value.Get<DateTimeOffset>(), 40, "yyyy-MM-dd HH:mm:ss.fffffffzzz"):
+                return;
+            case SqlValueKind.Bytes:
+                WriteHexBytesParameter(value.GetRequired<byte[]>());
+                return;
+            case SqlValueKind.ReadOnlyMemory:
+                WriteHexBytesParameter(value.Get<ReadOnlyMemory<byte>>().Span);
+                return;
             case SqlValueKind.String:
                 WriteParameterText(value.GetRequired<string>());
                 return;
@@ -456,6 +632,18 @@ internal sealed class PgWireWriter
         }
     }
 
+    private void WriteHexBytesParameter(ReadOnlySpan<byte> bytes)
+    {
+        var textLength = checked(2 + (bytes.Length * 2));
+        var destination = _writer.GetSpan(sizeof(int) + textLength);
+        BinaryPrimitives.WriteInt32BigEndian(destination, textLength);
+        destination[4] = (byte)'\\';
+        destination[5] = (byte)'x';
+        _ = Convert.TryToHexStringLower(bytes, destination.Slice(6, bytes.Length * 2), out _);
+        _writer.Advance(sizeof(int) + textLength);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool WriteFormatted<T>(T value, int maximumLength, ReadOnlySpan<char> format = default)
         where T : IUtf8SpanFormattable
     {
@@ -470,10 +658,13 @@ internal sealed class PgWireWriter
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteParameterBytes(ReadOnlySpan<byte> value)
     {
-        _writer.WriteInt32(value.Length);
-        _writer.Write(value);
+        var dest = _writer.GetSpan(sizeof(int) + value.Length);
+        BinaryPrimitives.WriteInt32BigEndian(dest, value.Length);
+        value.CopyTo(dest[sizeof(int)..]);
+        _writer.Advance(sizeof(int) + value.Length);
     }
 
     private void WriteParameterText(string text)
@@ -564,8 +755,6 @@ internal sealed class PgWireWriter
         EndMessage(parse);
     }
 
-    // Reserves the type byte and length of a message written directly into the buffer and
-    // returns its offset; EndMessage backfills the length once the body is complete.
     private int BeginMessage(byte type)
     {
         var start = _writer.WrittenCount;
@@ -578,7 +767,6 @@ internal sealed class PgWireWriter
     private void EndMessage(int start)
     {
         var length = checked(_writer.WrittenCount - start - 1);
-        // GetSpan may have moved the buffer since BeginMessage, so look it up again.
         var written = MemoryMarshal.AsMemory(_writer.WrittenMemory).Span;
         BinaryPrimitives.WriteInt32BigEndian(written.Slice(start + 1, sizeof(int)), length);
     }
@@ -599,13 +787,31 @@ internal sealed class PgWireWriter
         EndMessage(describe);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteParseUnnamed(string sql)
     {
         PgBufferWriterExtensions.ThrowIfContainsNull(sql);
+        if (sql.Length <= 2048)
+        {
+            var maxBytes = s_utf8.GetMaxByteCount(sql.Length);
+            var span = _writer.GetSpan(9 + maxBytes);
+            span[0] = (byte)'P';
+            span[5] = 0; // unnamed statement
+            var written = s_utf8.GetBytes(sql, span[6..]);
+            var pos = 6 + written;
+            span[pos] = 0;
+            span[pos + 1] = 0;
+            span[pos + 2] = 0;
+            var payloadLength = 1 + written + 1 + sizeof(short);
+            BinaryPrimitives.WriteInt32BigEndian(span[1..], payloadLength + sizeof(int));
+            _writer.Advance(5 + payloadLength);
+            return;
+        }
+
         var sqlLength = s_utf8.GetByteCount(sql);
-        var payloadLength = checked(1 + sqlLength + 1 + sizeof(short));
-        var totalLength = checked(5 + payloadLength);
-        var messageLength = checked(payloadLength + sizeof(int));
+        var fullPayloadLength = checked(1 + sqlLength + 1 + sizeof(short));
+        var totalLength = checked(5 + fullPayloadLength);
+        var messageLength = checked(fullPayloadLength + sizeof(int));
         var message = _writer.GetSpan(totalLength);
         message[0] = (byte)'P';
         BinaryPrimitives.WriteInt32BigEndian(
@@ -625,6 +831,15 @@ internal sealed class PgWireWriter
         int fetchSize,
         bool describePortal = true)
     {
+        if (portalName.Length == 0 && fetchSize == 0 && statementName.Length <= 64)
+        {
+            PgBufferWriterExtensions.ThrowIfContainsNull(statementName);
+            Span<byte> nameUtf8 = stackalloc byte[256];
+            var nameLen = statementName.Length == 0 ? 0 : s_utf8.GetBytes(statementName, nameUtf8);
+            WriteBindDescribeExecuteUnnamedPortalNoParameters(nameUtf8[..nameLen], describePortal);
+            return;
+        }
+
         var bind = BeginMessage((byte)'B');
         _writer.WriteCString(portalName);
         _writer.WriteCString(statementName);
@@ -679,6 +894,16 @@ internal static class PgBufferWriterExtensions
     public static void WriteCString(this IBufferWriter<byte> writer, string value)
     {
         ThrowIfContainsNull(value);
+        if (value.Length <= 256)
+        {
+            var max = s_utf8.GetMaxByteCount(value.Length);
+            var span = writer.GetSpan(max + 1);
+            var written = s_utf8.GetBytes(value, span);
+            span[written] = 0;
+            writer.Advance(written + 1);
+            return;
+        }
+
         writer.WriteUtf8(value);
         writer.WriteByte(0);
     }
@@ -693,9 +918,18 @@ internal static class PgBufferWriterExtensions
 
     public static void WriteUtf8(this IBufferWriter<byte> writer, string value)
     {
+        if (value.Length <= 256)
+        {
+            var max = s_utf8.GetMaxByteCount(value.Length);
+            var span = writer.GetSpan(max);
+            var written = s_utf8.GetBytes(value, span);
+            writer.Advance(written);
+            return;
+        }
+
         var byteCount = s_utf8.GetByteCount(value);
         var destination = writer.GetSpan(byteCount);
-        var written = s_utf8.GetBytes(value, destination);
-        writer.Advance(written);
+        var actual = s_utf8.GetBytes(value, destination);
+        writer.Advance(actual);
     }
 }

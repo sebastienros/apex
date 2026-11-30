@@ -11,48 +11,148 @@ public sealed partial class MySqlConnection
 {
     private static readonly Task<bool> s_notKilled = Task.FromResult(false);
 
+    private static readonly Func<TextQueryState, CancellationToken, ValueTask> s_sendTextQuery =
+        static (state, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            state.Connection._writer.WriteTextCommand(MySqlCommand.Query, state.Sql);
+            return ValueTask.CompletedTask;
+        };
+    private static readonly Func<TextQueryState, CancellationToken, ValueTask<SqlRowSet>> s_receiveTextQueryRows =
+        static (state, _) => state.Connection.ReceiveQueryRowsFastOrCancelableAsync(binary: false, state.CancellationToken);
+    private static readonly Func<TextQueryState, CancellationToken, ValueTask<SqlCommandResult>> s_receiveTextCommandResult =
+        static (state, _) => state.Connection.ReceiveCommandResultFastOrCancelableAsync(binary: false, state.CancellationToken);
+
+    private static readonly Func<ParamQueryState, CancellationToken, ValueTask> s_noopParamSend =
+        static (_, _) => ValueTask.CompletedTask;
+    private static readonly Func<ParamQueryState, CancellationToken, ValueTask<SqlRowSet>> s_receiveParamQueryRows =
+        static (state, _) => state.Connection.PrepareAndExecuteRowsAsync(state.Sql, state.Parameters, state.CancellationToken);
+    private static readonly Func<ParamQueryState, CancellationToken, ValueTask<SqlCommandResult>> s_receiveParamCommandResult =
+        static (state, _) => state.Connection.PrepareAndExecuteNonQueryAsync(state.Sql, state.Parameters, state.CancellationToken);
+
+    private static readonly Func<PreparedQueryState, CancellationToken, ValueTask> s_sendPrepared =
+        static (state, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            state.Connection.WriteExecute(state.Statement, state.Parameters, MySqlCursorType.NoCursor);
+            return ValueTask.CompletedTask;
+        };
+    private static readonly Func<PreparedQueryState, CancellationToken, ValueTask<SqlRowSet>> s_receivePreparedRows =
+        static (state, _) => state.Connection.ReceiveQueryRowsFastOrCancelableAsync(binary: true, state.CancellationToken);
+    private static readonly Func<PreparedQueryState, CancellationToken, ValueTask<SqlCommandResult>> s_receivePreparedCommandResult =
+        static (state, _) => state.Connection.ReceiveCommandResultFastOrCancelableAsync(binary: true, state.CancellationToken);
+
+    private static readonly Func<(MySqlConnection Connection, bool Binary), ValueTask<SqlRowSet>> s_readRowsCallback =
+        static state => state.Connection.ReadResultsAsync(state.Binary, CancellationToken.None);
+    private static readonly Func<(MySqlConnection Connection, bool Binary), ValueTask<SqlCommandResult>> s_readCommandResultCallback =
+        static state => state.Connection.ReadNonQueryResultsAsync(state.Binary, CancellationToken.None);
+    private static readonly Func<DirectStatementState, ValueTask<SqlRowSet>> s_directStatementRowsCallback =
+        static state => state.Connection.ExecuteStatementDirectRowsCoreAsync(state.Statement, state.Parameters);
+    private static readonly Func<DirectStatementState, ValueTask<SqlCommandResult>> s_directStatementNonQueryCallback =
+        static state => state.Connection.ExecuteStatementDirectNonQueryCoreAsync(state.Statement, state.Parameters);
+
+    private static readonly Func<(MySqlConnection Connection, string Sql), CancellationToken, ValueTask> s_sendTxControl =
+        static (state, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            state.Connection._writer.WriteTextCommand(MySqlCommand.Query, state.Sql);
+            return state.Connection._writer.FlushAsync(CancellationToken.None);
+        };
+    private static readonly Func<(MySqlConnection Connection, string Sql), CancellationToken, ValueTask<bool>> s_receiveTxControl =
+        static (state, _) => state.Connection.ReceiveTransactionControlAsync();
+
+    private static readonly Func<(MySqlConnection Connection, string Sql), CancellationToken, ValueTask> s_sendPrepare =
+        static (state, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            state.Connection._writer.WriteTextCommand(MySqlCommand.StatementPrepare, state.Sql);
+            return state.Connection._writer.FlushAsync(CancellationToken.None);
+        };
+    private static readonly Func<(MySqlConnection Connection, string Sql), CancellationToken, ValueTask<MySqlStatement>> s_receivePrepare =
+        static (state, _) => state.Connection.ReadPrepareResponseAsync(state.Sql, CancellationToken.None);
+
+    private static readonly Func<(MySqlConnection Connection, uint StatementId), CancellationToken, ValueTask> s_sendCloseStmt =
+        static (state, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            state.Connection._writer.WriteStatementClose(state.StatementId);
+            return state.Connection._writer.FlushAsync(CancellationToken.None);
+        };
+    private static readonly Func<(MySqlConnection Connection, uint StatementId), CancellationToken, ValueTask<bool>> s_receiveCloseStmt =
+        static (_, _) => ValueTask.FromResult(true);
+
+    private readonly record struct TextQueryState(
+        MySqlConnection Connection,
+        string Sql,
+        CancellationToken CancellationToken);
+
+    private readonly record struct ParamQueryState(
+        MySqlConnection Connection,
+        string Sql,
+        SqlParameters Parameters,
+        CancellationToken CancellationToken);
+
+    private readonly record struct PreparedQueryState(
+        MySqlConnection Connection,
+        MySqlStatement Statement,
+        SqlParameters Parameters,
+        CancellationToken CancellationToken);
+
+    private readonly record struct DirectStatementState(
+        MySqlConnection Connection,
+        MySqlStatement Statement,
+        SqlParameters Parameters);
+
+    private readonly record struct PreparedCollectState<TState>(
+        MySqlConnection Connection,
+        MySqlStatement Statement,
+        TState State,
+        Action<TState, SqlRow> Collector,
+        SqlParameters Parameters,
+        CancellationToken CancellationToken);
+
     // The KILL QUERY started for the command in ReceiveWithCancellationAsync. That method runs
     // only under the scheduler barrier, so one connection has at most one such command at a
     // time and the state can live on the connection instead of in a per-command object.
     private readonly Lock _commandKillGate = new();
     private Task<bool>? _commandKill;
 
-    private async ValueTask<MySqlExecutionResult> ExecuteQueryCoreAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlRowSet> ExecuteQueryRowsCoreAsync(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        var operation = MySqlOperationName.Get(sql);
-        using var activity = SqlClientDiagnostics.StartQuery(
-          "mysql",
-          _options.Database,
-          _options.Host,
-          _options.Port,
-          operation);
-        var started = Stopwatch.GetTimestamp();
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? MySqlOperationName.Get(sql) : string.Empty;
+        using var activity = diagnosticsEnabled
+          ? SqlClientDiagnostics.StartQuery(
+            "mysql",
+            _options.Database,
+            _options.Host,
+            _options.Port,
+            operation)
+          : null;
+        var started = diagnosticsEnabled ? Stopwatch.GetTimestamp() : 0;
         Exception? error = null;
         try
         {
             if (parameters.Count == 0)
             {
                 return await _scheduler.ExecuteAsync(
-                  async token =>
-                  {
-                      token.ThrowIfCancellationRequested();
-                      _writer.WriteTextCommand(MySqlCommand.Query, sql);
-                      await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-                  },
-                  _ => ReceiveExecutionWithCancellationAsync(
-                    binary: false,
-                    cancellationToken),
+                  new TextQueryState(this, sql, cancellationToken),
+                  s_sendTextQuery,
+                  s_receiveTextQueryRows,
                   barrier: cancellationToken.CanBeCanceled || _options.AllowLoadLocalInfile,
-                  cancellationToken).ConfigureAwait(false);
+                  cancellationToken,
+                  flushBatch: true).ConfigureAwait(false);
             }
 
             return await _scheduler.ExecuteAsync(
-              static _ => ValueTask.CompletedTask,
-              _ => PrepareAndExecuteAsync(sql, parameters, cancellationToken),
+              new ParamQueryState(this, sql, parameters, cancellationToken),
+              s_noopParamSend,
+              s_receiveParamQueryRows,
               barrier: true,
               cancellationToken).ConfigureAwait(false);
         }
@@ -71,15 +171,84 @@ public sealed partial class MySqlConnection
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
-              Stopwatch.GetElapsedTime(started),
-              "mysql",
-              operation,
-              error);
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                  Stopwatch.GetElapsedTime(started),
+                  "mysql",
+                  operation,
+                  error);
+            }
         }
     }
 
-    private async ValueTask<MySqlExecutionResult> PrepareAndExecuteAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<SqlCommandResult> ExecuteNonQueryCoreAsync(
+        string sql,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? MySqlOperationName.Get(sql) : string.Empty;
+        using var activity = diagnosticsEnabled
+          ? SqlClientDiagnostics.StartQuery(
+            "mysql",
+            _options.Database,
+            _options.Host,
+            _options.Port,
+            operation)
+          : null;
+        var started = diagnosticsEnabled ? Stopwatch.GetTimestamp() : 0;
+        Exception? error = null;
+        try
+        {
+            if (parameters.Count == 0)
+            {
+                return await _scheduler.ExecuteAsync(
+                  new TextQueryState(this, sql, cancellationToken),
+                  s_sendTextQuery,
+                  s_receiveTextCommandResult,
+                  barrier: cancellationToken.CanBeCanceled || _options.AllowLoadLocalInfile,
+                  cancellationToken,
+                  flushBatch: true).ConfigureAwait(false);
+            }
+
+            return await _scheduler.ExecuteAsync(
+              new ParamQueryState(this, sql, parameters, cancellationToken),
+              s_noopParamSend,
+              s_receiveParamCommandResult,
+              barrier: true,
+              cancellationToken).ConfigureAwait(false);
+        }
+        catch (LocalInfileFileException wrapper)
+        {
+            error = wrapper.InnerException!;
+            activity?.SetStatus(ActivityStatusCode.Error, error.Message);
+            ExceptionDispatchInfo.Capture(error).Throw();
+            throw;
+        }
+        catch (Exception exception)
+        {
+            error = exception;
+            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+            throw;
+        }
+        finally
+        {
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                  Stopwatch.GetElapsedTime(started),
+                  "mysql",
+                  operation,
+                  error);
+            }
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlRowSet> PrepareAndExecuteRowsAsync(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken)
@@ -91,7 +260,7 @@ public sealed partial class MySqlConnection
             cancellationToken.ThrowIfCancellationRequested();
             try
             {
-                return await ExecuteStatementDirectAsync(statement, parameters, cancellationToken)
+                return await ExecuteStatementDirectRowsAsync(statement, parameters, cancellationToken)
                   .ConfigureAwait(false);
             }
             catch (MySqlException exception) when (
@@ -108,7 +277,7 @@ public sealed partial class MySqlConnection
 
                 statement = await GetOrPrepareAsync(sql).ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
-                return await ExecuteStatementDirectAsync(statement, parameters, cancellationToken)
+                return await ExecuteStatementDirectRowsAsync(statement, parameters, cancellationToken)
                   .ConfigureAwait(false);
             }
         }
@@ -122,62 +291,119 @@ public sealed partial class MySqlConnection
         }
     }
 
-    private ValueTask<MySqlExecutionResult> ExecuteStatementDirectAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlCommandResult> PrepareAndExecuteNonQueryAsync(
+        string sql,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var statement = await GetOrPrepareAsync(sql).ConfigureAwait(false);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                return await ExecuteStatementDirectNonQueryAsync(statement, parameters, cancellationToken)
+                  .ConfigureAwait(false);
+            }
+            catch (MySqlException exception) when (
+              statement.IsCached &&
+              !cancellationToken.IsCancellationRequested &&
+              exception.ErrorNumber is 1243 or 1615)
+            {
+                RemoveCachedStatement(sql, statement);
+                if (IsUsable)
+                {
+                    WriteStatementClose(statement);
+                    await FlushWriterAsync().ConfigureAwait(false);
+                }
+
+                statement = await GetOrPrepareAsync(sql).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                return await ExecuteStatementDirectNonQueryAsync(statement, parameters, cancellationToken)
+                  .ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (!statement.IsCached && IsUsable)
+            {
+                WriteStatementClose(statement);
+                await FlushWriterAsync().ConfigureAwait(false);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ValueTask<SqlRowSet> ExecuteStatementDirectRowsAsync(
         MySqlStatement statement,
         SqlParameters parameters,
         CancellationToken cancellationToken) =>
-      ReceiveWithCancellationAsync(
-        (Connection: this, Statement: statement, Parameters: parameters),
-        static async state =>
-        {
-            var connection = state.Connection;
-            connection.WriteExecute(state.Statement, state.Parameters, MySqlCursorType.NoCursor);
-            await connection._writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-            var rows = await connection.ReadResultsAsync(binary: true, CancellationToken.None)
-            .ConfigureAwait(false);
-            return new MySqlExecutionResult(rows, connection._lastCommandInfo);
-        },
-        cancellationToken);
+      cancellationToken.CanBeCanceled
+        ? ReceiveCancellableAsync(
+            new DirectStatementState(this, statement, parameters),
+            s_directStatementRowsCallback,
+            cancellationToken)
+        : ExecuteStatementDirectRowsCoreAsync(statement, parameters);
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlRowSet> ExecuteStatementDirectRowsCoreAsync(
+        MySqlStatement statement,
+        SqlParameters parameters)
+    {
+        WriteExecute(statement, parameters, MySqlCursorType.NoCursor);
+        await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        return await ReadResultsAsync(binary: true, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ValueTask<SqlCommandResult> ExecuteStatementDirectNonQueryAsync(
+        MySqlStatement statement,
+        SqlParameters parameters,
+        CancellationToken cancellationToken) =>
+      cancellationToken.CanBeCanceled
+        ? ReceiveCancellableAsync(
+            new DirectStatementState(this, statement, parameters),
+            s_directStatementNonQueryCallback,
+            cancellationToken)
+        : ExecuteStatementDirectNonQueryCoreAsync(statement, parameters);
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlCommandResult> ExecuteStatementDirectNonQueryCoreAsync(
+        MySqlStatement statement,
+        SqlParameters parameters)
+    {
+        WriteExecute(statement, parameters, MySqlCursorType.NoCursor);
+        await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        return await ReadNonQueryResultsAsync(binary: true, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<SqlRowSet> ExecutePreparedAsync(
         MySqlStatement statement,
         SqlParameters parameters,
         CancellationToken cancellationToken)
     {
-        var result = await ExecutePreparedDetailedAsync(
-          statement,
-          parameters,
-          cancellationToken).ConfigureAwait(false);
-        return result.Rows;
-    }
-
-    internal async ValueTask<MySqlExecutionResult> ExecutePreparedDetailedAsync(
-        MySqlStatement statement,
-        SqlParameters parameters,
-        CancellationToken cancellationToken)
-    {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        var operation = statement.Operation;
-        using var activity = SqlClientDiagnostics.StartQuery(
-            "mysql",
-            _options.Database,
-            _options.Host,
-            _options.Port,
-            operation);
-        var started = Stopwatch.GetTimestamp();
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
+        using var activity = diagnosticsEnabled
+            ? SqlClientDiagnostics.StartQuery(
+                "mysql",
+                _options.Database,
+                _options.Host,
+                _options.Port,
+                operation)
+            : null;
+        var started = diagnosticsEnabled ? Stopwatch.GetTimestamp() : 0;
         Exception? error = null;
         try
         {
             return await _scheduler.ExecuteAsync(
-                    token =>
-                {
-                    token.ThrowIfCancellationRequested();
-                    WriteExecute(statement, parameters, MySqlCursorType.NoCursor);
-                    return ValueTask.CompletedTask;
-                },
-                _ => ReceiveExecutionWithCancellationAsync(
-                    binary: true,
-                    cancellationToken),
+                new PreparedQueryState(this, statement, parameters, cancellationToken),
+                s_sendPrepared,
+                s_receivePreparedRows,
                 barrier: cancellationToken.CanBeCanceled || _options.AllowLoadLocalInfile,
                 cancellationToken,
                 flushBatch: true).ConfigureAwait(false);
@@ -197,14 +423,73 @@ public sealed partial class MySqlConnection
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
-                Stopwatch.GetElapsedTime(started),
-                "mysql",
-                operation,
-                error);
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                    Stopwatch.GetElapsedTime(started),
+                    "mysql",
+                    operation,
+                    error);
+            }
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<SqlCommandResult> ExecutePreparedNonQueryAsync(
+        MySqlStatement statement,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
+        using var activity = diagnosticsEnabled
+            ? SqlClientDiagnostics.StartQuery(
+                "mysql",
+                _options.Database,
+                _options.Host,
+                _options.Port,
+                operation)
+            : null;
+        var started = diagnosticsEnabled ? Stopwatch.GetTimestamp() : 0;
+        Exception? error = null;
+        try
+        {
+            return await _scheduler.ExecuteAsync(
+                new PreparedQueryState(this, statement, parameters, cancellationToken),
+                s_sendPrepared,
+                s_receivePreparedCommandResult,
+                barrier: cancellationToken.CanBeCanceled || _options.AllowLoadLocalInfile,
+                cancellationToken,
+                flushBatch: true).ConfigureAwait(false);
+        }
+        catch (LocalInfileFileException wrapper)
+        {
+            error = wrapper.InnerException!;
+            activity?.SetStatus(ActivityStatusCode.Error, error.Message);
+            ExceptionDispatchInfo.Capture(error).Throw();
+            throw;
+        }
+        catch (Exception exception)
+        {
+            error = exception;
+            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+            throw;
+        }
+        finally
+        {
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                    Stopwatch.GetElapsedTime(started),
+                    "mysql",
+                    operation,
+                    error);
+            }
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<TState> ExecutePreparedCollectAsync<TState>(
         MySqlStatement statement,
         TState state,
@@ -213,31 +498,40 @@ public sealed partial class MySqlConnection
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        var operation = statement.Operation;
-        using var activity = SqlClientDiagnostics.StartQuery(
-            "mysql",
-            _options.Database,
-            _options.Host,
-            _options.Port,
-            operation);
-        var started = Stopwatch.GetTimestamp();
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
+        using var activity = diagnosticsEnabled
+            ? SqlClientDiagnostics.StartQuery(
+                "mysql",
+                _options.Database,
+                _options.Host,
+                _options.Port,
+                operation)
+            : null;
+        var started = diagnosticsEnabled ? Stopwatch.GetTimestamp() : 0;
         Exception? error = null;
         try
         {
             return await _scheduler.ExecuteAsync(
-                token =>
+                new PreparedCollectState<TState>(this, statement, state, collector, parameters, cancellationToken),
+                static (s, token) =>
                 {
                     token.ThrowIfCancellationRequested();
-                    WriteExecute(statement, parameters, MySqlCursorType.NoCursor);
+                    s.Connection.WriteExecute(s.Statement, s.Parameters, MySqlCursorType.NoCursor);
                     return ValueTask.CompletedTask;
                 },
-                _ => ReceiveWithCancellationAsync(
-                    (Connection: this, State: state, Collector: collector),
-                    static receive => receive.Connection.ReadCollectedResultsAsync(
-                        receive.State,
-                        receive.Collector,
+                static (s, _) => s.CancellationToken.CanBeCanceled
+                    ? s.Connection.ReceiveCancellableAsync(
+                        s,
+                        static receive => receive.Connection.ReadCollectedResultsAsync(
+                            receive.State,
+                            receive.Collector,
+                            CancellationToken.None),
+                        s.CancellationToken)
+                    : s.Connection.ReadCollectedResultsAsync(
+                        s.State,
+                        s.Collector,
                         CancellationToken.None),
-                    cancellationToken),
                 barrier: cancellationToken.CanBeCanceled || _options.AllowLoadLocalInfile,
                 cancellationToken,
                 flushBatch: true).ConfigureAwait(false);
@@ -257,63 +551,61 @@ public sealed partial class MySqlConnection
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
-                Stopwatch.GetElapsedTime(started),
-                "mysql",
-                operation,
-                error);
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                    Stopwatch.GetElapsedTime(started),
+                    "mysql",
+                    operation,
+                    error);
+            }
         }
     }
 
-    private ValueTask<MySqlExecutionResult> ReceiveExecutionWithCancellationAsync(
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ValueTask<SqlRowSet> ReceiveQueryRowsFastOrCancelableAsync(
         bool binary,
         CancellationToken cancellationToken) =>
-      ReceiveWithCancellationAsync(
-        (Connection: this, Binary: binary),
-        static async state =>
-        {
-            var rows = await state.Connection.ReadResultsAsync(state.Binary, CancellationToken.None)
-            .ConfigureAwait(false);
-            return new MySqlExecutionResult(rows, state.Connection._lastCommandInfo);
-        },
-        cancellationToken);
+      cancellationToken.CanBeCanceled
+        ? ReceiveCancellableAsync((Connection: this, Binary: binary), s_readRowsCallback, cancellationToken)
+        : ReadResultsAsync(binary, CancellationToken.None);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ValueTask<SqlCommandResult> ReceiveCommandResultFastOrCancelableAsync(
+        bool binary,
+        CancellationToken cancellationToken) =>
+      cancellationToken.CanBeCanceled
+        ? ReceiveCancellableAsync((Connection: this, Binary: binary), s_readCommandResultCallback, cancellationToken)
+        : ReadNonQueryResultsAsync(binary, CancellationToken.None);
 
     internal async ValueTask ExecuteTransactionControlAsync(
         string sql,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        await _scheduler.ExecuteAsync(
-          async token =>
-          {
-              token.ThrowIfCancellationRequested();
-              _writer.WriteTextCommand(MySqlCommand.Query, sql);
-              await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-          },
-          async _ =>
-          {
-              await ReadResultsAsync(binary: false, CancellationToken.None).ConfigureAwait(false);
-              return true;
-          },
+        _ = await _scheduler.ExecuteAsync(
+          (Connection: this, Sql: sql),
+          s_sendTxControl,
+          s_receiveTxControl,
           barrier: true,
           cancellationToken).ConfigureAwait(false);
     }
 
-    internal async ValueTask<MySqlStatement> PrepareCoreAsync(
-        string sql,
-        CancellationToken cancellationToken)
+    private async ValueTask<bool> ReceiveTransactionControlAsync()
     {
-        return await _scheduler.ExecuteAsync(
-          async token =>
-          {
-              token.ThrowIfCancellationRequested();
-              _writer.WriteTextCommand(MySqlCommand.StatementPrepare, sql);
-              await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-          },
-          _ => ReadPrepareResponseAsync(sql, CancellationToken.None),
-          barrier: true,
-          cancellationToken).ConfigureAwait(false);
+        _ = await ReadNonQueryResultsAsync(binary: false, CancellationToken.None).ConfigureAwait(false);
+        return true;
     }
+
+    internal ValueTask<MySqlStatement> PrepareCoreAsync(
+        string sql,
+        CancellationToken cancellationToken) =>
+      _scheduler.ExecuteAsync(
+        (Connection: this, Sql: sql),
+        s_sendPrepare,
+        s_receivePrepare,
+        barrier: true,
+        cancellationToken);
 
     internal async ValueTask CloseStatementAsync(MySqlStatement statement)
     {
@@ -324,14 +616,10 @@ public sealed partial class MySqlConnection
 
         try
         {
-            await _scheduler.ExecuteAsync(
-              async token =>
-              {
-                  token.ThrowIfCancellationRequested();
-                  WriteStatementClose(statement);
-                  await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-              },
-              static _ => ValueTask.FromResult(true),
+            _ = await _scheduler.ExecuteAsync(
+              (Connection: this, StatementId: statement.Id),
+              s_sendCloseStmt,
+              s_receiveCloseStmt,
               barrier: true).ConfigureAwait(false);
         }
         catch (Exception exception) when (IsFatalConnectionError(exception) ||
@@ -433,43 +721,32 @@ public sealed partial class MySqlConnection
         cancellationToken,
         preserveResultBoundaries));
 
-    /// <summary>
-    /// Creates a reader that resolves <paramref name="sql"/> to a prepared statement inside its
-    /// own scheduler barrier, so an earlier command cannot evict and close a cached statement
-    /// between the cache lookup and the execute.
-    /// </summary>
     private MySqlRowReader CreatePreparedReader(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken,
         bool preserveResultBoundaries = false) =>
       preserveResultBoundaries
-        ? new MySqlResultReader(this, writeCommand: null, binary: true, cancellationToken, preparedSql: sql, preparedParameters: parameters)
-        : new MySqlRowReader(this, writeCommand: null, binary: true, cancellationToken, preparedSql: sql, preparedParameters: parameters);
+        ? new MySqlResultReader(this, textSql: null, binary: true, cancellationToken, preparedSql: sql, preparedParameters: parameters)
+        : new MySqlRowReader(this, textSql: null, binary: true, cancellationToken, preparedSql: sql, preparedParameters: parameters);
 
     private MySqlRowReader CreatePreparedReader(
         MySqlStatement statement,
         SqlParameters parameters,
         bool ownsStatement,
         CancellationToken cancellationToken,
-        bool preserveResultBoundaries = false)
-    {
-        Action writeCommand = () => WriteExecute(statement, parameters, MySqlCursorType.NoCursor);
-        return preserveResultBoundaries
-            ? new MySqlResultReader(this, writeCommand, binary: true, cancellationToken, statement, ownsStatement)
-            : new MySqlRowReader(this, writeCommand, binary: true, cancellationToken, statement, ownsStatement);
-    }
+        bool preserveResultBoundaries = false) =>
+      preserveResultBoundaries
+        ? new MySqlResultReader(this, textSql: null, binary: true, cancellationToken, statement, ownsStatement, preparedParameters: parameters)
+        : new MySqlRowReader(this, textSql: null, binary: true, cancellationToken, statement, ownsStatement, preparedParameters: parameters);
 
     private MySqlRowReader CreateTextReader(
         string sql,
         CancellationToken cancellationToken,
-        bool preserveResultBoundaries = false)
-    {
-        Action writeCommand = () => _writer.WriteTextCommand(MySqlCommand.Query, sql);
-        return preserveResultBoundaries
-            ? new MySqlResultReader(this, writeCommand, binary: false, cancellationToken)
-            : new MySqlRowReader(this, writeCommand, binary: false, cancellationToken);
-    }
+        bool preserveResultBoundaries = false) =>
+      preserveResultBoundaries
+        ? new MySqlResultReader(this, textSql: sql, binary: false, cancellationToken)
+        : new MySqlRowReader(this, textSql: sql, binary: false, cancellationToken);
 
     private IAsyncEnumerable<SqlRow> StreamTextRowsAsync(
         string sql,
@@ -477,10 +754,6 @@ public sealed partial class MySqlConnection
         CancellationToken cancellationToken) =>
       StreamRowsAsync(CreateTextReader(sql, cancellationToken), fetchSize, cancellationToken);
 
-    /// <summary>
-    /// Streams the reader's rows in pages and disposes the reader when the enumeration ends.
-    /// Callers create the reader from inside their own iterator, so it is always enumerated.
-    /// </summary>
     private static async IAsyncEnumerable<SqlRow> StreamRowsAsync(
         MySqlRowReader reader,
         int fetchSize,
@@ -493,7 +766,6 @@ public sealed partial class MySqlConnection
         {
             var decoder = reader.Decoder;
             var result = reader.ResultSequence;
-            var columns = reader.Columns;
             SqlRowPageBuilder page = new(
               decoder,
               rowCapacity: pageCapacity,
@@ -506,7 +778,7 @@ public sealed partial class MySqlConnection
                 hasCurrent = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            var batch = page.BuildBatch(columns);
+            var batch = page.BuildBatch(decoder.Context);
             for (var i = 0; i < batch.Count; i++)
             {
                 yield return batch.CreateRow(i);
@@ -514,10 +786,6 @@ public sealed partial class MySqlConnection
         }
     }
 
-    /// <summary>
-    /// Returns a prepared statement, reusing the bounded cache when it is enabled. The caller
-    /// must already hold the scheduler barrier because this writes to the wire directly.
-    /// </summary>
     private async ValueTask<MySqlStatement> GetOrPrepareAsync(string sql)
     {
         if (_statementCache is null || sql.Length > _options.PreparedStatementCacheSqlLengthLimit)
@@ -554,6 +822,7 @@ public sealed partial class MySqlConnection
         return prepared;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<MySqlStatement> PrepareRawAsync(string sql)
     {
         _writer.WriteTextCommand(MySqlCommand.StatementPrepare, sql);
@@ -561,16 +830,12 @@ public sealed partial class MySqlConnection
         return await ReadPrepareResponseAsync(sql, CancellationToken.None).ConfigureAwait(false);
     }
 
-    private async ValueTask FlushWriterAsync() =>
-      await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+    private ValueTask FlushWriterAsync() =>
+      _writer.FlushAsync(CancellationToken.None);
 
-    private void WriteStatementClose(MySqlStatement statement)
-    {
-        _payload.Reset();
-        _payload.WriteByte((byte)MySqlCommand.StatementClose);
-        _payload.WriteUInt32(statement.Id);
-        _writer.WritePacket(0, _payload.WrittenSpan);
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteStatementClose(MySqlStatement statement) =>
+      _writer.WriteStatementClose(statement.Id);
 
     internal void WriteExecute(
         MySqlStatement statement,
@@ -621,24 +886,6 @@ public sealed partial class MySqlConnection
         }
     }
 
-    /// <summary>
-    /// Runs the receive phase of a command that may be cancelled while it runs on the server.
-    /// The caller must hold the scheduler barrier whenever the token can be cancelled: a
-    /// <c>KILL QUERY</c> issued for this command is always awaited before the barrier is
-    /// released, on every exit path, so it can never land on the next command instead.
-    /// </summary>
-    /// <remarks>
-    /// The receive callback takes its state explicitly, and the cancellation callback is a
-    /// static delegate over the connection, so a cancellable command allocates no closures here.
-    /// </remarks>
-    private ValueTask<T> ReceiveWithCancellationAsync<TState, T>(
-        TState state,
-        Func<TState, ValueTask<T>> receiveAsync,
-        CancellationToken cancellationToken) =>
-      cancellationToken.CanBeCanceled
-        ? ReceiveCancellableAsync(state, receiveAsync, cancellationToken)
-        : receiveAsync(state);
-
     private async ValueTask<T> ReceiveCancellableAsync<TState, T>(
         TState state,
         Func<TState, ValueTask<T>> receiveAsync,
@@ -659,8 +906,6 @@ public sealed partial class MySqlConnection
             failure = exception;
         }
 
-        // Disposing the registration waits for a running callback, so no KILL can start after
-        // this point; the one that may have started is collected and awaited next.
         await registration.DisposeAsync().ConfigureAwait(false);
         Task<bool>? kill;
         lock (_commandKillGate)
@@ -683,11 +928,6 @@ public sealed partial class MySqlConnection
         return result;
     }
 
-    /// <summary>
-    /// Awaits the <c>KILL QUERY</c> started for a command, if any, and absorbs it when it found
-    /// nothing to interrupt. The caller must hold the scheduler barrier and must not start
-    /// another KILL for the same command afterwards.
-    /// </summary>
     private async ValueTask FinishKillAsync(Task<bool>? kill, Exception? failure)
     {
         if (kill is not null && await kill.ConfigureAwait(false))
@@ -696,30 +936,16 @@ public sealed partial class MySqlConnection
         }
     }
 
-    /// <summary>
-    /// Gets a value indicating whether a cancelled command that ended this way is reported as a
-    /// cancellation: it completed, was interrupted, or lost its connection. Any other server
-    /// error is reported as it is.
-    /// </summary>
     private static bool IsCancellationOutcome(Exception? failure) =>
       failure is null or OperationCanceledException or MySqlException { IsInterrupted: true } ||
       IsFatalConnectionError(failure);
 
-    /// <summary>
-    /// Consumes a <c>KILL QUERY</c> that the server acknowledged but that did not interrupt the
-    /// command it targeted, because the command had already finished. The kill flag can then
-    /// still be pending on the session, and the server would interrupt the next statement with
-    /// error 1317. A <c>DO SLEEP(0)</c> sent inside the same barrier absorbs it, as MySqlConnector
-    /// does. The caller must hold the scheduler barrier.
-    /// </summary>
-    /// <param name="outcome">How the targeted command ended, <see langword="null"/> on success.</param>
     private async ValueTask AbsorbPendingKillAsync(Exception? outcome)
     {
         if (outcome is MySqlException { ErrorNumber: 1317 } ||
             (outcome is not null && IsFatalConnectionError(outcome)) ||
             !IsUsable)
         {
-            // The kill already interrupted the command, or the session is gone.
             return;
         }
 
@@ -729,15 +955,13 @@ public sealed partial class MySqlConnection
         {
             _writer.WriteTextCommand(MySqlCommand.Query, "DO SLEEP(0)");
             await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-            await ReadResultsAsync(binary: false, CancellationToken.None).ConfigureAwait(false);
+            _ = await ReadNonQueryResultsAsync(binary: false, CancellationToken.None).ConfigureAwait(false);
         }
         catch (MySqlException exception) when (exception.ErrorNumber == 1317)
         {
         }
         catch (Exception exception)
         {
-            // The kill may still be pending, so keep the connection out of the pool. The caller
-            // reports the outcome of the command itself.
             Invalidate(exception);
         }
         finally
@@ -747,16 +971,6 @@ public sealed partial class MySqlConnection
         }
     }
 
-    /// <summary>
-    /// Cancels a command that already reached the server. MySQL has no side channel, so the
-    /// command is either killed through a second connection or the physical connection is
-    /// discarded, which keeps a desynchronized connection out of the pool.
-    /// </summary>
-    /// <returns>
-    /// <see langword="true"/> when the server acknowledged a <c>KILL QUERY</c>, so the caller
-    /// must absorb a kill that the command finished before. The connection may still have been
-    /// invalidated meanwhile, which <see cref="AbsorbPendingKillAsync"/> checks.
-    /// </returns>
     private Task<bool> CancelRunningCommandAsync() =>
       _options.QueryCancellation switch
       {
@@ -799,8 +1013,6 @@ public sealed partial class MySqlConnection
         }
         catch (Exception)
         {
-            // Whatever went wrong, the server may or may not have received the KILL, so the
-            // session state is unknown and the connection must leave the pool.
             return await InvalidateForCancellation().ConfigureAwait(false);
         }
     }

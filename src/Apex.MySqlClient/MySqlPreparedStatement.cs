@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using Apex.MySqlClient.Internal;
 using Apex.SqlClient;
 
@@ -18,9 +17,6 @@ internal sealed class MySqlPreparedStatement : ISqlPreparedStatement, ISqlResult
     }
 
     public string Sql => _statement.Sql;
-
-    /// <summary>Gets the MySQL metadata of the columns reported when the statement was prepared.</summary>
-    internal IReadOnlyList<MySqlColumnMetadata> Columns => _statement.Columns;
 
     public ValueTask<SqlRowSet> QueryAsync(
         SqlParameters parameters = default,
@@ -46,15 +42,12 @@ internal sealed class MySqlPreparedStatement : ISqlPreparedStatement, ISqlResult
             cancellationToken);
     }
 
-    public async ValueTask<SqlCommandResult> ExecuteAsync(
+    public ValueTask<SqlCommandResult> ExecuteAsync(
         SqlParameters parameters = default,
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var result = await _connection
-          .ExecutePreparedDetailedAsync(_statement, parameters, cancellationToken)
-          .ConfigureAwait(false);
-        return result.ToCommandResult();
+        return _connection.ExecutePreparedNonQueryAsync(_statement, parameters, cancellationToken);
     }
 
     /// <summary>
@@ -152,22 +145,19 @@ internal sealed class MySqlPreparedStatement : ISqlPreparedStatement, ISqlResult
     /// Rows are streamed from the wire under backpressure, so the fetch size is validated but
     /// does not change how much the server sends ahead.
     /// </remarks>
-    public async IAsyncEnumerable<SqlRow> StreamAsync(
+    public IAsyncEnumerable<SqlRow> StreamAsync(
         SqlParameters parameters = default,
         int fetchSize = 50,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fetchSize);
-        await foreach (var row in _connection.StreamPreparedRowsAsync(
-                         _statement,
-                         parameters,
-                         ownsStatement: false,
-                         fetchSize,
-                         cancellationToken).ConfigureAwait(false))
-        {
-            yield return row;
-        }
+        return _connection.StreamPreparedRowsAsync(
+            _statement,
+            parameters,
+            ownsStatement: false,
+            fetchSize,
+            cancellationToken);
     }
 
     public async ValueTask DisposeAsync()

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 using Apex.MySqlClient.Internal;
@@ -12,14 +13,14 @@ public sealed partial class MySqlConnection
 {
     private sealed class MySqlResultReader(
         MySqlConnection connection,
-        Action? writeCommand,
+        string? textSql,
         bool binary,
         CancellationToken cancellationToken,
         MySqlStatement? statement = null,
         bool ownsStatement = false,
         string? preparedSql = null,
         SqlParameters preparedParameters = default) :
-        MySqlRowReader(connection, writeCommand, binary, cancellationToken, statement, ownsStatement,
+        MySqlRowReader(connection, textSql, binary, cancellationToken, statement, ownsStatement,
             preserveResultBoundaries: true, preparedSql, preparedParameters),
         ISqlResultBoundaryReader,
         ISqlRecordsAffectedReader
@@ -35,17 +36,22 @@ public sealed partial class MySqlConnection
     /// </summary>
     internal class MySqlRowReader : ISqlRowReader, IValueTaskSource<bool>
     {
+        private static readonly Func<ReaderSendState, CancellationToken, ValueTask> s_sendAsync =
+            static (state, token) => state.Reader.SendReaderCommandAsync(state.TextSql, token);
+        private static readonly Func<ReaderSendState, CancellationToken, ValueTask<bool>> s_pumpAsync =
+            static (state, _) => state.Reader.PumpAsync();
+
         private readonly MySqlConnection _connection;
         private readonly AsyncAutoResetEvent _advance = new();
         private readonly SqlResultReaderState? _results;
         private readonly object _gate = new();
-        private readonly Action _cancelAction;
         private readonly CancellationTokenRegistration _operationCancellation;
         private readonly CancellationToken _operationCancellationToken;
         private readonly bool _binary;
         private readonly string? _preparedSql;
         private readonly SqlParameters _preparedParameters;
-        private readonly Task<bool> _operation;
+        private readonly Task _operation;
+        private Action? _cancelAction;
         private MySqlStatement? _statement;
         private MySqlStatement? _ownedStatement;
         private ManualResetValueTaskSourceCore<bool> _readCompletion;
@@ -55,7 +61,7 @@ public sealed partial class MySqlConnection
         private MySqlPacket _current;
         private MySqlRowDecoder? _decoder;
         private int _resultSequence;
-        private IReadOnlyList<SqlColumn> _columns = Array.Empty<SqlColumn>();
+        private SqlColumn[] _columns = [];
         private Exception? _error;
         private Task<bool>? _cancelRequest;
         private bool _hasCurrent;
@@ -69,11 +75,15 @@ public sealed partial class MySqlConnection
         private bool _pumpFinished;
         private int _disposed;
 
-        // writeCommand writes the command. It is null when preparedSql is resolved to a statement
-        // and executed inside the reader's own barrier instead.
+        private readonly struct ReaderSendState(MySqlRowReader reader, string? textSql)
+        {
+            public readonly MySqlRowReader Reader = reader;
+            public readonly string? TextSql = textSql;
+        }
+
         internal MySqlRowReader(
             MySqlConnection connection,
-            Action? writeCommand,
+            string? textSql,
             bool binary,
             CancellationToken cancellationToken,
             MySqlStatement? statement = null,
@@ -82,7 +92,7 @@ public sealed partial class MySqlConnection
             string? preparedSql = null,
             SqlParameters preparedParameters = default)
         {
-            Debug.Assert((writeCommand is null) == (preparedSql is not null));
+            Debug.Assert((textSql is null && statement is null) == (preparedSql is not null));
             _preparedSql = preparedSql;
             _preparedParameters = preparedParameters;
             _connection = connection;
@@ -91,36 +101,60 @@ public sealed partial class MySqlConnection
             _statement = statement;
             _ownedStatement = ownsStatement ? statement : null;
             _operationCancellationToken = cancellationToken;
-            _cancelAction = Cancel;
             _readCompletion.RunContinuationsAsynchronously = true;
             _operationCancellation = cancellationToken.CanBeCanceled
-              ? cancellationToken.Register(_cancelAction)
+              ? cancellationToken.Register(CancelAction)
               : default;
-            _operation = connection._scheduler.ExecuteAsync(
-              async token =>
-              {
-                  token.ThrowIfCancellationRequested();
-                  if (writeCommand is null)
-                  {
-                      // Prepared from SQL: resolved, written and flushed by the receive phase.
-                      return;
-                  }
-
-                  writeCommand();
-                  await connection._writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-                  MarkSent();
-              },
-              _ => PumpAsync(),
+            var scheduled = connection._scheduler.ExecuteAsync(
+              new ReaderSendState(this, textSql),
+              s_sendAsync,
+              s_pumpAsync,
               barrier: true,
-              cancellationToken).AsTask();
-            _ = ObserveOperationAsync();
+              cancellationToken);
+            _operation = RunOperationAsync(scheduled);
         }
+
+        private Action CancelAction => _cancelAction ??= Cancel;
 
         public IReadOnlyList<SqlColumn> Columns => _columns;
 
-        public int FieldCount => _columns.Count;
+        public int FieldCount => _columns.Length;
 
         protected int RecordsAffected => _results?.RecordsAffected ?? -1;
+
+        private ValueTask SendReaderCommandAsync(string? textSql, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (_preparedSql is not null)
+            {
+                // Prepared from SQL: resolved, written and flushed by the receive phase.
+                return ValueTask.CompletedTask;
+            }
+
+            if (textSql is not null)
+            {
+                _connection._writer.WriteTextCommand(MySqlCommand.Query, textSql);
+            }
+            else
+            {
+                _connection.WriteExecute(_statement!, _preparedParameters, MySqlCursorType.NoCursor);
+            }
+
+            var flushTask = _connection._writer.FlushAsync(CancellationToken.None);
+            if (!flushTask.IsCompletedSuccessfully)
+            {
+                return AwaitFlushAndMarkSentAsync(flushTask);
+            }
+
+            MarkSent();
+            return ValueTask.CompletedTask;
+        }
+
+        private async ValueTask AwaitFlushAndMarkSentAsync(ValueTask flushTask)
+        {
+            await flushTask.ConfigureAwait(false);
+            MarkSent();
+        }
 
         public ValueTask<bool> InitializeAsync(CancellationToken cancellationToken = default)
         {
@@ -140,8 +174,6 @@ public sealed partial class MySqlConnection
                 wait = results.Initialize();
             }
 
-            // Cancel the operation, not just the wait, so an abandoned initializer cannot later
-            // consume the first row of the result.
             return AwaitResultTransitionAsync(wait, cancellationToken);
         }
 
@@ -182,7 +214,7 @@ public sealed partial class MySqlConnection
             try
             {
                 using var registration = cancellationToken.CanBeCanceled
-                    ? cancellationToken.Register(_cancelAction)
+                    ? cancellationToken.Register(CancelAction)
                     : default;
                 var result = await wait.ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
@@ -206,15 +238,25 @@ public sealed partial class MySqlConnection
         internal MySqlRowDecoder Decoder =>
           _decoder ?? throw new InvalidOperationException("ReadAsync must return true first.");
 
-        /// <summary>
-        /// Gets a number that changes whenever a new result set starts. Consecutive result sets with
-        /// identical column definitions share one cached decoder, so decoder identity cannot mark
-        /// result boundaries.
-        /// </summary>
         internal int ResultSequence => _resultSequence;
 
         public ValueTask<bool> ReadAsync(CancellationToken cancellationToken = default)
         {
+            if (_disposed == 0 &&
+                !_operationCancellationToken.CanBeCanceled &&
+                !cancellationToken.CanBeCanceled &&
+                _error is null &&
+                !_completed &&
+                _hasCurrent &&
+                _currentDelivered &&
+                !_readPending &&
+                !_stopped &&
+                (_results is null || (!_results.Ended && !_results.HasPendingTransition)) &&
+                TryReadBufferedRow())
+            {
+                return ValueTask.FromResult(true);
+            }
+
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
             cancellationToken.ThrowIfCancellationRequested();
             bool advance;
@@ -265,30 +307,18 @@ public sealed partial class MySqlConnection
                 version = _readCompletion.Version;
                 _readCancellationToken = cancellationToken;
                 _readCancellation = cancellationToken.CanBeCanceled
-                  ? cancellationToken.Register(_cancelAction)
+                  ? cancellationToken.Register(CancelAction)
                   : default;
             }
 
             if (advance)
             {
-                // The pump resumes on this thread and handles what is already received (the end of
-                // the result set, the next result header) before this returns. The read is then
-                // already complete and its await does not yield; the pump only goes asynchronous,
-                // and the read with it, when it must wait for the network.
                 _advance.Set(runContinuationInline: true);
             }
 
             return new ValueTask<bool>(this, version);
         }
 
-        /// <summary>
-        /// Replaces the delivered row with the next one when that row packet is already received in
-        /// full, without waking the pump. Runs under <see cref="_gate"/> once the current row is
-        /// delivered: the pump then has nothing left to do with the protocol until it is resumed
-        /// through <see cref="_advance"/>, which only happens after this reader stops taking this
-        /// path (a read that falls through, <see cref="Cancel"/>, <see cref="NextResultAsync"/> or
-        /// dispose). Terminators, errors and split packets are left unread for the pump.
-        /// </summary>
         private bool TryReadBufferedRow()
         {
             if (_stopped ||
@@ -372,9 +402,15 @@ public sealed partial class MySqlConnection
         public int GetOrdinal(string name)
         {
             ArgumentException.ThrowIfNullOrEmpty(name);
-            for (var i = 0; i < _columns.Count; i++)
+            if (_decoder is { } decoder && decoder.Context.Ordinals.TryGetValue(name, out var ordinal))
             {
-                if (string.Equals(_columns[i].Name, name, StringComparison.Ordinal))
+                return ordinal;
+            }
+
+            var columns = _columns;
+            for (var i = 0; i < columns.Length; i++)
+            {
+                if (string.Equals(columns[i].Name, name, StringComparison.Ordinal))
                 {
                     return i;
                 }
@@ -505,13 +541,6 @@ public sealed partial class MySqlConnection
             {
                 await _operation.ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (LocalInfileFileException wrapper)
-            {
-                ExceptionDispatchInfo.Capture(wrapper.InnerException!).Throw();
-            }
             finally
             {
                 _operationCancellation.Dispose();
@@ -520,6 +549,11 @@ public sealed partial class MySqlConnection
                 {
                     await _connection.CloseStatementAsync(_ownedStatement).ConfigureAwait(false);
                 }
+            }
+
+            if (_error is not null and not OperationCanceledException)
+            {
+                ExceptionDispatchInfo.Capture(_error).Throw();
             }
         }
 
@@ -532,11 +566,6 @@ public sealed partial class MySqlConnection
             }
         }
 
-        /// <summary>
-        /// Resolves the SQL to a prepared statement and sends the execute. This runs in the
-        /// receive phase of the reader's barrier, so the statement cannot be evicted (and closed on
-        /// the server) by another command before the execute reaches the server.
-        /// </summary>
         private async ValueTask<bool> SendPreparedAsync(string sql)
         {
             var statement = await _connection.GetOrPrepareAsync(sql).ConfigureAwait(false);
@@ -590,9 +619,6 @@ public sealed partial class MySqlConnection
                 }
             }
 
-            // From here on Cancel() no longer starts a KILL QUERY, and the one it may already have
-            // started is awaited before the barrier is released, on every exit path. Otherwise the
-            // KILL could land on the next command on this connection.
             Task<bool>? cancelRequest;
             bool canceled;
             lock (_gate)
@@ -637,7 +663,6 @@ public sealed partial class MySqlConnection
                             header.Sequence,
                             CancellationToken.None)
                           .ConfigureAwait(false);
-                        // The rows loaded are reported by the OK packet that follows the file.
                         affectedRows = _connection._lastCommandInfo.AffectedRows;
                     }
 
@@ -655,7 +680,7 @@ public sealed partial class MySqlConnection
                 else if (_results is not null)
                 {
                     _results.AddRecordsAffected(affectedRows);
-                    _columns = Array.Empty<SqlColumn>();
+                    _columns = [];
                     ResultStarted();
                     await ResultCompletedAsync().ConfigureAwait(false);
                 }
@@ -696,7 +721,6 @@ public sealed partial class MySqlConnection
                     decoder.ValidateRow(packet.Span);
                     lock (_gate)
                     {
-                        // A pending NextResultAsync skips the rest of this result.
                         if (!_stopped && _results is not { SkipsRows: true })
                         {
                             _current = packet;
@@ -723,11 +747,11 @@ public sealed partial class MySqlConnection
             }
         }
 
-        private async Task ObserveOperationAsync()
+        private async Task RunOperationAsync(ValueTask<bool> operation)
         {
             try
             {
-                await _operation.ConfigureAwait(false);
+                _ = await operation.ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -821,7 +845,19 @@ public sealed partial class MySqlConnection
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void EnsureCurrent()
+        {
+            if (_disposed == 0 && _error is null && _hasCurrent && _currentDelivered && _decoder is not null)
+            {
+                return;
+            }
+
+            EnsureCurrentSlow();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void EnsureCurrentSlow()
         {
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
             lock (_gate)

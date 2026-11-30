@@ -118,12 +118,13 @@ class Apex.MsSqlClient.MsSqlInfo : System.IEquatable`1[Apex.MsSqlClient.MsSqlInf
   Property: System.String Message
   Property: System.String ProcedureName
   Property: System.String ServerName
-class Apex.MsSqlClient.MsSqlPool : Apex.SqlClient.ISqlClient, Apex.SqlClient.ISqlPool, System.IAsyncDisposable
+class Apex.MsSqlClient.MsSqlPool : Apex.SqlClient.ISqlClient, Apex.SqlClient.ISqlPool, Apex.SqlClient.ISqlResultReaderConnection, System.IAsyncDisposable
   Method: Apex.MsSqlClient.MsSqlPool Create(Apex.MsSqlClient.MsSqlConnectOptions, Apex.SqlClient.SqlPoolOptions)
   Method: Int32 get_Size()
   Method: System.Collections.Generic.IAsyncEnumerable`1[Apex.SqlClient.SqlRow] StreamAsync(System.String, Apex.SqlClient.SqlParameters, Int32, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask DisposeAsync()
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.ISqlConnection] GetConnectionAsync(System.Threading.CancellationToken)
+  Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.ISqlRowReader] ExecuteReaderAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlCommandResult] ExecuteAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlCommandResult] ExecuteAsync(System.String, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlRowSet] QueryAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)

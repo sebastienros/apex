@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 namespace Apex.MsSqlClient.Internal;
 
@@ -163,6 +164,7 @@ internal sealed class TdsPacketReader
     /// Returns the payload bytes of the current packet that are already received. The span is
     /// valid until the next asynchronous read on this reader.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ReadOnlySpan<byte> GetBufferedPayload()
     {
         while (_packetPayloadRemaining == 0 &&
@@ -176,6 +178,7 @@ internal sealed class TdsPacketReader
     }
 
     /// <summary>Consumes bytes returned by <see cref="GetBufferedPayload"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void AdvancePayload(int count)
     {
         if ((uint)count > (uint)Math.Min(_end - _start, _packetPayloadRemaining))
@@ -187,6 +190,7 @@ internal sealed class TdsPacketReader
         _packetPayloadRemaining -= count;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryReadPayload(int length, out ReadOnlySpan<byte> value)
     {
         var buffered = GetBufferedPayload();
@@ -240,6 +244,7 @@ internal sealed class TdsPacketReader
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<byte> BeginMessageSlowAsync(CancellationToken cancellationToken)
     {
         await FillAsync(HeaderLength, cancellationToken).ConfigureAwait(false);
@@ -399,6 +404,7 @@ internal sealed class TdsPacketReader
     /// buffered reader reads as much as the stream returns; an exact reader never reads more than
     /// it was asked for.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FillAsync(int minimumAvailable, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(
@@ -504,13 +510,120 @@ internal sealed class TdsPacketWriter : IDisposable
         }
     }
 
+    /// <summary>
+    /// Writes a single-packet TDS message directly from a caller-owned buffer whose first 8 bytes
+    /// are reserved for the TDS header, avoiding an extra copy into <see cref="_packetBuffer"/>.
+    /// </summary>
+    internal ValueTask WriteSinglePacketDirectAsync(
+        byte type,
+        Memory<byte> frameWithReservedHeader,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var span = frameWithReservedHeader.Span;
+        span[0] = type;
+        span[1] = 0x01;
+        BinaryPrimitives.WriteUInt16BigEndian(span[2..], checked((ushort)span.Length));
+        span[4] = 0;
+        span[5] = 0;
+        span[6] = 1;
+        span[7] = 0;
+
+        if (!_writeLock.Wait(0, cancellationToken))
+        {
+            return WriteSinglePacketDirectSlowAsync(frameWithReservedHeader, cancellationToken);
+        }
+
+        try
+        {
+            var writeTask = _stream.WriteAsync(frameWithReservedHeader, cancellationToken);
+            if (!writeTask.IsCompletedSuccessfully)
+            {
+                return AwaitWriteAndFlushHoldingLockAsync(writeTask, cancellationToken);
+            }
+
+            var flushTask = _stream.FlushAsync(cancellationToken);
+            if (!flushTask.IsCompletedSuccessfully)
+            {
+                return AwaitFlushHoldingLockAsync(flushTask);
+            }
+        }
+        catch
+        {
+            _writeLock.Release();
+            throw;
+        }
+
+        _writeLock.Release();
+        return ValueTask.CompletedTask;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask WriteSinglePacketDirectSlowAsync(
+        Memory<byte> frame,
+        CancellationToken cancellationToken)
+    {
+        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _stream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
+            var flushTask = _stream.FlushAsync(cancellationToken);
+            if (!flushTask.IsCompletedSuccessfully)
+            {
+                await flushTask.ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AwaitWriteAndFlushHoldingLockAsync(
+        ValueTask writeTask,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await writeTask.ConfigureAwait(false);
+            var flushTask = _stream.FlushAsync(cancellationToken);
+            if (!flushTask.IsCompletedSuccessfully)
+            {
+                await flushTask.ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AwaitFlushHoldingLockAsync(Task flushTask)
+    {
+        try
+        {
+            await flushTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     internal async ValueTask WriteMessageAsync(
         byte type,
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (!_writeLock.Wait(0, cancellationToken))
+        {
+            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+
         try
         {
             await WriteMessageCoreAsync(
@@ -564,7 +677,11 @@ internal sealed class TdsPacketWriter : IDisposable
         }
         while (position < payload.Length);
 
-        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+        var flushTask = stream.FlushAsync(cancellationToken);
+        if (!flushTask.IsCompletedSuccessfully)
+        {
+            await flushTask.ConfigureAwait(false);
+        }
     }
 
     public void Dispose()

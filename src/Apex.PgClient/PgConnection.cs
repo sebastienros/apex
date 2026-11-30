@@ -24,12 +24,16 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     private readonly PgWireReader _reader;
     private readonly PgWireWriter _writer;
     private readonly PgRowDecoder _rowDecoder;
+    private readonly PgResultShapeCache _shapeCache = new();
+    private readonly SqlRowPageCollectionBuilder _rowBuilder;
     private readonly PgTypeRegistry _typeRegistry;
     private readonly byte[]? _channelBindingData;
     private readonly SqlAuthenticationMethod _authenticationMethod;
     private readonly BoundedOrderedCommandScheduler _scheduler;
     private readonly object _statementCacheGate = new();
-    private readonly LruCache<string, string>? _statementCache;
+    private readonly LruCache<string, CachedPgStatement>? _statementCache;
+    private static readonly Func<ReadOnlySpan<byte>, SqlColumn[]> s_parseColumnsDefault =
+        static span => ParseColumnsArray(span);
     private int _disposed;
     private int _processId;
     private int _secretKey;
@@ -63,6 +67,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
           options.Utf8BytesCacheCapacity,
           options.Utf8BytesCacheMaximumByteLength,
           _typeRegistry);
+        _rowBuilder = new SqlRowPageCollectionBuilder(_rowDecoder, retainScratchOnReset: true);
         _scheduler = new BoundedOrderedCommandScheduler(
           options.PipeliningLimit,
           (int)Math.Max(16, Math.Min(4096, (long)options.PipeliningLimit * 4)),
@@ -70,7 +75,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     _writer.FlushAsync,
                     abortTransport: socket.Dispose);
         _statementCache = options.CachePreparedStatements && options.PreparedStatementCacheSize > 0
-          ? new LruCache<string, string>(
+          ? new LruCache<string, CachedPgStatement>(
             options.PreparedStatementCacheSize,
             StringComparer.Ordinal)
           : null;
@@ -207,47 +212,47 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
-    public async ValueTask<SqlRowSet> QueryAsync(
+    public ValueTask<SqlRowSet> QueryAsync(
         string sql,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        return await ExecuteQueryCoreAsync(sql, default, cancellationToken).ConfigureAwait(false);
+        return ExecuteQueryCoreAsync(sql, default, cancellationToken);
     }
 
-    public async ValueTask<SqlRowSet> QueryAsync(
+    public ValueTask<SqlRowSet> QueryAsync(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        return await ExecuteQueryCoreAsync(sql, parameters, cancellationToken).ConfigureAwait(false);
+        return ExecuteQueryCoreAsync(sql, parameters, cancellationToken);
     }
 
-    public async ValueTask<SqlRowSet> QueryTypedAsync(
+    public ValueTask<SqlRowSet> QueryTypedAsync(
         string sql,
         PgParameters parameters,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        return await ExecuteTypedQueryCoreAsync(sql, parameters, cancellationToken).ConfigureAwait(false);
+        return ExecuteTypedQueryCoreAsync(sql, parameters, cancellationToken);
     }
 
-    public async ValueTask<SqlCommandResult> ExecuteAsync(
+    public ValueTask<SqlCommandResult> ExecuteAsync(
         string sql,
         CancellationToken cancellationToken = default)
     {
-        var result = await QueryAsync(sql, cancellationToken).ConfigureAwait(false);
-        return new SqlCommandResult(result.AffectedRows, result.CommandTag);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
+        return ExecuteNonQueryCoreAsync(sql, default, cancellationToken);
     }
 
-    public async ValueTask<SqlCommandResult> ExecuteAsync(
+    public ValueTask<SqlCommandResult> ExecuteAsync(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken = default)
     {
-        var result = await QueryAsync(sql, parameters, cancellationToken).ConfigureAwait(false);
-        return new SqlCommandResult(result.AffectedRows, result.CommandTag);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
+        return ExecuteNonQueryCoreAsync(sql, parameters, cancellationToken);
     }
 
     public async ValueTask<SqlCommandResult> ExecuteTypedAsync(
@@ -393,25 +398,21 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
-    public async IAsyncEnumerable<SqlRow> StreamAsync(
+    public IAsyncEnumerable<SqlRow> StreamAsync(
         string sql,
         SqlParameters parameters = default,
         int fetchSize = 50,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
         ThrowIfCopyActive();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fetchSize);
-
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        await foreach (var row in StreamRowsAsync(
-                         sql,
-                         statementName: null,
-                         parameters,
-                         fetchSize,
-                         cancellationToken).ConfigureAwait(false))
-        {
-            yield return row;
-        }
+        return StreamRowsAsync(
+            sql,
+            statementName: null,
+            parameters,
+            fetchSize,
+            cancellationToken);
     }
 
     public async ValueTask<ISqlPreparedStatement> PrepareAsync(
@@ -431,21 +432,26 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
           .ToString("x", CultureInfo.InvariantCulture);
         var operation = GetOperation(sql);
         return await _scheduler.ExecuteAsync(
-          async token =>
+          (Connection: this, Name: name, Sql: sql, Operation: operation),
+          static (state, token) =>
           {
               token.ThrowIfCancellationRequested();
-              ThrowIfCopyActive();
-              await _writer.WritePrepareAsync(name, sql, CancellationToken.None).ConfigureAwait(false);
+              state.Connection.ThrowIfCopyActive();
+              return state.Connection._writer.WritePrepareAsync(state.Name, state.Sql, CancellationToken.None);
           },
-          async _ =>
+          static async (state, _) =>
           {
-              var columns = await ReadPreparedAsync(CancellationToken.None).ConfigureAwait(false);
+              var columns = await state.Connection.ReadPreparedColumnsArrayAsync(CancellationToken.None).ConfigureAwait(false);
+              var context = new SqlRowContext(
+                  columns,
+                  SqlColumnOrdinalMapCache.GetOrAdd(columns),
+                  state.Connection._rowDecoder);
               return (ISqlPreparedStatement)new PgPreparedStatement(
-                  this,
-                  name,
-                  sql,
-                  operation,
-                  columns);
+                  state.Connection,
+                  state.Name,
+                  state.Sql,
+                  state.Operation,
+                  context);
           },
           barrier: true,
           cancellationToken).ConfigureAwait(false);
@@ -684,6 +690,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             finally
             {
                 _socket.Dispose();
+                _rowBuilder.Release();
                 _rowDecoder.DisableCache();
             }
         }
@@ -829,6 +836,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<SqlRowSet> ExecuteQueryCoreAsync(
         string sql,
         SqlParameters parameters,
@@ -836,14 +844,17 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         ThrowIfCopyActive();
-        var operation = GetOperation(sql);
-        using var activity = SqlClientDiagnostics.StartQuery(
-          "postgresql",
-          _options.Database,
-          _options.Host,
-          _options.Port,
-          operation);
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
+        using var activity = diagnosticsEnabled
+            ? SqlClientDiagnostics.StartQuery(
+                "postgresql",
+                _options.Database,
+                _options.Host,
+                _options.Port,
+                operation)
+            : null;
+        var started = diagnosticsEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         Exception? error = null;
         try
         {
@@ -851,28 +862,23 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             ValueTask<SqlRowSet> execution;
             var cachedExecution = false;
 
-            // Static lambdas over a value-type state: the scheduler stores it in the pooled
-            // command, so a query allocates no closure or delegates here.
             QueryState state = new(this, sql, parameters, cancellationToken);
             if (parameters.Count == 0)
             {
                 execution = _scheduler.ExecuteAsync(
                   state,
-                  static async (state, token) =>
+                  static (state, token) =>
                   {
                       token.ThrowIfCancellationRequested();
                       state.Connection.ThrowIfCopyActive();
-                      await state.Connection._writer.WriteQueryAsync(
-                        state.Sql,
-                        CancellationToken.None,
-                        flush: false).ConfigureAwait(false);
+                      state.Connection._writer.WriteQuery(state.Sql);
+                      return ValueTask.CompletedTask;
                   },
-                  static (state, _) => state.Connection.ReceiveQueryAsync(state.CancellationToken),
+                  static (state, _) => state.Connection.ReceiveQueryFastOrCancelableAsync(state.CancellationToken),
                   barrier: cancellationToken.CanBeCanceled,
                   cancellationToken: cancellationToken,
                   flushBatch: true);
             }
-
             else if (_statementCache is not null &&
                      sql.Length <= _options.PreparedStatementCacheSqlLengthLimit)
             {
@@ -895,17 +901,14 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             {
                 execution = _scheduler.ExecuteAsync(
                   state,
-                  static async (state, token) =>
+                  static (state, token) =>
                   {
                       token.ThrowIfCancellationRequested();
                       state.Connection.ThrowIfCopyActive();
-                      await state.Connection._writer.WriteExtendedQueryAsync(
-                        state.Sql,
-                        state.Parameters,
-                        CancellationToken.None,
-                        flush: false).ConfigureAwait(false);
+                      state.Connection._writer.WriteExtendedQuery(state.Sql, state.Parameters);
+                      return ValueTask.CompletedTask;
                   },
-                  static (state, _) => state.Connection.ReceiveQueryAsync(state.CancellationToken),
+                  static (state, _) => state.Connection.ReceiveQueryFastOrCancelableAsync(state.CancellationToken),
                   barrier: cancellationToken.CanBeCanceled,
                   cancellationToken: cancellationToken,
                   flushBatch: true);
@@ -947,11 +950,94 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
-              System.Diagnostics.Stopwatch.GetElapsedTime(started),
-              "postgresql",
-              operation,
-              error);
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                  System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                  "postgresql",
+                  operation,
+                  error);
+            }
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlCommandResult> ExecuteNonQueryCoreAsync(
+        string sql,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        ThrowIfCopyActive();
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
+        using var activity = diagnosticsEnabled
+            ? SqlClientDiagnostics.StartQuery(
+                "postgresql",
+                _options.Database,
+                _options.Host,
+                _options.Port,
+                operation)
+            : null;
+        var started = diagnosticsEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        Exception? error = null;
+        try
+        {
+            ObjectDisposedException.ThrowIf(IsDisposed, this);
+            if (_statementCache is not null &&
+                parameters.Count > 0 &&
+                sql.Length <= _options.PreparedStatementCacheSqlLengthLimit)
+            {
+                var rows = await ExecuteQueryCoreAsync(sql, parameters, cancellationToken).ConfigureAwait(false);
+                return new SqlCommandResult(rows.AffectedRows, rows.CommandTag);
+            }
+
+            QueryState state = new(this, sql, parameters, cancellationToken);
+            ValueTask<SqlCommandResult> execution = parameters.Count == 0
+                ? _scheduler.ExecuteAsync(
+                    state,
+                    static (state, token) =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        state.Connection.ThrowIfCopyActive();
+                        state.Connection._writer.WriteQuery(state.Sql);
+                        return ValueTask.CompletedTask;
+                    },
+                    static (state, _) => state.Connection.ReceiveCommandResultFastOrCancelableAsync(state.CancellationToken),
+                    barrier: cancellationToken.CanBeCanceled,
+                    cancellationToken: cancellationToken,
+                    flushBatch: true)
+                : _scheduler.ExecuteAsync(
+                    state,
+                    static (state, token) =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        state.Connection.ThrowIfCopyActive();
+                        state.Connection._writer.WriteExtendedQuery(state.Sql, state.Parameters);
+                        return ValueTask.CompletedTask;
+                    },
+                    static (state, _) => state.Connection.ReceiveCommandResultFastOrCancelableAsync(state.CancellationToken),
+                    barrier: cancellationToken.CanBeCanceled,
+                    cancellationToken: cancellationToken,
+                    flushBatch: true);
+            return await execution.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            error = exception;
+            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            throw;
+        }
+        finally
+        {
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                  System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                  "postgresql",
+                  operation,
+                  error);
+            }
         }
     }
 
@@ -961,6 +1047,23 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         SqlParameters Parameters,
         CancellationToken CancellationToken);
 
+    private readonly record struct PreparedQueryState(
+        PgPreparedStatement Statement,
+        SqlParameters Parameters,
+        CancellationToken CancellationToken);
+
+    private readonly record struct PreparedCollectState<TState>(
+        PgPreparedStatement Statement,
+        TState State,
+        Action<TState, SqlRow> Collector,
+        SqlParameters Parameters,
+        CancellationToken CancellationToken);
+
+    private sealed record CachedPgStatement(
+        string Name,
+        byte[] NameUtf8);
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<SqlRowSet> ExecuteTypedQueryCoreAsync(
         string sql,
         PgParameters parameters,
@@ -968,28 +1071,32 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         ThrowIfCopyActive();
-        var operation = GetOperation(sql);
-        using var activity = SqlClientDiagnostics.StartQuery(
-            "postgresql",
-            _options.Database,
-            _options.Host,
-            _options.Port,
-            operation);
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
+        using var activity = diagnosticsEnabled
+            ? SqlClientDiagnostics.StartQuery(
+                "postgresql",
+                _options.Database,
+                _options.Host,
+                _options.Port,
+                operation)
+            : null;
+        var started = diagnosticsEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         Exception? error = null;
         try
         {
             return await _scheduler.ExecuteAsync(
-                async token =>
+                (Connection: this, Sql: sql, Parameters: parameters, CancellationToken: cancellationToken),
+                static (state, token) =>
                 {
                     token.ThrowIfCancellationRequested();
-                    ThrowIfCopyActive();
-                    await _writer.WriteExtendedQueryAsync(
-                        sql,
-                        parameters,
-                        CancellationToken.None).ConfigureAwait(false);
+                    state.Connection.ThrowIfCopyActive();
+                    return state.Connection._writer.WriteExtendedQueryAsync(
+                        state.Sql,
+                        state.Parameters,
+                        CancellationToken.None);
                 },
-                _ => ReceiveQueryAsync(cancellationToken),
+                static (state, _) => state.Connection.ReceiveQueryFastOrCancelableAsync(state.CancellationToken),
                 barrier: true,
                 cancellationToken).ConfigureAwait(false);
         }
@@ -1001,11 +1108,14 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
-                System.Diagnostics.Stopwatch.GetElapsedTime(started),
-                "postgresql",
-                operation,
-                error);
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                    System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                    "postgresql",
+                    operation,
+                    error);
+            }
         }
     }
 
@@ -1016,55 +1126,70 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfCopyActive();
-        string? existing;
+        CachedPgStatement? existing;
         lock (_statementCacheGate)
         {
             _statementCache!.TryGet(sql, out existing);
         }
 
-        var name = existing ??
-          "A" + Interlocked.Increment(ref _statementSequence)
-            .ToString("x", CultureInfo.InvariantCulture);
         if (existing is null)
         {
+            var name = "A" + Interlocked.Increment(ref _statementSequence)
+                .ToString("x", CultureInfo.InvariantCulture);
             await _writer.WritePrepareAsync(name, sql, CancellationToken.None).ConfigureAwait(false);
-            // WritePrepareAsync sends Parse, Describe (statement), and Sync, so the reply carries
-            // ParameterDescription and RowDescription/NoData besides ParseComplete.
-            _ = await ReadPreparedAsync(CancellationToken.None).ConfigureAwait(false);
-            string? evicted;
+            _ = await ReadPreparedColumnsArrayAsync(CancellationToken.None).ConfigureAwait(false);
+            existing = new CachedPgStatement(name, System.Text.Encoding.UTF8.GetBytes(name));
+            CachedPgStatement? evicted;
             lock (_statementCacheGate)
             {
-                _statementCache!.Add(sql, name, out evicted);
+                _statementCache!.Add(sql, existing, out evicted);
             }
 
             if (evicted is not null)
             {
-                await _writer.WriteCloseStatementAsync(evicted, CancellationToken.None).ConfigureAwait(false);
+                await _writer.WriteCloseStatementAsync(evicted.Name, CancellationToken.None).ConfigureAwait(false);
                 await ReadReadyAsync((byte)'3', CancellationToken.None).ConfigureAwait(false);
             }
         }
 
-        await _writer.WritePreparedQueryAsync(name, parameters, CancellationToken.None).ConfigureAwait(false);
-        return await ReceiveQueryAsync(cancellationToken).ConfigureAwait(false);
+        _writer.WritePreparedQueryCString(existing.NameUtf8, parameters, describePortal: true);
+        await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        return await ReceiveQueryFastOrCancelableAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask<SqlRowSet> ReceiveQueryAsync(CancellationToken cancellationToken)
-    {
-        return await ReceiveQueryAsync(cancellationToken, null).ConfigureAwait(false);
-    }
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ValueTask<SqlRowSet> ReceiveQueryFastOrCancelableAsync(CancellationToken cancellationToken) =>
+        cancellationToken.CanBeCanceled
+            ? ReceiveQueryCancelableAsync(cancellationToken, null)
+            : ReadQueryResultsAsync(CancellationToken.None);
 
-    private async ValueTask<SqlRowSet> ReceiveQueryAsync(
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ValueTask<SqlRowSet> ReceivePreparedQueryFastOrCancelableAsync(
+        SqlRowContext context,
+        CancellationToken cancellationToken) =>
+        cancellationToken.CanBeCanceled
+            ? ReceiveQueryCancelableAsync(cancellationToken, context)
+            : ReadPreparedQueryResultsAsync(context, CancellationToken.None);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ValueTask<SqlCommandResult> ReceiveCommandResultFastOrCancelableAsync(
+        CancellationToken cancellationToken) =>
+        cancellationToken.CanBeCanceled
+            ? ReceiveCommandResultCancelableAsync(cancellationToken)
+            : ReadCommandResultAsync(CancellationToken.None);
+
+    private async ValueTask<SqlRowSet> ReceiveQueryCancelableAsync(
         CancellationToken cancellationToken,
-        IReadOnlyList<SqlColumn>? columns)
+        SqlRowContext? preparedContext)
     {
         var cancellation = PgCancellation.Create(this, cancellationToken);
         SqlRowSet result;
         try
         {
-            result = columns is null
+            result = preparedContext is null
               ? await ReadQueryResultsAsync(CancellationToken.None).ConfigureAwait(false)
               : await ReadPreparedQueryResultsAsync(
-                  columns,
+                  preparedContext,
                   CancellationToken.None).ConfigureAwait(false);
         }
         catch (PgException) when (cancellationToken.IsCancellationRequested)
@@ -1080,14 +1205,74 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         return result;
     }
 
-    internal async ValueTask<SqlRowSet> ExecutePreparedAsync(
-        string name,
-        string operation,
-        IReadOnlyList<SqlColumn> columns,
+    private async ValueTask<SqlCommandResult> ReceiveCommandResultCancelableAsync(
+        CancellationToken cancellationToken)
+    {
+        var cancellation = PgCancellation.Create(this, cancellationToken);
+        SqlCommandResult result;
+        try
+        {
+            result = await ReadCommandResultAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (PgException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(cancellationToken);
+        }
+        finally
+        {
+            await PgCancellation.CloseAsync(cancellation).ConfigureAwait(false);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return result;
+    }
+
+    internal ValueTask<SqlRowSet> ExecutePreparedAsync(
+        PgPreparedStatement statement,
         SqlParameters parameters,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (!SqlClientDiagnostics.IsEnabled)
+        {
+            return _scheduler.ExecuteAsync(
+                new PreparedQueryState(statement, parameters, cancellationToken),
+                static (state, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    var conn = state.Statement.Connection;
+                    conn.ThrowIfCopyActive();
+                    if (state.Parameters.Count == 0)
+                    {
+                        conn._writer.WriteRawBytes(state.Statement.NoParamNoDescribePacket);
+                    }
+                    else
+                    {
+                        conn._writer.WritePreparedQueryCString(
+                            state.Statement.NameUtf8,
+                            state.Parameters,
+                            describePortal: false);
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                static (state, _) => state.Statement.Connection.ReceivePreparedQueryFastOrCancelableAsync(
+                    state.Statement.Context,
+                    state.CancellationToken),
+                barrier: cancellationToken.CanBeCanceled,
+                cancellationToken: cancellationToken,
+                flushBatch: true);
+        }
+
+        return ExecutePreparedWithDiagnosticsAsync(statement, parameters, cancellationToken);
+    }
+
+    private async ValueTask<SqlRowSet> ExecutePreparedWithDiagnosticsAsync(
+        PgPreparedStatement statement,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        var operation = statement.Operation;
         using var activity = SqlClientDiagnostics.StartQuery(
             "postgresql",
             _options.Database,
@@ -1099,18 +1284,29 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         try
         {
             return await _scheduler.ExecuteAsync(
-                async token =>
+                new PreparedQueryState(statement, parameters, cancellationToken),
+                static (state, token) =>
                 {
                     token.ThrowIfCancellationRequested();
-                    ThrowIfCopyActive();
-                    await _writer.WritePreparedQueryAsync(
-                                    name,
-                                    parameters,
-                                    CancellationToken.None,
-                                    describePortal: false,
-                                    flush: false).ConfigureAwait(false);
+                    var conn = state.Statement.Connection;
+                    conn.ThrowIfCopyActive();
+                    if (state.Parameters.Count == 0)
+                    {
+                        conn._writer.WriteRawBytes(state.Statement.NoParamNoDescribePacket);
+                    }
+                    else
+                    {
+                        conn._writer.WritePreparedQueryCString(
+                            state.Statement.NameUtf8,
+                            state.Parameters,
+                            describePortal: false);
+                    }
+
+                    return ValueTask.CompletedTask;
                 },
-                _ => ReceiveQueryAsync(cancellationToken, columns),
+                static (state, _) => state.Statement.Connection.ReceivePreparedQueryFastOrCancelableAsync(
+                    state.Statement.Context,
+                    state.CancellationToken),
                 barrier: cancellationToken.CanBeCanceled,
                 cancellationToken: cancellationToken,
                 flushBatch: true).ConfigureAwait(false);
@@ -1131,16 +1327,51 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
-    internal async ValueTask<TState> ExecutePreparedCollectAsync<TState>(
-        string name,
-        string operation,
-        IReadOnlyList<SqlColumn> columns,
-        TState state,
-        Action<TState, SqlRow> collector,
+    internal ValueTask<SqlCommandResult> ExecutePreparedNonQueryAsync(
+        PgPreparedStatement statement,
         SqlParameters parameters,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (!SqlClientDiagnostics.IsEnabled)
+        {
+            return _scheduler.ExecuteAsync(
+                new PreparedQueryState(statement, parameters, cancellationToken),
+                static (state, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    var conn = state.Statement.Connection;
+                    conn.ThrowIfCopyActive();
+                    if (state.Parameters.Count == 0)
+                    {
+                        conn._writer.WriteRawBytes(state.Statement.NoParamNoDescribePacket);
+                    }
+                    else
+                    {
+                        conn._writer.WritePreparedQueryCString(
+                            state.Statement.NameUtf8,
+                            state.Parameters,
+                            describePortal: false);
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                static (state, _) => state.Statement.Connection.ReceiveCommandResultFastOrCancelableAsync(
+                    state.CancellationToken),
+                barrier: cancellationToken.CanBeCanceled,
+                cancellationToken: cancellationToken,
+                flushBatch: true);
+        }
+
+        return ExecutePreparedNonQueryWithDiagnosticsAsync(statement, parameters, cancellationToken);
+    }
+
+    private async ValueTask<SqlCommandResult> ExecutePreparedNonQueryWithDiagnosticsAsync(
+        PgPreparedStatement statement,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        var operation = statement.Operation;
         using var activity = SqlClientDiagnostics.StartQuery(
             "postgresql",
             _options.Database,
@@ -1149,19 +1380,139 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             operation);
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         Exception? error = null;
-        var execution = PreparedCollectionExecution<TState>.Rent(
-            this,
-            name,
-            columns,
-            state,
-            collector,
-            parameters,
-            cancellationToken);
         try
         {
             return await _scheduler.ExecuteAsync(
-                execution.SendAsync,
-                execution.ReceiveAsync,
+                new PreparedQueryState(statement, parameters, cancellationToken),
+                static (state, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    var conn = state.Statement.Connection;
+                    conn.ThrowIfCopyActive();
+                    if (state.Parameters.Count == 0)
+                    {
+                        conn._writer.WriteRawBytes(state.Statement.NoParamNoDescribePacket);
+                    }
+                    else
+                    {
+                        conn._writer.WritePreparedQueryCString(
+                            state.Statement.NameUtf8,
+                            state.Parameters,
+                            describePortal: false);
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                static (state, _) => state.Statement.Connection.ReceiveCommandResultFastOrCancelableAsync(
+                    state.CancellationToken),
+                barrier: cancellationToken.CanBeCanceled,
+                cancellationToken: cancellationToken,
+                flushBatch: true).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            error = exception;
+            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            throw;
+        }
+        finally
+        {
+            SqlClientDiagnostics.RecordQuery(
+                System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                "postgresql",
+                operation,
+                error);
+        }
+    }
+
+    internal ValueTask<TState> ExecutePreparedCollectAsync<TState>(
+        PgPreparedStatement statement,
+        TState state,
+        Action<TState, SqlRow> collector,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        if (!SqlClientDiagnostics.IsEnabled)
+        {
+            return _scheduler.ExecuteAsync(
+                new PreparedCollectState<TState>(statement, state, collector, parameters, cancellationToken),
+                static (s, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    var conn = s.Statement.Connection;
+                    conn.ThrowIfCopyActive();
+                    if (s.Parameters.Count == 0)
+                    {
+                        conn._writer.WriteRawBytes(s.Statement.NoParamNoDescribePacket);
+                    }
+                    else
+                    {
+                        conn._writer.WritePreparedQueryCString(
+                            s.Statement.NameUtf8,
+                            s.Parameters,
+                            describePortal: false);
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                static (s, _) => s.Statement.Connection.ReceivePreparedCollectionAsync(
+                    s.Statement.Context,
+                    s.State,
+                    s.Collector,
+                    s.CancellationToken),
+                barrier: cancellationToken.CanBeCanceled,
+                cancellationToken,
+                flushBatch: true);
+        }
+
+        return ExecutePreparedCollectWithDiagnosticsAsync(statement, state, collector, parameters, cancellationToken);
+    }
+
+    private async ValueTask<TState> ExecutePreparedCollectWithDiagnosticsAsync<TState>(
+        PgPreparedStatement statement,
+        TState state,
+        Action<TState, SqlRow> collector,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        var operation = statement.Operation;
+        using var activity = SqlClientDiagnostics.StartQuery(
+            "postgresql",
+            _options.Database,
+            _options.Host,
+            _options.Port,
+            operation);
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        Exception? error = null;
+        try
+        {
+            return await _scheduler.ExecuteAsync(
+                new PreparedCollectState<TState>(statement, state, collector, parameters, cancellationToken),
+                static (s, token) =>
+                {
+                    token.ThrowIfCancellationRequested();
+                    var conn = s.Statement.Connection;
+                    conn.ThrowIfCopyActive();
+                    if (s.Parameters.Count == 0)
+                    {
+                        conn._writer.WriteRawBytes(s.Statement.NoParamNoDescribePacket);
+                    }
+                    else
+                    {
+                        conn._writer.WritePreparedQueryCString(
+                            s.Statement.NameUtf8,
+                            s.Parameters,
+                            describePortal: false);
+                    }
+
+                    return ValueTask.CompletedTask;
+                },
+                static (s, _) => s.Statement.Connection.ReceivePreparedCollectionAsync(
+                    s.Statement.Context,
+                    s.State,
+                    s.Collector,
+                    s.CancellationToken),
                 barrier: cancellationToken.CanBeCanceled,
                 cancellationToken,
                 flushBatch: true).ConfigureAwait(false);
@@ -1176,7 +1527,6 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
         finally
         {
-            execution.Return();
             SqlClientDiagnostics.RecordQuery(
                 System.Diagnostics.Stopwatch.GetElapsedTime(started),
                 "postgresql",
@@ -1191,17 +1541,14 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         await _scheduler.ExecuteAsync(
-          async token =>
+          (Connection: this, Sql: sql),
+          static (state, token) =>
           {
               token.ThrowIfCancellationRequested();
-              ThrowIfCopyActive();
-              await _writer.WriteQueryAsync(sql, CancellationToken.None).ConfigureAwait(false);
+              state.Connection.ThrowIfCopyActive();
+              return state.Connection._writer.WriteQueryAsync(state.Sql, CancellationToken.None);
           },
-          async _ =>
-          {
-              await ReadQueryResultsAsync(CancellationToken.None).ConfigureAwait(false);
-              return true;
-          },
+          static (state, _) => state.Connection.ReadCommandResultAsync(CancellationToken.None),
           barrier: true,
           cancellationToken).ConfigureAwait(false);
     }
@@ -1420,22 +1767,17 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
           cancellationToken).ConfigureAwait(false);
     }
 
-    internal async IAsyncEnumerable<SqlRow> StreamPreparedRowsAsync(
+    internal IAsyncEnumerable<SqlRow> StreamPreparedRowsAsync(
         string statementName,
         SqlParameters parameters,
         int fetchSize,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        await foreach (var row in StreamRowsAsync(
-                         sql: null,
-                         statementName,
-                         parameters,
-                         fetchSize,
-                         cancellationToken).ConfigureAwait(false))
-        {
-            yield return row;
-        }
-    }
+        CancellationToken cancellationToken) =>
+      StreamRowsAsync(
+          sql: null,
+          statementName,
+          parameters,
+          fetchSize,
+          cancellationToken);
 
     internal ValueTask<ISqlRowReader> ExecutePreparedReaderAsync(
         string statementName,
@@ -1476,24 +1818,29 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
           parameters,
           cancellationToken);
         await using var _ = reader.ConfigureAwait(false);
-        while (true)
+        var hasRow = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+        while (hasRow)
         {
             SqlRowPageBuilder page = new(
               _rowDecoder,
               rowCapacity: pageCapacity,
               byteCapacity: Math.Max(256, pageCapacity * 16));
-            while (page.Count < pageCapacity &&
-                   await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+            do
             {
                 reader.CopyCurrentTo(page);
-            }
+                if (page.Count >= pageCapacity)
+                {
+                    hasRow = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                    break;
+                }
 
-            if (page.Count == 0)
-            {
-                yield break;
+                hasRow = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             }
+            while (hasRow);
 
-            var batch = page.BuildBatch(reader.Columns);
+            var batch = reader.CurrentContext is { } ctx
+                ? page.BuildBatch(ctx)
+                : page.BuildBatch(reader.Columns);
             for (var i = 0; i < batch.Count; i++)
             {
                 yield return batch.CreateRow(i);
@@ -1552,16 +1899,16 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<SqlRowSet> ReadQueryResultsAsync(
-        CancellationToken cancellationToken,
-        IReadOnlyList<SqlColumn>? initialColumns = null)
+        CancellationToken cancellationToken)
     {
-        List<ResultBuilder> results = [];
-        ResultBuilder current = new(_rowDecoder);
-        if (initialColumns is not null)
-        {
-            current.SetColumns(initialColumns);
-        }
+        _rowBuilder.Reset();
+        var emptyContext = new SqlRowContext([], SqlColumnOrdinalMap.Empty, _rowDecoder);
+        var currentContext = emptyContext;
+        List<CompletedResultEntry>? completedResults = null;
+        CompletedResultEntry firstCompleted = default;
+        var hasFirstCompleted = false;
         PgException? error = null;
 
         while (true)
@@ -1570,20 +1917,229 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             switch (message.Type)
             {
                 case (byte)'T':
-                    current.SetColumns(ParseColumns(message.Payload.Span));
+                    currentContext = _shapeCache.GetOrAdd(
+                        message.Payload.Span,
+                        _rowDecoder,
+                        s_parseColumnsDefault);
                     break;
                 case (byte)'D':
-                    current.AddRow(message.Payload.Span);
+                    ValidateRow(message.Payload.Span, currentContext.Columns.Length);
+                    _rowBuilder.Add(message.Payload.Span);
                     break;
                 case (byte)'C':
-                    current.Complete(ParseCommandTag(message.Payload.Span));
-                    results.Add(current);
-                    current = new ResultBuilder(_rowDecoder);
+                    {
+                        var (affectedRows, commandTag) = ParseCommandCompletion(message.Payload.Span);
+                        var built = _rowBuilder.BuildRowSet(currentContext, affectedRows, commandTag);
+                        _rowBuilder.Reset();
+                        currentContext = emptyContext;
+                        if (!hasFirstCompleted)
+                        {
+                            firstCompleted = new CompletedResultEntry(currentContext, built);
+                            hasFirstCompleted = true;
+                        }
+                        else
+                        {
+                            (completedResults ??= [firstCompleted]).Add(new CompletedResultEntry(currentContext, built));
+                        }
+
+                        break;
+                    }
+                case (byte)'I':
+                    {
+                        var built = _rowBuilder.BuildRowSet(currentContext, 0, string.Empty);
+                        _rowBuilder.Reset();
+                        currentContext = emptyContext;
+                        if (!hasFirstCompleted)
+                        {
+                            firstCompleted = new CompletedResultEntry(currentContext, built);
+                            hasFirstCompleted = true;
+                        }
+                        else
+                        {
+                            (completedResults ??= [firstCompleted]).Add(new CompletedResultEntry(currentContext, built));
+                        }
+
+                        break;
+                    }
+                case (byte)'E':
+                    error = ParseError(message.Payload.Span);
+                    break;
+                case (byte)'N':
+                    HandleNotice(message.Payload.Span);
+                    break;
+                case (byte)'S':
+                    HandleParameterStatus(message.Payload.Span);
+                    break;
+                case (byte)'A':
+                    HandleNotification(message.Payload.Span);
+                    break;
+                case (byte)'1':
+                case (byte)'2':
+                case (byte)'3':
+                case (byte)'n':
+                case (byte)'t':
+                    break;
+                case (byte)'Z':
+                    UpdateTransactionStatus(message.Payload.Span);
+                    _rowBuilder.Reset();
+                    if (error is not null)
+                    {
+                        throw error;
+                    }
+
+                    if (!hasFirstCompleted)
+                    {
+                        return SqlRowSet.Empty;
+                    }
+
+                    if (completedResults is null)
+                    {
+                        return firstCompleted.RowSet;
+                    }
+
+                    return LinkCompletedResults(completedResults);
+                default:
+                    throw new InvalidDataException(
+                      $"Unexpected PostgreSQL query message '{(char)message.Type}'.");
+            }
+        }
+    }
+
+    private readonly record struct CompletedResultEntry(SqlRowContext Context, SqlRowSet RowSet);
+
+    private static SqlRowSet LinkCompletedResults(List<CompletedResultEntry> entries)
+    {
+        SqlRowSet? next = null;
+        for (var i = entries.Count - 1; i >= 0; i--)
+        {
+            var current = entries[i].RowSet;
+            if (next is null)
+            {
+                next = current;
+            }
+            else
+            {
+                SqlRow[] copied = current.Count == 0 ? [] : new SqlRow[current.Count];
+                for (var r = 0; r < copied.Length; r++)
+                {
+                    copied[r] = current[r];
+                }
+
+                next = new SqlRowSet(current.Columns, copied, current.AffectedRows, current.CommandTag, next);
+            }
+        }
+
+        return next!;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlRowSet> ReadPreparedQueryResultsAsync(
+        SqlRowContext context,
+        CancellationToken cancellationToken)
+    {
+        _rowBuilder.Reset();
+        var columnsCount = context.Columns.Length;
+        long affectedRows = 0;
+        var commandTag = string.Empty;
+        var completed = false;
+        PgException? error = null;
+
+        while (true)
+        {
+            using var message = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            switch (message.Type)
+            {
+                case (byte)'D':
+                    ValidateRow(message.Payload.Span, columnsCount);
+                    _rowBuilder.Add(message.Payload.Span);
+                    break;
+                case (byte)'C':
+                    (affectedRows, commandTag) = ParseCommandCompletion(message.Payload.Span);
+                    completed = true;
                     break;
                 case (byte)'I':
-                    current.Complete(string.Empty);
-                    results.Add(current);
-                    current = new ResultBuilder(_rowDecoder);
+                    completed = true;
+                    break;
+                case (byte)'E':
+                    error = ParseError(message.Payload.Span);
+                    break;
+                case (byte)'N':
+                    HandleNotice(message.Payload.Span);
+                    break;
+                case (byte)'S':
+                    HandleParameterStatus(message.Payload.Span);
+                    break;
+                case (byte)'A':
+                    HandleNotification(message.Payload.Span);
+                    break;
+                case (byte)'2':
+                case (byte)'n':
+                case (byte)'t':
+                    break;
+                case (byte)'Z':
+                    UpdateTransactionStatus(message.Payload.Span);
+                    if (error is not null)
+                    {
+                        _rowBuilder.Reset();
+                        throw error;
+                    }
+
+                    if (!completed)
+                    {
+                        _rowBuilder.Reset();
+                        throw new InvalidDataException(
+                            "PostgreSQL prepared query did not complete.");
+                    }
+
+                    var result = _rowBuilder.BuildRowSet(context, affectedRows, commandTag);
+                    _rowBuilder.Reset();
+                    return result;
+                default:
+                    _rowBuilder.Reset();
+                    throw new InvalidDataException(
+                      $"Unexpected PostgreSQL prepared-query message '{(char)message.Type}'.");
+            }
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlCommandResult> ReadCommandResultAsync(
+        CancellationToken cancellationToken)
+    {
+        long firstAffected = 0;
+        var firstTag = string.Empty;
+        var hasFirst = false;
+        var expectedColumns = -1;
+        PgException? error = null;
+
+        while (true)
+        {
+            using var message = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+            switch (message.Type)
+            {
+                case (byte)'T':
+                    PgPayloadReader headerReader = new(message.Payload.Span);
+                    expectedColumns = headerReader.ReadInt16();
+                    break;
+                case (byte)'D':
+                    if (expectedColumns >= 0)
+                    {
+                        ValidateRow(message.Payload.Span, expectedColumns);
+                    }
+
+                    break;
+                case (byte)'C':
+                    if (!hasFirst)
+                    {
+                        (firstAffected, firstTag) = ParseCommandCompletion(message.Payload.Span);
+                        hasFirst = true;
+                    }
+
+                    expectedColumns = -1;
+                    break;
+                case (byte)'I':
+                    hasFirst = true;
+                    expectedColumns = -1;
                     break;
                 case (byte)'E':
                     error = ParseError(message.Payload.Span);
@@ -1610,7 +2166,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                         throw error;
                     }
 
-                    return BuildResultChain(results);
+                    return new SqlCommandResult(firstAffected, firstTag);
                 default:
                     throw new InvalidDataException(
                       $"Unexpected PostgreSQL query message '{(char)message.Type}'.");
@@ -1618,74 +2174,8 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
-    private async ValueTask<SqlRowSet> ReadPreparedQueryResultsAsync(
-        IReadOnlyList<SqlColumn> columns,
-        CancellationToken cancellationToken)
-    {
-        SqlRowPageCollectionBuilder rows = new(_rowDecoder);
-        var commandTag = string.Empty;
-        var completed = false;
-        PgException? error = null;
-
-        while (true)
-        {
-            using var message = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            switch (message.Type)
-            {
-                case (byte)'D':
-                    ValidateRow(message.Payload.Span, columns);
-                    rows.Add(message.Payload.Span);
-                    break;
-                case (byte)'C':
-                    commandTag = ParseCommandTag(message.Payload.Span);
-                    completed = true;
-                    break;
-                case (byte)'I':
-                    completed = true;
-                    break;
-                case (byte)'E':
-                    error = ParseError(message.Payload.Span);
-                    break;
-                case (byte)'N':
-                    HandleNotice(message.Payload.Span);
-                    break;
-                case (byte)'S':
-                    HandleParameterStatus(message.Payload.Span);
-                    break;
-                case (byte)'A':
-                    HandleNotification(message.Payload.Span);
-                    break;
-                case (byte)'2':
-                case (byte)'n':
-                case (byte)'t':
-                    break;
-                case (byte)'Z':
-                    UpdateTransactionStatus(message.Payload.Span);
-                    if (error is not null)
-                    {
-                        throw error;
-                    }
-
-                    if (!completed)
-                    {
-                        throw new InvalidDataException(
-                            "PostgreSQL prepared query did not complete.");
-                    }
-
-                    return new SqlRowSet(
-                      columns,
-                      rows.Build(columns),
-                      ParseAffectedRows(commandTag),
-                      commandTag);
-                default:
-                    throw new InvalidDataException(
-                      $"Unexpected PostgreSQL prepared-query message '{(char)message.Type}'.");
-            }
-        }
-    }
-
     private ValueTask<TState> ReceivePreparedCollectionAsync<TState>(
-        IReadOnlyList<SqlColumn> columns,
+        SqlRowContext context,
         TState state,
         Action<TState, SqlRow> collector,
         CancellationToken cancellationToken)
@@ -1693,7 +2183,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         if (!cancellationToken.CanBeCanceled)
         {
             return ReceivePreparedCollectionCoreAsync(
-                columns,
+                context,
                 state,
                 collector,
                 cancellation: null,
@@ -1701,14 +2191,14 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
 
         return ReceivePreparedCollectionCancelableAsync(
-            columns,
+            context,
             state,
             collector,
             cancellationToken);
     }
 
     private async ValueTask<TState> ReceivePreparedCollectionCancelableAsync<TState>(
-        IReadOnlyList<SqlColumn> columns,
+        SqlRowContext context,
         TState state,
         Action<TState, SqlRow> collector,
         CancellationToken cancellationToken)
@@ -1717,7 +2207,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         try
         {
             return await ReceivePreparedCollectionCoreAsync(
-                columns,
+                context,
                 state,
                 collector,
                 cancellation,
@@ -1733,14 +2223,15 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<TState> ReceivePreparedCollectionCoreAsync<TState>(
-        IReadOnlyList<SqlColumn> columns,
+        SqlRowContext context,
         TState state,
         Action<TState, SqlRow> collector,
         PgCancellation? cancellation,
         CancellationToken cancellationToken)
     {
-        var ordinals = SqlColumnOrdinalMapCache.GetOrAdd(columns);
+        var columnsCount = context.Columns.Length;
         var completed = false;
         PgException? error = null;
         System.Runtime.ExceptionServices.ExceptionDispatchInfo? collectorError = null;
@@ -1752,18 +2243,12 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             switch (message.Type)
             {
                 case (byte)'D':
-                    ValidateRow(message.Payload.Span, columns);
+                    ValidateRow(message.Payload.Span, columnsCount);
                     if (collectorError is null)
                     {
                         try
                         {
-                            collector(
-                                state,
-                                new SqlRow(
-                                    columns,
-                                    ordinals,
-                                    _rowDecoder,
-                                    message.Payload));
+                            collector(state, new SqlRow(context, message.Payload));
                         }
                         catch (Exception exception)
                         {
@@ -1847,7 +2332,10 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             switch (message.Type)
             {
                 case (byte)'T':
-                    current.SetColumns(ParseColumns(message.Payload.Span));
+                    current.SetContext(_shapeCache.GetOrAdd(
+                        message.Payload.Span,
+                        _rowDecoder,
+                        s_parseColumnsDefault));
                     break;
                 case (byte)'D':
                     current.AddRow(message.Payload.Span);
@@ -2127,10 +2615,10 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
-    private async ValueTask<IReadOnlyList<SqlColumn>> ReadPreparedAsync(
+    private async ValueTask<SqlColumn[]> ReadPreparedColumnsArrayAsync(
         CancellationToken cancellationToken)
     {
-        IReadOnlyList<SqlColumn>? columns = null;
+        SqlColumn[]? columns = null;
         var parsed = false;
         var described = false;
         PgException? error = null;
@@ -2145,11 +2633,11 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 case (byte)'t':
                     break;
                 case (byte)'T':
-                    columns = ParseColumns(message.Payload.Span, SqlDataFormat.Binary);
+                    columns = ParseColumnsArray(message.Payload.Span, SqlDataFormat.Binary);
                     described = true;
                     break;
                 case (byte)'n':
-                    columns = Array.Empty<SqlColumn>();
+                    columns = [];
                     described = true;
                     break;
                 case (byte)'E':
@@ -2187,10 +2675,20 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
     private static IReadOnlyList<SqlColumn> ParseColumns(
         ReadOnlySpan<byte> payload,
+        SqlDataFormat? resultFormat = null) =>
+      ParseColumnsArray(payload, resultFormat);
+
+    private static SqlColumn[] ParseColumnsArray(
+        ReadOnlySpan<byte> payload,
         SqlDataFormat? resultFormat = null)
     {
         PgPayloadReader reader = new(payload);
         int count = reader.ReadInt16();
+        if (count == 0)
+        {
+            return [];
+        }
+
         SqlColumn[] columns = new SqlColumn[count];
         for (var i = 0; i < count; i++)
         {
@@ -2205,29 +2703,92 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             {
                 _ = reader.ReadInt16();
             }
+
             columns[i] = new SqlColumn(name, typeId, typeSize, typeModifier, format);
         }
 
         return columns;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ValidateRow(
         ReadOnlySpan<byte> payload,
-        IReadOnlyList<SqlColumn> columns)
+        int expectedColumnCount)
     {
         var count = PgRowDecoder.GetFieldCount(payload);
-        if (count != columns.Count)
+        if (count != expectedColumnCount)
         {
-            throw new InvalidDataException(
-                $"PostgreSQL row has {count} values but {columns.Count} columns were described.");
+            ThrowRowColumnCountMismatch(count, expectedColumnCount);
         }
     }
 
-    private static string ParseCommandTag(ReadOnlySpan<byte> payload)
+    private static void ValidateRow(
+        ReadOnlySpan<byte> payload,
+        IReadOnlyList<SqlColumn> columns) =>
+      ValidateRow(payload, columns.Count);
+
+    [DoesNotReturn]
+    private static void ThrowRowColumnCountMismatch(int count, int expected) =>
+        throw new InvalidDataException(
+            $"PostgreSQL row has {count} values but {expected} columns were described.");
+
+    private static (long AffectedRows, string CommandTag) ParseCommandCompletion(ReadOnlySpan<byte> payload)
     {
-        PgPayloadReader reader = new(payload);
-        return reader.ReadCString();
+        var nul = payload.IndexOf((byte)0);
+        if (nul < 0)
+        {
+            throw new InvalidDataException("PostgreSQL command tag is missing its NUL terminator.");
+        }
+
+        var tagBytes = payload[..nul];
+        if (tagBytes.IsEmpty)
+        {
+            return (0, string.Empty);
+        }
+
+        // Fast-path common PostgreSQL tags with zero string allocations and integer digit scan.
+        switch (tagBytes[0])
+        {
+            case (byte)'S':
+                if (tagBytes.SequenceEqual("SELECT 1"u8)) return (1, "SELECT 1");
+                if (tagBytes.SequenceEqual("SELECT 0"u8)) return (0, "SELECT 0");
+                if (tagBytes.SequenceEqual("SET"u8)) return (0, "SET");
+                break;
+            case (byte)'I':
+                if (tagBytes.SequenceEqual("INSERT 0 1"u8)) return (1, "INSERT 0 1");
+                if (tagBytes.SequenceEqual("INSERT 0 0"u8)) return (0, "INSERT 0 0");
+                break;
+            case (byte)'U':
+                if (tagBytes.SequenceEqual("UPDATE 1"u8)) return (1, "UPDATE 1");
+                if (tagBytes.SequenceEqual("UPDATE 0"u8)) return (0, "UPDATE 0");
+                break;
+            case (byte)'D':
+                if (tagBytes.SequenceEqual("DELETE 1"u8)) return (1, "DELETE 1");
+                if (tagBytes.SequenceEqual("DELETE 0"u8)) return (0, "DELETE 0");
+                break;
+            case (byte)'B':
+                if (tagBytes.SequenceEqual("BEGIN"u8)) return (0, "BEGIN");
+                break;
+            case (byte)'C':
+                if (tagBytes.SequenceEqual("COMMIT"u8)) return (0, "COMMIT");
+                break;
+            case (byte)'R':
+                if (tagBytes.SequenceEqual("ROLLBACK"u8)) return (0, "ROLLBACK");
+                break;
+        }
+
+        long affected = 0;
+        var lastSpace = tagBytes.LastIndexOf((byte)' ');
+        if (lastSpace >= 0)
+        {
+            _ = System.Buffers.Text.Utf8Parser.TryParse(tagBytes[(lastSpace + 1)..], out affected, out _);
+        }
+
+        return (affected, System.Text.Encoding.UTF8.GetString(tagBytes));
     }
+
+    private static string ParseCommandTag(ReadOnlySpan<byte> payload) =>
+        ParseCommandCompletion(payload).CommandTag;
 
     private static SqlRowSet BuildResultChain(IReadOnlyList<ResultBuilder> builders)
     {
@@ -2386,8 +2947,51 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     private static string GetOperation(string sql)
     {
         var text = sql.AsSpan().TrimStart();
-        var separator = text.IndexOfAny(" \t\r\n");
-        return (separator < 0 ? text : text[..separator]).ToString().ToUpperInvariant();
+        if (text.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        var separator = text.IndexOfAny(" \t\r\n;(/*");
+        var word = separator < 0 ? text : text[..separator];
+        switch (word.Length)
+        {
+            case 2:
+                if (word.Equals("DO", StringComparison.OrdinalIgnoreCase)) return "DO";
+                break;
+            case 3:
+                if (word.Equals("SET", StringComparison.OrdinalIgnoreCase)) return "SET";
+                break;
+            case 4:
+                if (word.Equals("WITH", StringComparison.OrdinalIgnoreCase)) return "WITH";
+                if (word.Equals("CALL", StringComparison.OrdinalIgnoreCase)) return "CALL";
+                if (word.Equals("COPY", StringComparison.OrdinalIgnoreCase)) return "COPY";
+                if (word.Equals("SHOW", StringComparison.OrdinalIgnoreCase)) return "SHOW";
+                if (word.Equals("DROP", StringComparison.OrdinalIgnoreCase)) return "DROP";
+                break;
+            case 5:
+                if (word.Equals("BEGIN", StringComparison.OrdinalIgnoreCase)) return "BEGIN";
+                if (word.Equals("MERGE", StringComparison.OrdinalIgnoreCase)) return "MERGE";
+                if (word.Equals("ALTER", StringComparison.OrdinalIgnoreCase)) return "ALTER";
+                if (word.Equals("FETCH", StringComparison.OrdinalIgnoreCase)) return "FETCH";
+                if (word.Equals("CLOSE", StringComparison.OrdinalIgnoreCase)) return "CLOSE";
+                break;
+            case 6:
+                if (word.Equals("SELECT", StringComparison.OrdinalIgnoreCase)) return "SELECT";
+                if (word.Equals("INSERT", StringComparison.OrdinalIgnoreCase)) return "INSERT";
+                if (word.Equals("UPDATE", StringComparison.OrdinalIgnoreCase)) return "UPDATE";
+                if (word.Equals("DELETE", StringComparison.OrdinalIgnoreCase)) return "DELETE";
+                if (word.Equals("COMMIT", StringComparison.OrdinalIgnoreCase)) return "COMMIT";
+                if (word.Equals("CREATE", StringComparison.OrdinalIgnoreCase)) return "CREATE";
+                if (word.Equals("VALUES", StringComparison.OrdinalIgnoreCase)) return "VALUES";
+                break;
+            case 8:
+                if (word.Equals("ROLLBACK", StringComparison.OrdinalIgnoreCase)) return "ROLLBACK";
+                if (word.Equals("TRUNCATE", StringComparison.OrdinalIgnoreCase)) return "TRUNCATE";
+                break;
+        }
+
+        return word.ToString().ToUpperInvariant();
     }
 
     internal static bool IsFatalConnectionError(Exception exception) =>
@@ -2650,100 +3254,6 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
-    private sealed class PreparedCollectionExecution<TState>
-    {
-        private const int MaximumPoolSize = 4096;
-        private static readonly ConcurrentQueue<PreparedCollectionExecution<TState>>
-            s_pool = new();
-        private static int s_poolCount;
-        private readonly Func<CancellationToken, ValueTask> _sendAsync;
-        private readonly Func<CancellationToken, ValueTask<TState>> _receiveAsync;
-        private PgConnection? _connection;
-        private string? _name;
-        private IReadOnlyList<SqlColumn>? _columns;
-        private TState _state = default!;
-        private Action<TState, SqlRow>? _collector;
-        private SqlParameters _parameters;
-        private CancellationToken _cancellationToken;
-
-        private PreparedCollectionExecution()
-        {
-            _sendAsync = SendAsyncCore;
-            _receiveAsync = ReceiveAsyncCore;
-        }
-
-        public Func<CancellationToken, ValueTask> SendAsync => _sendAsync;
-
-        public Func<CancellationToken, ValueTask<TState>> ReceiveAsync => _receiveAsync;
-
-        public static PreparedCollectionExecution<TState> Rent(
-            PgConnection connection,
-            string name,
-            IReadOnlyList<SqlColumn> columns,
-            TState state,
-            Action<TState, SqlRow> collector,
-            SqlParameters parameters,
-            CancellationToken cancellationToken)
-        {
-            if (!s_pool.TryDequeue(out var execution))
-            {
-                execution = new PreparedCollectionExecution<TState>();
-            }
-            else
-            {
-                Interlocked.Decrement(ref s_poolCount);
-            }
-
-            execution._connection = connection;
-            execution._name = name;
-            execution._columns = columns;
-            execution._state = state;
-            execution._collector = collector;
-            execution._parameters = parameters;
-            execution._cancellationToken = cancellationToken;
-            return execution;
-        }
-
-        public void Return()
-        {
-            _connection = null;
-            _name = null;
-            _columns = null;
-            _state = default!;
-            _collector = null;
-            _parameters = default;
-            _cancellationToken = default;
-            if (Interlocked.Increment(ref s_poolCount) <= MaximumPoolSize)
-            {
-                s_pool.Enqueue(this);
-            }
-            else
-            {
-                Interlocked.Decrement(ref s_poolCount);
-            }
-        }
-
-        private ValueTask SendAsyncCore(CancellationToken cancellationToken)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var connection = _connection!;
-            connection.ThrowIfCopyActive();
-            return connection._writer.WritePreparedQueryAsync(
-                _name!,
-                _parameters,
-                CancellationToken.None,
-                describePortal: false,
-                flush: false);
-        }
-
-        private ValueTask<TState> ReceiveAsyncCore(CancellationToken _) =>
-            _connection!.ReceivePreparedCollectionAsync(
-                _columns!,
-                _state,
-                _collector!,
-                _cancellationToken);
-    }
-
     /// <summary>
     /// Sends a CancelRequest when a command's token fires, and makes sure that request can never
     /// reach the next command. The receive path must call <see cref="CloseAsync(PgCancellation?)"/>
@@ -2795,20 +3305,20 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     private sealed class ResultBuilder
     {
         private readonly SqlRowPageCollectionBuilder _rows;
+        private SqlRowContext _context;
         private string _commandTag = string.Empty;
 
         internal ResultBuilder(PgRowDecoder decoder)
         {
             _rows = new SqlRowPageCollectionBuilder(decoder);
+            _context = new SqlRowContext([], SqlColumnOrdinalMap.Empty, decoder);
         }
 
-        public IReadOnlyList<SqlColumn> Columns { get; private set; } = Array.Empty<SqlColumn>();
-
-        public void SetColumns(IReadOnlyList<SqlColumn> columns) => Columns = columns;
+        public void SetContext(SqlRowContext context) => _context = context;
 
         public void AddRow(ReadOnlySpan<byte> row)
         {
-            ValidateRow(row, Columns);
+            ValidateRow(row, _context.Columns.Length);
             _rows.Add(row);
         }
 
@@ -2817,12 +3327,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         public SqlRowSet Build(SqlRowSet? next)
         {
             var affectedRows = PgConnection.ParseAffectedRows(_commandTag);
-            return new SqlRowSet(
-              Columns,
-              _rows.Build(Columns),
-              affectedRows,
-              _commandTag,
-              next);
+            return _rows.BuildRowSet(_context, affectedRows, _commandTag, next);
         }
     }
 
@@ -2849,20 +3354,26 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
     private class PgRowReader : ISqlRowReader, IValueTaskSource<bool>
     {
+        private static readonly Func<ReaderSendState, CancellationToken, ValueTask> s_sendAsync =
+            static (state, token) => state.Reader.SendReaderCommandAsync(state, token);
+        private static readonly Func<ReaderSendState, CancellationToken, ValueTask<bool>> s_pumpAsync =
+            static (state, _) => state.Reader.PumpAsync();
+
         private readonly PgConnection _connection;
         private readonly AsyncAutoResetEvent _advance = new();
         private readonly SqlResultReaderState? _results;
         private readonly object _gate = new();
-        private readonly Action _cancelAction;
         private readonly CancellationTokenRegistration _operationCancellation;
         private readonly CancellationToken _operationCancellationToken;
-        private readonly Task<bool> _operation;
+        private readonly Task _operation;
+        private Action? _cancelAction;
         private ManualResetValueTaskSourceCore<bool> _readCompletion;
         private CancellationTokenRegistration _readCancellation;
         private CancellationToken _readCancellationToken;
         private CancellationToken _cancellationToken;
         private PgWireMessage _current;
-        private IReadOnlyList<SqlColumn> _columns = Array.Empty<SqlColumn>();
+        private SqlColumn[] _columns = [];
+        private SqlRowContext? _context;
         private Exception? _error;
         private Task? _cancelRequest;
         private bool _hasCurrent;
@@ -2876,6 +3387,20 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         private bool _readSignaled;
         private int _disposed;
 
+        private readonly struct ReaderSendState(
+            PgRowReader reader,
+            string? sql,
+            string? statementName,
+            SqlParameters parameters,
+            bool simpleQuery)
+        {
+            public readonly PgRowReader Reader = reader;
+            public readonly string? Sql = sql;
+            public readonly string? StatementName = statementName;
+            public readonly SqlParameters Parameters = parameters;
+            public readonly bool SimpleQuery = simpleQuery;
+        }
+
         internal PgRowReader(
             PgConnection connection,
             string? sql,
@@ -2888,59 +3413,76 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             _connection = connection;
             _results = preserveResultBoundaries ? new SqlResultReaderState() : null;
             _operationCancellationToken = cancellationToken;
-            _cancelAction = Cancel;
             _readCompletion.RunContinuationsAsynchronously = true;
             _operationCancellation = cancellationToken.CanBeCanceled
-              ? cancellationToken.Register(_cancelAction)
+              ? cancellationToken.Register(CancelAction)
               : default;
-            _operation = connection._scheduler.ExecuteAsync(
-              async token =>
-              {
-                  token.ThrowIfCancellationRequested();
-                  connection.ThrowIfCopyActive();
-                  if (simpleQuery)
-                  {
-                      await connection._writer.WriteQueryAsync(sql!, CancellationToken.None).ConfigureAwait(false);
-                  }
-                  else if (sql is not null)
-                  {
-                      await connection._writer.WriteExtendedQueryAsync(
-                  sql,
-                  parameters,
-                  CancellationToken.None).ConfigureAwait(false);
-                  }
-                  else
-                  {
-                      await connection._writer.WritePreparedQueryAsync(
-                  statementName!,
-                  parameters,
-                  CancellationToken.None).ConfigureAwait(false);
-                  }
-
-                  Task? cancelRequest = null;
-                  lock (_gate)
-                  {
-                      _sent = true;
-                      if (_canceled && _cancelRequest is null)
-                      {
-                          cancelRequest = _cancelRequest =
-                      _connection.TryCancelRequestAsync();
-                      }
-                  }
-
-                  _ = cancelRequest;
-              },
-              _ => PumpAsync(),
+            var scheduled = connection._scheduler.ExecuteAsync(
+              new ReaderSendState(this, sql, statementName, parameters, simpleQuery),
+              s_sendAsync,
+              s_pumpAsync,
               barrier: true,
-              cancellationToken).AsTask();
-            _ = ObserveOperationAsync();
+              cancellationToken);
+            _operation = RunOperationAsync(scheduled);
         }
+
+        private Action CancelAction => _cancelAction ??= Cancel;
+
+        internal SqlRowContext? CurrentContext => _context;
 
         public IReadOnlyList<SqlColumn> Columns => _columns;
 
-        public int FieldCount => _columns.Count;
+        public int FieldCount => _columns.Length;
 
         protected int RecordsAffected => _results?.RecordsAffected ?? -1;
+
+        private ValueTask SendReaderCommandAsync(ReaderSendState state, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            _connection.ThrowIfCopyActive();
+            if (state.SimpleQuery)
+            {
+                _connection._writer.WriteQuery(state.Sql!);
+            }
+            else if (state.Sql is not null)
+            {
+                _connection._writer.WriteExtendedQuery(state.Sql, state.Parameters);
+            }
+            else
+            {
+                _connection._writer.WritePreparedQuery(state.StatementName!, state.Parameters, describePortal: true);
+            }
+
+            var flushTask = _connection._writer.FlushAsync(CancellationToken.None);
+            if (!flushTask.IsCompletedSuccessfully)
+            {
+                return AwaitFlushAndMarkSentAsync(flushTask);
+            }
+
+            MarkSent();
+            return ValueTask.CompletedTask;
+        }
+
+        private async ValueTask AwaitFlushAndMarkSentAsync(ValueTask flushTask)
+        {
+            await flushTask.ConfigureAwait(false);
+            MarkSent();
+        }
+
+        private void MarkSent()
+        {
+            Task? cancelRequest = null;
+            lock (_gate)
+            {
+                _sent = true;
+                if (_canceled && _cancelRequest is null)
+                {
+                    cancelRequest = _cancelRequest = _connection.TryCancelRequestAsync();
+                }
+            }
+
+            _ = cancelRequest;
+        }
 
         public ValueTask<bool> InitializeAsync(CancellationToken cancellationToken = default)
         {
@@ -3003,7 +3545,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
             try
             {
-                using var registration = cancellationToken.Register(_cancelAction);
+                using var registration = cancellationToken.Register(CancelAction);
                 return await wait.ConfigureAwait(false);
             }
             finally
@@ -3021,6 +3563,21 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         public ValueTask<bool> ReadAsync(
             CancellationToken cancellationToken = default)
         {
+            if (_disposed == 0 &&
+                !_operationCancellationToken.CanBeCanceled &&
+                !cancellationToken.CanBeCanceled &&
+                _error is null &&
+                !_completed &&
+                _hasCurrent &&
+                _currentDelivered &&
+                !_readPending &&
+                !_stopped &&
+                (_results is null || (!_results.Ended && !_results.HasPendingTransition)) &&
+                TryReadBufferedRow())
+            {
+                return ValueTask.FromResult(true);
+            }
+
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
             cancellationToken.ThrowIfCancellationRequested();
             bool advance;
@@ -3071,7 +3628,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 version = _readCompletion.Version;
                 _readCancellationToken = cancellationToken;
                 _readCancellation = cancellationToken.CanBeCanceled
-                  ? cancellationToken.Register(_cancelAction)
+                  ? cancellationToken.Register(CancelAction)
                   : default;
             }
 
@@ -3108,7 +3665,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
             try
             {
-                ValidateRow(message.Payload.Span, _columns);
+                ValidateRow(message.Payload.Span, _columns.Length);
             }
             catch (Exception)
             {
@@ -3173,9 +3730,15 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         public int GetOrdinal(string name)
         {
             ArgumentException.ThrowIfNullOrEmpty(name);
-            for (var i = 0; i < _columns.Count; i++)
+            if (_context is { } context && context.Ordinals.TryGetValue(name, out var ordinal))
             {
-                if (string.Equals(_columns[i].Name, name, StringComparison.Ordinal))
+                return ordinal;
+            }
+
+            var columns = _columns;
+            for (var i = 0; i < columns.Length; i++)
+            {
+                if (string.Equals(columns[i].Name, name, StringComparison.Ordinal))
                 {
                     return i;
                 }
@@ -3348,13 +3911,15 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             {
                 await _operation.ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
-            {
-            }
             finally
             {
                 _operationCancellation.Dispose();
                 DisposeCurrent();
+            }
+
+            if (_error is not null and not OperationCanceledException)
+            {
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(_error).Throw();
             }
         }
 
@@ -3380,13 +3945,20 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                         switch (message.Type)
                         {
                             case (byte)'T':
-                                _columns = ParseColumns(message.Payload.Span);
-                                ResultStarted();
-                                break;
+                                {
+                                    var context = _connection._shapeCache.GetOrAdd(
+                                      message.Payload.Span,
+                                      _connection._rowDecoder,
+                                      s_parseColumnsDefault);
+                                    _context = context;
+                                    _columns = context.Columns;
+                                    ResultStarted();
+                                    break;
+                                }
                             case (byte)'D':
                                 ValidateRow(
                                   message.Payload.Span,
-                                  _columns);
+                                  _columns.Length);
                                 lock (_gate)
                                 {
                                     // A pending NextResultAsync skips the rest of this result.
@@ -3436,7 +4008,8 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                                     }
                                     if (!_results.Active)
                                     {
-                                        _columns = Array.Empty<SqlColumn>();
+                                        _context = null;
+                                        _columns = [];
                                         ResultStarted();
                                     }
 
@@ -3509,11 +4082,11 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             }
         }
 
-        private async Task ObserveOperationAsync()
+        private async Task RunOperationAsync(ValueTask<bool> operation)
         {
             try
             {
-                await _operation.ConfigureAwait(false);
+                _ = await operation.ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -3602,7 +4175,19 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void EnsureCurrent()
+        {
+            if (_disposed == 0 && _error is null && _hasCurrent && _currentDelivered)
+            {
+                return;
+            }
+
+            EnsureCurrentSlow();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void EnsureCurrentSlow()
         {
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
             lock (_gate)

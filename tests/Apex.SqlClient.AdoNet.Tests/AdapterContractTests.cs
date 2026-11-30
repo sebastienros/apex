@@ -317,17 +317,87 @@ public sealed class AdapterContractTests
     }
 
     [TestMethod]
-    [DataRow("MySql")]
-    [DataRow("SqlServer")]
-    public async Task OtherProvidersKeepTheReaderForNonQueries(string provider)
+    public async Task MySqlNonQueryUsesNativeExecuteForSingleStatementsThatReturnNoRows()
     {
-        var server = new FakeServer { RecordsAffected = 5 };
-        await using var connection = server.Connect(provider);
+        var server = new FakeServer();
+        await using var connection = server.Connect("MySql");
         await connection.OpenAsync();
         await using var command = connection.CreateCommand();
-        command.CommandText = "INSERT INTO t VALUES (1)";
+
+        command.CommandText = "/* c */ insert into t values (?)";
+        command.Parameters.Add(new MySqlDbParameter { Value = 1 });
+        server.CommandTag = "INSERT 0 3";
+        Assert.AreEqual(3, await command.ExecuteNonQueryAsync());
+        Assert.AreEqual("execute", server.Last.Kind);
+
+        command.Parameters.Clear();
+        command.CommandText = "CREATE TABLE t (id int)";
+        server.CommandTag = "CREATE 0";
+        Assert.AreEqual(0, await command.ExecuteNonQueryAsync());
+        Assert.AreEqual("execute", server.Last.Kind);
+
+        foreach (var sql in new[]
+        {
+            "SELECT 1",
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+            "DELETE FROM t RETURNING *",
+        })
+        {
+            command.CommandText = sql;
+            server.RecordsAffected = 5;
+            Assert.AreEqual(5, await command.ExecuteNonQueryAsync(), sql);
+            Assert.AreEqual("reader", server.Last.Kind, sql);
+        }
+
+        command.CommandText = "UPDATE t SET id = 2";
+        await command.PrepareAsync();
+        server.CommandTag = "UPDATE 4";
+        Assert.AreEqual(4, await command.ExecuteNonQueryAsync());
+        Assert.AreEqual("prepared-execute", server.Last.Kind);
+    }
+
+    [TestMethod]
+    public async Task SqlServerNonQueryUsesNativeExecuteForSingleUnnamedDmlStatements()
+    {
+        var server = new FakeServer();
+        await using var connection = server.Connect("SqlServer");
+        await connection.OpenAsync();
+        await using var command = connection.CreateCommand();
+
+        command.CommandText = "/* c */ UPDATE t SET id = @P1";
+        command.Parameters.Add(new MsSqlDbParameter { Value = 1 });
+        server.CommandTag = "UPDATE 3";
+        Assert.AreEqual(3, await command.ExecuteNonQueryAsync());
+        Assert.AreEqual("execute", server.Last.Kind);
+
+        // Named parameters, DDL, row-returning OUTPUT, and multi-statement batches keep the reader.
+        command.Parameters.Clear();
+        command.CommandText = "UPDATE t SET id = @id";
+        command.Parameters.Add(new MsSqlDbParameter { ParameterName = "@id", Value = 1 });
+        server.RecordsAffected = 5;
         Assert.AreEqual(5, await command.ExecuteNonQueryAsync());
         Assert.AreEqual("reader", server.Last.Kind);
+
+        command.Parameters.Clear();
+        foreach (var sql in new[]
+        {
+            "SELECT 1",
+            "CREATE TABLE t (id int)",
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+            "DELETE FROM t OUTPUT deleted.id",
+        })
+        {
+            command.CommandText = sql;
+            server.RecordsAffected = 5;
+            Assert.AreEqual(5, await command.ExecuteNonQueryAsync(), sql);
+            Assert.AreEqual("reader", server.Last.Kind, sql);
+        }
+
+        command.CommandText = "DELETE FROM t WHERE id = 1";
+        await command.PrepareAsync();
+        server.CommandTag = "DELETE 4";
+        Assert.AreEqual(4, await command.ExecuteNonQueryAsync());
+        Assert.AreEqual("prepared-execute", server.Last.Kind);
     }
 
     [TestMethod]

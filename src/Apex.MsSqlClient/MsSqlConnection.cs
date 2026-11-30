@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using Apex.MsSqlClient.Internal;
@@ -12,6 +13,56 @@ namespace Apex.MsSqlClient;
 
 public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 {
+    internal static readonly Action<object?> s_onSchedulerShutdown =
+        static state => ((MsSqlConnection)state!).OnSchedulerShutdown();
+
+    private static readonly Func<QueryState, CancellationToken, ValueTask> s_sendQuery =
+        static (state, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            return state.Connection.WriteRequestAsync(state.Sql, state.Parameters, CancellationToken.None);
+        };
+    private static readonly Func<QueryState, CancellationToken, ValueTask<SqlRowSet>> s_receiveQuery =
+        static (state, receiveToken) => state.Connection.ReceiveQueryAsync(state.CancellationToken, receiveToken);
+    private static readonly Func<QueryState, CancellationToken, ValueTask<SqlCommandResult>> s_receiveNonQuery =
+        static (state, receiveToken) => state.Connection.ReceiveNonQueryAsync(state.CancellationToken, receiveToken);
+
+    private static readonly Func<PreparedState, CancellationToken, ValueTask> s_sendPrepared =
+        static (state, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            return state.Connection.WritePreparedCommandAsync(state.Statement, state.Parameters, CancellationToken.None);
+        };
+    private static readonly Func<PreparedState, CancellationToken, ValueTask<SqlRowSet>> s_receivePreparedQuery =
+        static (state, receiveToken) => state.Connection.ReceivePreparedQueryAsync(state.CancellationToken, receiveToken);
+    private static readonly Func<PreparedState, CancellationToken, ValueTask<SqlCommandResult>> s_receivePreparedNonQuery =
+        static (state, receiveToken) => state.Connection.ReceivePreparedNonQueryAsync(state.CancellationToken, receiveToken);
+
+    private static readonly Func<ClosePreparedState, CancellationToken, ValueTask> s_sendClosePrepared =
+        static (state, token) =>
+        {
+            token.ThrowIfCancellationRequested();
+            return state.Connection.WriteClosePreparedAsync(state.Statement);
+        };
+    private static readonly Func<ClosePreparedState, CancellationToken, ValueTask<bool>> s_receiveClosePrepared =
+        static (state, receiveToken) => state.Connection.ReceiveClosePreparedAsync(state.Statement, receiveToken);
+
+    private readonly record struct QueryState(
+        MsSqlConnection Connection,
+        string Sql,
+        SqlParameters Parameters,
+        CancellationToken CancellationToken);
+
+    private readonly record struct PreparedState(
+        MsSqlConnection Connection,
+        MsSqlPreparedStatement Statement,
+        SqlParameters Parameters,
+        CancellationToken CancellationToken);
+
+    private readonly record struct ClosePreparedState(
+        MsSqlConnection Connection,
+        MsSqlPreparedStatement Statement);
+
     private readonly MsSqlConnectOptions _options;
     private readonly TdsFedAuthLogin? _fedAuth;
     private readonly Socket _socket;
@@ -36,6 +87,9 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
     private readonly BoundedOrderedCommandScheduler _scheduler;
     private readonly object _attentionGate = new();
     private AttentionState? _activeAttention;
+    private AttentionState? _pooledAttention;
+    private MsSqlPreparedStatement? _preparingStatement;
+    private int _closingHandle;
     private DatabaseMetadata _databaseMetadata =
       new("Microsoft SQL Server", "unknown", 0, 0);
     private string _database;
@@ -178,40 +232,36 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         return ExecuteQueryCoreAsync(sql, parameters, cancellationToken);
     }
 
-    public async ValueTask<SqlCommandResult> ExecuteAsync(
+    public ValueTask<SqlCommandResult> ExecuteAsync(
         string sql,
         CancellationToken cancellationToken = default)
     {
-        var result = await QueryAsync(sql, cancellationToken).ConfigureAwait(false);
-        return new SqlCommandResult(result.AffectedRows, result.CommandTag);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
+        return ExecuteNonQueryCoreAsync(sql, default, cancellationToken);
     }
 
-    public async ValueTask<SqlCommandResult> ExecuteAsync(
+    public ValueTask<SqlCommandResult> ExecuteAsync(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken = default)
     {
-        var result =
-          await QueryAsync(sql, parameters, cancellationToken).ConfigureAwait(false);
-        return new SqlCommandResult(result.AffectedRows, result.CommandTag);
+        ArgumentException.ThrowIfNullOrWhiteSpace(sql);
+        return ExecuteNonQueryCoreAsync(sql, parameters, cancellationToken);
     }
 
-    public async IAsyncEnumerable<SqlRow> StreamAsync(
+    public IAsyncEnumerable<SqlRow> StreamAsync(
         string sql,
         SqlParameters parameters = default,
         int fetchSize = 50,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fetchSize);
-        await foreach (var row in StreamRowsAsync(
-                         new MsSqlRowReader(this, sql, parameters, cancellationToken),
-                         fetchSize,
-                         cancellationToken).ConfigureAwait(false))
-        {
-            yield return row;
-        }
+        return StreamRowsAsync(
+            new MsSqlRowReader(this, sql, parameters, cancellationToken),
+            fetchSize,
+            cancellationToken);
     }
 
     internal async IAsyncEnumerable<SqlRow> StreamRowsAsync(
@@ -223,13 +273,16 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         await using (reader.ConfigureAwait(false))
         {
             SqlRowPageBuilder? page = null;
+            SqlRowContext? pageContext = null;
             IReadOnlyList<SqlColumn>? pageColumns = null;
             var pageGeneration = 0;
             while (true)
             {
                 if (page?.Count == pageCapacity)
                 {
-                    var fullBatch = page.BuildBatch(pageColumns!);
+                    var fullBatch = pageContext is not null
+                        ? page.BuildBatch(pageContext)
+                        : page.BuildBatch(pageColumns!);
                     page = null;
                     for (var i = 0; i < fullBatch.Count; i++)
                     {
@@ -243,7 +296,9 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 {
                     if (page is not null)
                     {
-                        var finalBatch = page.BuildBatch(pageColumns!);
+                        var finalBatch = pageContext is not null
+                            ? page.BuildBatch(pageContext)
+                            : page.BuildBatch(pageColumns!);
                         for (var i = 0; i < finalBatch.Count; i++)
                         {
                             yield return finalBatch.CreateRow(i);
@@ -256,7 +311,9 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 var currentGeneration = reader.ResultSetGeneration;
                 if (page is not null && currentGeneration != pageGeneration)
                 {
-                    var completedBatch = page.BuildBatch(pageColumns!);
+                    var completedBatch = pageContext is not null
+                        ? page.BuildBatch(pageContext)
+                        : page.BuildBatch(pageColumns!);
                     page = null;
                     for (var i = 0; i < completedBatch.Count; i++)
                     {
@@ -270,6 +327,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                       _rowDecoder,
                       rowCapacity: pageCapacity,
                       byteCapacity: Math.Max(256, pageCapacity * 16));
+                    pageContext = reader.CurrentContext;
                     pageColumns = reader.Columns;
                     pageGeneration = currentGeneration;
                 }
@@ -386,8 +444,17 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         {
             AbortActiveAttention();
             await _scheduler.DisposeAsync().ConfigureAwait(false);
+            _queryParser.Release();
             _rowDecoder.DisableCache();
             _writer.Dispose();
+            AttentionState? pooled;
+            lock (_attentionGate)
+            {
+                pooled = _pooledAttention;
+                _pooledAttention = null;
+            }
+
+            pooled?.DisposePermanent();
             try
             {
                 await _stream.DisposeAsync().ConfigureAwait(false);
@@ -430,7 +497,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         return SendRequestAsync(messageType, cancellationToken);
     }
 
-    internal async ValueTask<bool> WritePreparedRequestAsync(
+    internal ValueTask<bool> WritePreparedRequestAsync(
         MsSqlPreparedStatement statement,
         SqlParameters parameters,
         CancellationToken cancellationToken,
@@ -442,41 +509,76 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
           parameters,
           Interlocked.Read(ref _transactionDescriptor),
           parameterNames);
-        await SendRequestAsync(TdsMessageType.Rpc, cancellationToken).ConfigureAwait(false);
-        return preparesHandle;
+        var sendTask = SendRequestAsync(TdsMessageType.Rpc, cancellationToken);
+        return sendTask.IsCompletedSuccessfully
+            ? new ValueTask<bool>(preparesHandle)
+            : AwaitSendReturningBoolAsync(sendTask, preparesHandle);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<bool> AwaitSendReturningBoolAsync(ValueTask sendTask, bool result)
+    {
+        await sendTask.ConfigureAwait(false);
+        return result;
+    }
+
+    private ValueTask WritePreparedCommandAsync(
+        MsSqlPreparedStatement statement,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        var payload = BeginRequest();
+        var preparesHandle = statement.WriteRequest(
+          payload,
+          parameters,
+          Interlocked.Read(ref _transactionDescriptor));
+        _preparingStatement = preparesHandle ? statement : null;
+        return SendRequestAsync(TdsMessageType.Rpc, cancellationToken);
+    }
+
+    private ValueTask<SqlRowSet> ReceivePreparedQueryAsync(
+        CancellationToken cancellationToken,
+        CancellationToken shutdownToken)
+    {
+        var preparing = _preparingStatement;
+        _preparingStatement = null;
+        return ReceiveQueryAsync(cancellationToken, shutdownToken, preparing);
+    }
+
+    private ValueTask<SqlCommandResult> ReceivePreparedNonQueryAsync(
+        CancellationToken cancellationToken,
+        CancellationToken shutdownToken)
+    {
+        var preparing = _preparingStatement;
+        _preparingStatement = null;
+        return ReceiveNonQueryAsync(cancellationToken, shutdownToken, preparing);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     internal async ValueTask<SqlRowSet> ExecutePreparedAsync(
         MsSqlPreparedStatement statement,
         SqlParameters parameters,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        var operation = statement.Operation;
-        using var activity = SqlClientDiagnostics.StartQuery(
-          "sqlserver",
-          _database,
-          _options.Host,
-          _options.Port,
-          operation);
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
+        using var activity = diagnosticsEnabled
+          ? SqlClientDiagnostics.StartQuery(
+            "sqlserver",
+            _database,
+            _options.Host,
+            _options.Port,
+            operation)
+          : null;
+        var started = diagnosticsEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         Exception? error = null;
-        var preparesHandle = false;
         try
         {
             return await _scheduler.ExecuteAsync(
-              async token =>
-              {
-                  token.ThrowIfCancellationRequested();
-                  preparesHandle = await WritePreparedRequestAsync(
-              statement,
-              parameters,
-              CancellationToken.None).ConfigureAwait(false);
-              },
-              receiveToken => ReceiveQueryAsync(
-                cancellationToken,
-                receiveToken,
-                preparesHandle ? statement : null),
+              new PreparedState(this, statement, parameters, cancellationToken),
+              s_sendPrepared,
+              s_receivePreparedQuery,
               barrier: true,
               cancellationToken).ConfigureAwait(false);
         }
@@ -488,12 +590,95 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
-              System.Diagnostics.Stopwatch.GetElapsedTime(started),
-              "sqlserver",
-              operation,
-              error);
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                  System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                  "sqlserver",
+                  operation,
+                  error);
+            }
         }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<SqlCommandResult> ExecutePreparedNonQueryAsync(
+        MsSqlPreparedStatement statement,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
+        using var activity = diagnosticsEnabled
+          ? SqlClientDiagnostics.StartQuery(
+            "sqlserver",
+            _database,
+            _options.Host,
+            _options.Port,
+            operation)
+          : null;
+        var started = diagnosticsEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        Exception? error = null;
+        try
+        {
+            return await _scheduler.ExecuteAsync(
+              new PreparedState(this, statement, parameters, cancellationToken),
+              s_sendPrepared,
+              s_receivePreparedNonQuery,
+              barrier: true,
+              cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            error = exception;
+            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            throw;
+        }
+        finally
+        {
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                  System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                  "sqlserver",
+                  operation,
+                  error);
+            }
+        }
+    }
+
+    private ValueTask WriteClosePreparedAsync(MsSqlPreparedStatement statement)
+    {
+        var handle = statement.GetHandleForClose();
+        _closingHandle = handle;
+        if (handle <= 0)
+        {
+            return ValueTask.CompletedTask;
+        }
+
+        var payload = BeginRequest();
+        TdsRequestWriter.WriteUnprepare(
+          payload,
+          handle,
+          Interlocked.Read(ref _transactionDescriptor));
+        return SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None);
+    }
+
+    private async ValueTask<bool> ReceiveClosePreparedAsync(
+        MsSqlPreparedStatement statement,
+        CancellationToken receiveToken)
+    {
+        receiveToken.ThrowIfCancellationRequested();
+        var handle = _closingHandle;
+        _closingHandle = 0;
+        if (handle > 0)
+        {
+            _ = await ReceiveNonQueryAsync(CancellationToken.None, receiveToken).ConfigureAwait(false);
+            statement.MarkUnprepared(handle);
+        }
+
+        return true;
     }
 
     internal async ValueTask ClosePreparedAsync(MsSqlPreparedStatement statement)
@@ -504,36 +689,10 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
             return;
         }
 
-        var sent = false;
-        var handle = 0;
-        await _scheduler.ExecuteAsync(
-          async token =>
-          {
-              token.ThrowIfCancellationRequested();
-              handle = statement.GetHandleForClose();
-              if (handle > 0)
-              {
-                  var payload = BeginRequest();
-                  TdsRequestWriter.WriteUnprepare(
-                payload,
-                handle,
-                Interlocked.Read(ref _transactionDescriptor));
-                  await SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None)
-                .ConfigureAwait(false);
-                  sent = true;
-              }
-          },
-          async receiveToken =>
-          {
-              receiveToken.ThrowIfCancellationRequested();
-              if (sent)
-              {
-                  await ReceiveQueryAsync(CancellationToken.None, receiveToken).ConfigureAwait(false);
-                  statement.MarkUnprepared(handle);
-              }
-
-              return true;
-          },
+        _ = await _scheduler.ExecuteAsync(
+          new ClosePreparedState(this, statement),
+          s_sendClosePrepared,
+          s_receiveClosePrepared,
           barrier: true).ConfigureAwait(false);
     }
 
@@ -541,7 +700,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         string sql,
         CancellationToken cancellationToken)
     {
-        _ = await ExecuteQueryCoreAsync(sql, default, cancellationToken).ConfigureAwait(false);
+        _ = await ExecuteNonQueryCoreAsync(sql, default, cancellationToken).ConfigureAwait(false);
     }
 
     internal void HandleEnvironmentChange(TdsEnvironmentChangeInfo change)
@@ -659,16 +818,23 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         CancellationToken cancellationToken,
         Action? onAbort = null)
     {
-        AttentionState attention = new(this, cancellationToken, _options.ConnectTimeout, onAbort);
+        AttentionState? attention;
         lock (_attentionGate)
         {
             if (_activeAttention is not null)
             {
-                attention.Dispose();
                 throw new InvalidOperationException(
                   "A SQL Server command is already active on this connection.");
             }
 
+            attention = _pooledAttention;
+            _pooledAttention = null;
+            if (attention is null)
+            {
+                attention = new AttentionState(this, _options.ConnectTimeout);
+            }
+
+            attention.Activate(cancellationToken, onAbort);
             _activeAttention = attention;
         }
 
@@ -683,6 +849,28 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
             {
                 _activeAttention = null;
             }
+        }
+
+        if (attention.TryRecycle())
+        {
+            lock (_attentionGate)
+            {
+                if (!IsDisposed && _pooledAttention is null)
+                {
+                    _pooledAttention = attention;
+                    return;
+                }
+            }
+        }
+
+        attention.DisposePermanent();
+    }
+
+    private void OnSchedulerShutdown()
+    {
+        if (_scheduler.IsStopped || IsDisposed)
+        {
+            AbortActiveAttention();
         }
     }
 
@@ -1135,31 +1323,31 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<SqlRowSet> ExecuteQueryCoreAsync(
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        var operation = GetOperation(sql);
-        using var activity = SqlClientDiagnostics.StartQuery(
-          "sqlserver",
-          _database,
-          _options.Host,
-          _options.Port,
-          operation);
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
+        using var activity = diagnosticsEnabled
+          ? SqlClientDiagnostics.StartQuery(
+            "sqlserver",
+            _database,
+            _options.Host,
+            _options.Port,
+            operation)
+          : null;
+        var started = diagnosticsEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         Exception? error = null;
         try
         {
             return await _scheduler.ExecuteAsync(
-              async token =>
-              {
-                  token.ThrowIfCancellationRequested();
-                  await WriteRequestAsync(sql, parameters, CancellationToken.None)
-              .ConfigureAwait(false);
-              },
-              receiveToken => ReceiveQueryAsync(cancellationToken, receiveToken),
+              new QueryState(this, sql, parameters, cancellationToken),
+              s_sendQuery,
+              s_receiveQuery,
               barrier: true,
               cancellationToken).ConfigureAwait(false);
         }
@@ -1171,31 +1359,73 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
-              System.Diagnostics.Stopwatch.GetElapsedTime(started),
-              "sqlserver",
-              operation,
-              error);
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                  System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                  "sqlserver",
+                  operation,
+                  error);
+            }
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlCommandResult> ExecuteNonQueryCoreAsync(
+        string sql,
+        SqlParameters parameters,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
+        var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
+        using var activity = diagnosticsEnabled
+          ? SqlClientDiagnostics.StartQuery(
+            "sqlserver",
+            _database,
+            _options.Host,
+            _options.Port,
+            operation)
+          : null;
+        var started = diagnosticsEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        Exception? error = null;
+        try
+        {
+            return await _scheduler.ExecuteAsync(
+              new QueryState(this, sql, parameters, cancellationToken),
+              s_sendQuery,
+              s_receiveNonQuery,
+              barrier: true,
+              cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            error = exception;
+            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            throw;
+        }
+        finally
+        {
+            if (diagnosticsEnabled)
+            {
+                SqlClientDiagnostics.RecordQuery(
+                  System.Diagnostics.Stopwatch.GetElapsedTime(started),
+                  "sqlserver",
+                  operation,
+                  error);
+            }
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<SqlRowSet> ReceiveQueryAsync(
         CancellationToken cancellationToken,
         CancellationToken shutdownToken = default,
         MsSqlPreparedStatement? preparingStatement = null)
     {
-        using var attention = BeginAttention(cancellationToken);
-        using var shutdownRegistration = shutdownToken.CanBeCanceled
-          ? shutdownToken.Register(
-            static state =>
-            {
-                var (connection, activeAttention) = ((MsSqlConnection, AttentionState))state!;
-                if (connection.Scheduler.IsStopped || connection.IsDisposed)
-                {
-                    activeAttention.AbortRead();
-                }
-            },
-            (this, attention))
+        var attention = BeginAttention(cancellationToken);
+        var shutdownRegistration = shutdownToken.CanBeCanceled
+          ? shutdownToken.Register(s_onSchedulerShutdown, this)
           : default;
         var parser = _queryParser;
         parser.Reset();
@@ -1250,8 +1480,6 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         }
         catch
         {
-            // Responses are parsed as they are received, so a failure can leave the rest of the
-            // message unread, and the next command would read it as its own response.
             if (!_reader.EndOfMessage ||
                 attention.IsCancellationRequested &&
                 !attention.IsAcknowledged)
@@ -1263,6 +1491,86 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         }
         finally
         {
+            shutdownRegistration.Dispose();
+            EndAttention(attention);
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlCommandResult> ReceiveNonQueryAsync(
+        CancellationToken cancellationToken,
+        CancellationToken shutdownToken = default,
+        MsSqlPreparedStatement? preparingStatement = null)
+    {
+        var attention = BeginAttention(cancellationToken);
+        var shutdownRegistration = shutdownToken.CanBeCanceled
+          ? shutdownToken.Register(s_onSchedulerShutdown, this)
+          : default;
+        var parser = _queryParser;
+        parser.Reset();
+        var tokens = _queryTokens;
+        tokens.Reset(attention.ReadCancellationToken);
+        Action<TdsReturnValue>? returnValueHandler = preparingStatement is null
+          ? null
+          : preparingStatement.CaptureReturnValue;
+        try
+        {
+            while (true)
+            {
+                var messageType = await _reader.BeginMessageAsync(
+                  attention.ReadCancellationToken)
+                  .ConfigureAwait(false);
+                if (messageType != TdsMessageType.TabularResult)
+                {
+                    throw new InvalidDataException(
+                      $"Expected SQL Server result, received TDS type 0x{messageType:X2}.");
+                }
+
+                var response = await parser.ParseNonQueryMessageAsync(
+                  tokens,
+                  _infoHandler,
+                  _environmentHandler,
+                  returnValueHandler).ConfigureAwait(false);
+                if (response.AttentionAcknowledged &&
+                    attention.IsCancellationRequested)
+                {
+                    attention.Acknowledge();
+                    await attention.GetSendTask().ConfigureAwait(false);
+                    throw new OperationCanceledException(attention.CancellationToken);
+                }
+
+                if (response.IsFinal && attention.TryCompleteCommand())
+                {
+                    if (response.Error is not null)
+                    {
+                        throw response.Error;
+                    }
+
+                    preparingStatement?.EnsureHandleInitialized();
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return new SqlCommandResult(response.AffectedRows, response.CommandTag);
+                }
+
+                if (attention.IsCancellationRequested || !response.IsFinal)
+                {
+                    continue;
+                }
+            }
+        }
+        catch
+        {
+            if (!_reader.EndOfMessage ||
+                attention.IsCancellationRequested &&
+                !attention.IsAcknowledged)
+            {
+                MarkBroken();
+            }
+
+            throw;
+        }
+        finally
+        {
+            shutdownRegistration.Dispose();
             EndAttention(attention);
         }
     }
@@ -1320,33 +1628,67 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         return keyword.ToString().ToUpperInvariant();
     }
 
-    // Request payloads are built into one buffer per connection. Every request is built and sent
-    // from a scheduler send callback, and the scheduler awaits each send to completion before
-    // starting the next one, so only one request uses the buffer at a time.
+    // Request payloads are built into one buffer per connection, reserving the first 8 bytes for
+    // the TDS packet header so single-packet requests can be written directly without copying.
     private ArrayBufferWriter<byte> BeginRequest()
     {
         _request.ResetWrittenCount();
+        _ = _request.GetSpan(8);
+        _request.Advance(8);
         return _request;
     }
 
-    private async ValueTask SendRequestAsync(
+    private ValueTask SendRequestAsync(
         byte messageType,
         CancellationToken cancellationToken)
     {
+        var written = _request.WrittenMemory;
+        ValueTask sendTask;
+        if (written.Length <= _writer.PacketSize &&
+            MemoryMarshal.TryGetArray(written, out var segment) &&
+            segment.Array is not null)
+        {
+            sendTask = _writer.WriteSinglePacketDirectAsync(
+              messageType,
+              segment.Array.AsMemory(segment.Offset, segment.Count),
+              cancellationToken);
+        }
+        else
+        {
+            sendTask = _writer.WriteMessageAsync(
+              messageType,
+              written[8..],
+              cancellationToken);
+        }
+
+        if (sendTask.IsCompletedSuccessfully)
+        {
+            TrimRequestBuffer();
+            return ValueTask.CompletedTask;
+        }
+
+        return AwaitSendAndTrimAsync(sendTask);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AwaitSendAndTrimAsync(ValueTask sendTask)
+    {
         try
         {
-            await _writer.WriteMessageAsync(
-              messageType,
-              _request.WrittenMemory,
-              cancellationToken).ConfigureAwait(false);
+            await sendTask.ConfigureAwait(false);
         }
         finally
         {
-            // Don't keep a buffer that grew for one large request alive while the connection idles.
-            if (_request.Capacity > MaximumRetainedRequestBytes)
-            {
-                _request = new ArrayBufferWriter<byte>(InitialRequestBytes);
-            }
+            TrimRequestBuffer();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void TrimRequestBuffer()
+    {
+        if (_request.Capacity > MaximumRetainedRequestBytes)
+        {
+            _request = new ArrayBufferWriter<byte>(InitialRequestBytes);
         }
     }
 
@@ -1418,33 +1760,43 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         ArgumentNullException.ThrowIfNull(options.ClientCertificates);
     }
 
-    internal sealed class AttentionState : IDisposable
+    internal sealed class AttentionState
     {
         private readonly MsSqlConnection _connection;
         private readonly object _gate = new();
-        private readonly CancellationTokenRegistration _registration;
         private readonly CancellationTokenSource _drainCancellation = new();
         private readonly TimeSpan _drainTimeout;
-        private readonly Action? _onAbort;
+        private CancellationTokenRegistration _registration;
+        private Action? _onAbort;
         private Task? _sendTask;
         private CancellationToken _cancellationToken;
         private bool _acknowledged;
-        private bool _cancellationRequested;
+        private volatile bool _cancellationRequested;
         private bool _commandCompleted;
         private bool _consumerParked;
         private bool _drainTimerArmed;
+        private bool _aborted;
         private bool _disposed;
 
         internal AttentionState(
             MsSqlConnection connection,
-            CancellationToken cancellationToken,
-            TimeSpan drainTimeout,
-            Action? onAbort = null)
+            TimeSpan drainTimeout)
         {
             _connection = connection;
-            _cancellationToken = cancellationToken;
             _drainTimeout = drainTimeout;
+        }
+
+        internal void Activate(CancellationToken cancellationToken, Action? onAbort)
+        {
+            _cancellationToken = cancellationToken;
             _onAbort = onAbort;
+            _acknowledged = false;
+            _cancellationRequested = false;
+            _commandCompleted = false;
+            _consumerParked = false;
+            _drainTimerArmed = false;
+            _aborted = false;
+            _sendTask = null;
             _registration = cancellationToken.CanBeCanceled
               ? cancellationToken.Register(
                 static state => ((AttentionState)state!).CancelFromRegistration(),
@@ -1452,16 +1804,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
               : default;
         }
 
-        internal bool IsCancellationRequested
-        {
-            get
-            {
-                lock (_gate)
-                {
-                    return _cancellationRequested;
-                }
-            }
-        }
+        internal bool IsCancellationRequested => _cancellationRequested;
 
         internal CancellationToken CancellationToken
         {
@@ -1534,7 +1877,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
         internal void AbortIfConsumerParked()
         {
-            var abort = false;
+            Action? onAbort = null;
             lock (_gate)
             {
                 if (_disposed || _commandCompleted || !_consumerParked)
@@ -1542,19 +1885,17 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                     return;
                 }
 
+                _aborted = true;
                 _drainCancellation.Cancel();
-                abort = true;
+                onAbort = _onAbort;
             }
 
-            if (abort)
-            {
-                _onAbort?.Invoke();
-            }
+            onAbort?.Invoke();
         }
 
         internal void AbortRead()
         {
-            var abort = false;
+            Action? onAbort = null;
             lock (_gate)
             {
                 if (_disposed || _commandCompleted)
@@ -1562,14 +1903,12 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                     return;
                 }
 
+                _aborted = true;
                 _drainCancellation.Cancel();
-                abort = true;
+                onAbort = _onAbort;
             }
 
-            if (abort)
-            {
-                _onAbort?.Invoke();
-            }
+            onAbort?.Invoke();
         }
 
         internal bool TryCompleteCommand()
@@ -1602,9 +1941,36 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
             }
         }
 
-        public void Dispose()
+        internal bool TryRecycle()
         {
             _registration.Dispose();
+            _registration = default;
+            lock (_gate)
+            {
+                if (_disposed || _cancellationRequested || _drainTimerArmed || _aborted)
+                {
+                    return false;
+                }
+
+                if (!_drainCancellation.TryReset())
+                {
+                    return false;
+                }
+
+                _onAbort = null;
+                _cancellationToken = default;
+                _commandCompleted = false;
+                _consumerParked = false;
+                _acknowledged = false;
+                _sendTask = null;
+                return true;
+            }
+        }
+
+        internal void DisposePermanent()
+        {
+            _registration.Dispose();
+            _registration = default;
             lock (_gate)
             {
                 if (_disposed)
@@ -1613,6 +1979,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 }
 
                 _disposed = true;
+                _onAbort = null;
                 _drainCancellation.Dispose();
             }
         }

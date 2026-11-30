@@ -37,10 +37,14 @@ public sealed class MsSqlDbConnection : ApexDbConnection
         _options = options;
         _pooledOpen = pooledOpen;
     }
-    protected override async Task<ISqlConnection> OpenCoreAsync(CancellationToken cancellationToken) =>
+    protected override Task<ISqlConnection> OpenCoreAsync(CancellationToken cancellationToken) =>
+        OpenCoreValueAsync(cancellationToken).AsTask();
+    internal override ValueTask<ISqlConnection> OpenCoreValueAsync(CancellationToken cancellationToken) =>
         _pooledOpen is not null
-            ? await _pooledOpen(cancellationToken).ConfigureAwait(false)
-            : await MsSqlClient.ConnectAsync(_options, cancellationToken).ConfigureAwait(false);
+            ? _pooledOpen(cancellationToken)
+            : OpenUnpooledAsync(cancellationToken);
+    private async ValueTask<ISqlConnection> OpenUnpooledAsync(CancellationToken cancellationToken) =>
+        await MsSqlClient.ConnectAsync(_options, cancellationToken).ConfigureAwait(false);
     protected override void SetConnectionStringCore(string connectionString)
     {
         _options = string.IsNullOrWhiteSpace(connectionString)
@@ -58,14 +62,12 @@ public sealed class MsSqlDbConnection : ApexDbConnection
 public sealed class MsSqlDbCommand : ApexDbCommand
 {
     internal override DbException TranslateException(SqlClientException exception) => MsSqlAdoErrors.Translate(exception);
-    public MsSqlDbCommand() : this(new MsSqlDbParameterCollection()) { }
+    public MsSqlDbCommand() : base(new MsSqlDbParameterCollection(), MsSqlAdoReaderFactory.Instance) { }
     public MsSqlDbCommand(MsSqlDbConnection connection)
-        : this(new MsSqlDbParameterCollection())
+        : base(new MsSqlDbParameterCollection(), MsSqlAdoReaderFactory.Instance)
     {
         Connection = connection;
     }
-    private MsSqlDbCommand(MsSqlDbParameterCollection parameters)
-        : base(parameters, new MsSqlAdoReaderFactory(parameters)) { }
     protected override ApexDbParameter CreateParameterCore() => new MsSqlDbParameter();
     protected override ISqlConnection GetConnection()
     {
@@ -88,6 +90,16 @@ public sealed class MsSqlDbCommand : ApexDbCommand
         CancellationTokenSource operationCancellation,
         Func<ValueTask> onClose) =>
         new MsSqlDbDataReader(reader, behavior, executedConnection, operationCancellation, onClose);
+    internal override ApexDbDataReader CreateReaderCore(
+        ISqlRowReader reader,
+        CommandBehavior behavior,
+        ExecutionConnection execution,
+        ApexOperationCancellation cancellation)
+    {
+        var result = new MsSqlDbDataReader(reader, behavior, execution.ConnectionOwner);
+        result.ConfigureCommandCompletion(this, cancellation, execution.ConnectionOwner, execution.CloseWhenDone);
+        return result;
+    }
 }
 
 public sealed class MsSqlDbParameter : ApexDbParameter { }
@@ -134,22 +146,24 @@ public sealed class MsSqlDbDataSource : DbDataSource
     private readonly string _connectionString;
     private readonly MsSqlConnectOptions _options;
     private readonly MsSqlPool _pool;
+    private readonly Func<CancellationToken, ValueTask<ISqlConnection>> _pooledOpen;
     public MsSqlDbDataSource(string connectionString) : this(connectionString, null) { }
     public MsSqlDbDataSource(string connectionString, SqlPoolOptions? poolOptions)
     {
         _connectionString = connectionString;
         _options = MsSqlConnectOptions.Parse(connectionString);
         _pool = MsSqlPool.Create(_options, poolOptions);
+        _pooledOpen = _pool.GetConnectionAsync;
     }
 
     public override string ConnectionString => _connectionString;
     protected override DbConnection CreateDbConnection() =>
-        new MsSqlDbConnection(_connectionString, _options, _pool.GetConnectionAsync);
+        new MsSqlDbConnection(_connectionString, _options, _pooledOpen);
     protected override DbConnection OpenDbConnection() => throw ApexDbCommand.AsyncOnly();
     protected override async ValueTask<DbConnection> OpenDbConnectionAsync(CancellationToken cancellationToken = default)
     {
-        var connection = (MsSqlDbConnection)CreateDbConnection();
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var connection = new MsSqlDbConnection(_connectionString, _options, _pooledOpen);
+        await connection.OpenValueAsync(cancellationToken).ConfigureAwait(false);
         return connection;
     }
 
@@ -158,7 +172,7 @@ public sealed class MsSqlDbDataSource : DbDataSource
         var command = new MsSqlDbCommand(new MsSqlDbConnection(
             _connectionString,
             _options,
-            _pool.GetConnectionAsync,
+            _pooledOpen,
             autoOpenForCommands: true));
         command.CommandText = commandText;
         return command;
@@ -169,28 +183,74 @@ public sealed class MsSqlDbDataSource : DbDataSource
             Connection = new MsSqlDbConnection(
                 _connectionString,
                 _options,
-                _pool.GetConnectionAsync,
+                _pooledOpen,
                 autoOpenForCommands: true),
         };
     protected override void Dispose(bool disposing)
     {
         if (disposing)
-            ApexExceptionBoundary.RunValueAsync(_pool.DisposeAsync, MsSqlAdoErrors.Translate).AsTask().GetAwaiter().GetResult();
+        {
+            try
+            {
+                _pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+            catch (SqlClientException exception)
+            {
+                throw MsSqlAdoErrors.Translate(exception);
+            }
+        }
         base.Dispose(disposing);
     }
     protected override async ValueTask DisposeAsyncCore()
     {
-        await ApexExceptionBoundary.RunValueAsync(_pool.DisposeAsync, MsSqlAdoErrors.Translate).ConfigureAwait(false);
+        try
+        {
+            await _pool.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (SqlClientException exception)
+        {
+            throw MsSqlAdoErrors.Translate(exception);
+        }
         await base.DisposeAsyncCore().ConfigureAwait(false);
     }
 }
 
-internal sealed class MsSqlAdoReaderFactory(MsSqlDbParameterCollection parameters) : IApexAdoReaderFactory
+internal sealed class MsSqlAdoReaderFactory : IApexAdoReaderFactory
 {
+    internal static readonly MsSqlAdoReaderFactory Instance = new();
     private static readonly ApexResultReaderFactory s_fallback = new("SQL Server");
-    private readonly MsSqlDbParameterCollection _parameters = parameters;
 
-    public bool CanExecuteNonQuery(string sql) => false;
+    private MsSqlAdoReaderFactory() { }
+
+    public bool CanExecuteNonQuery(string sql, ApexDbParameterCollection parameters) =>
+        IsDmlKeyword(ApexSqlText.GetLeadingKeyword(sql, allowHashComments: false)) &&
+        !sql.Contains("OUTPUT", StringComparison.OrdinalIgnoreCase) &&
+        !HasNamedParameters(parameters) &&
+        ApexSqlText.IsSingleStatement(
+            sql,
+            backslashEscapes: false,
+            allowHashComments: false,
+            allowBacktickIdentifiers: false,
+            allowBracketIdentifiers: true);
+
+    private static bool IsDmlKeyword(ReadOnlySpan<char> keyword) =>
+        keyword.Equals("INSERT", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("UPDATE", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("DELETE", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("MERGE", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasNamedParameters(ApexDbParameterCollection parameters)
+    {
+        var count = parameters.Count;
+        for (var i = 0; i < count; i++)
+        {
+            if (!string.IsNullOrWhiteSpace(parameters.GetParameterAt(i).ParameterName))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public int GetRecordsAffected(SqlCommandResult result) => checked((int)result.AffectedRows);
 
@@ -198,10 +258,11 @@ internal sealed class MsSqlAdoReaderFactory(MsSqlDbParameterCollection parameter
         ISqlConnection connection,
         string sql,
         SqlParameters parameters,
+        ApexDbParameterCollection parameterCollection,
         ISqlPreparedStatement? preparedStatement,
         CancellationToken cancellationToken)
     {
-        var parameterNames = ExtractParameterNames(parameters.Count);
+        var parameterNames = ExtractParameterNames(parameterCollection, parameters.Count);
         if (parameterNames is not null)
         {
             if (preparedStatement is MsSqlPreparedStatement prepared)
@@ -215,10 +276,11 @@ internal sealed class MsSqlAdoReaderFactory(MsSqlDbParameterCollection parameter
             }
         }
 
-        return s_fallback.ExecuteReaderAsync(connection, sql, parameters, preparedStatement, cancellationToken);
+        return s_fallback.ExecuteReaderAsync(
+            connection, sql, parameters, parameterCollection, preparedStatement, cancellationToken);
     }
 
-    private string[]? ExtractParameterNames(int count)
+    private static string[]? ExtractParameterNames(ApexDbParameterCollection parameterCollection, int count)
     {
         if (count == 0)
         {
@@ -228,7 +290,7 @@ internal sealed class MsSqlAdoReaderFactory(MsSqlDbParameterCollection parameter
         var hasNamed = false;
         for (var i = 0; i < count; i++)
         {
-            if (!string.IsNullOrWhiteSpace(_parameters[i].ParameterName))
+            if (!string.IsNullOrWhiteSpace(parameterCollection.GetParameterAt(i).ParameterName))
             {
                 hasNamed = true;
                 break;
@@ -243,7 +305,7 @@ internal sealed class MsSqlAdoReaderFactory(MsSqlDbParameterCollection parameter
         var names = new string[count];
         for (var i = 0; i < count; i++)
         {
-            var raw = _parameters[i].ParameterName;
+            var raw = parameterCollection.GetParameterAt(i).ParameterName;
             if (string.IsNullOrWhiteSpace(raw))
             {
                 names[i] = $"@P{i + 1}";

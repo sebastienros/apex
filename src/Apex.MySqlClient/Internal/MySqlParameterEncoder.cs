@@ -237,8 +237,19 @@ internal static class MySqlParameterEncoder
                 WriteBitArray(writer, typed);
                 return;
             case MySqlDecimal typed:
-                writer.WriteLengthEncodedString(typed.ToString());
-                return;
+                {
+                    Span<byte> utf8 = stackalloc byte[128];
+                    if (typed.TryFormatUtf8(utf8, out var written))
+                    {
+                        writer.WriteLengthEncodedBytes(utf8[..written]);
+                    }
+                    else
+                    {
+                        writer.WriteLengthEncodedString(typed.ToString());
+                    }
+
+                    return;
+                }
             default:
                 throw new NotSupportedException(
                   $"MySQL parameters of type {value?.GetType().FullName ?? "null"} are not supported.");

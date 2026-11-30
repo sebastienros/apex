@@ -1,10 +1,14 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Collections;
 using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using Apex.SqlClient;
 
@@ -17,6 +21,23 @@ internal static class TdsRequestWriter
 {
     private const string DecimalDefinitionPrefix = "numeric(38,";
     private const int StackDefinitionCharacters = 256;
+    private static readonly byte[][] s_paramNameBVarChars = CreateParamNameBVarChars();
+
+    private static byte[][] CreateParamNameBVarChars()
+    {
+        var table = new byte[65][];
+        table[0] = [0];
+        for (var i = 1; i < table.Length; i++)
+        {
+            var name = "@P" + i.ToString(CultureInfo.InvariantCulture);
+            var bytes = new byte[1 + (name.Length * 2)];
+            bytes[0] = (byte)name.Length;
+            Encoding.Unicode.GetBytes(name, bytes.AsSpan(1));
+            table[i] = bytes;
+        }
+
+        return table;
+    }
 
     internal static ReadOnlyMemory<byte> BuildSqlBatch(
         string sql,
@@ -634,28 +655,39 @@ internal static class TdsRequestWriter
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WriteAllHeaders(
         IBufferWriter<byte> payload,
         long transactionDescriptor)
     {
-        payload.WriteInt32LittleEndian(22);
-        payload.WriteInt32LittleEndian(18);
-        payload.WriteUInt16LittleEndian(2);
-        payload.WriteInt64LittleEndian(transactionDescriptor);
-        payload.WriteInt32LittleEndian(1);
+        var span = payload.GetSpan(22);
+        BinaryPrimitives.WriteInt32LittleEndian(span, 22);
+        BinaryPrimitives.WriteInt32LittleEndian(span[4..], 18);
+        BinaryPrimitives.WriteUInt16LittleEndian(span[8..], 2);
+        BinaryPrimitives.WriteInt64LittleEndian(span[10..], transactionDescriptor);
+        BinaryPrimitives.WriteInt32LittleEndian(span[18..], 1);
+        payload.Advance(22);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WriteRpcHeader(
         IBufferWriter<byte> payload,
         ushort procedureId,
         long transactionDescriptor)
     {
-        WriteAllHeaders(payload, transactionDescriptor);
-        payload.WriteUInt16LittleEndian(ushort.MaxValue);
-        payload.WriteUInt16LittleEndian(procedureId);
-        payload.WriteUInt16LittleEndian(0);
+        var span = payload.GetSpan(28);
+        BinaryPrimitives.WriteInt32LittleEndian(span, 22);
+        BinaryPrimitives.WriteInt32LittleEndian(span[4..], 18);
+        BinaryPrimitives.WriteUInt16LittleEndian(span[8..], 2);
+        BinaryPrimitives.WriteInt64LittleEndian(span[10..], transactionDescriptor);
+        BinaryPrimitives.WriteInt32LittleEndian(span[18..], 1);
+        BinaryPrimitives.WriteUInt16LittleEndian(span[22..], ushort.MaxValue);
+        BinaryPrimitives.WriteUInt16LittleEndian(span[24..], procedureId);
+        BinaryPrimitives.WriteUInt16LittleEndian(span[26..], 0);
+        payload.Advance(28);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WriteHeader(
         IBufferWriter<byte> payload,
         int ordinal,
@@ -663,9 +695,23 @@ internal static class TdsRequestWriter
         bool output = false,
         string? name = null)
     {
+        if (name is null && (uint)ordinal < (uint)s_paramNameBVarChars.Length)
+        {
+            var nameBytes = s_paramNameBVarChars[ordinal];
+            var total = nameBytes.Length + 2;
+            var span = payload.GetSpan(total);
+            nameBytes.CopyTo(span);
+            span[nameBytes.Length] = output ? (byte)1 : (byte)0;
+            span[nameBytes.Length + 1] = type;
+            payload.Advance(total);
+            return;
+        }
+
         WriteParameterName(payload, ordinal, name);
-        payload.WriteByte(output ? (byte)1 : (byte)0);
-        payload.WriteByte(type);
+        var tail = payload.GetSpan(2);
+        tail[0] = output ? (byte)1 : (byte)0;
+        tail[1] = type;
+        payload.Advance(2);
     }
 
     // Ordinal 0 is an unnamed parameter; ordinal n is "@Pn", written without building a string.
@@ -678,9 +724,9 @@ internal static class TdsRequestWriter
             return;
         }
 
-        if (ordinal == 0)
+        if ((uint)ordinal < (uint)s_paramNameBVarChars.Length)
         {
-            payload.WriteByte(0);
+            payload.Write(s_paramNameBVarChars[ordinal]);
             return;
         }
 
@@ -701,9 +747,15 @@ internal static class TdsRequestWriter
         if (value is null)
         {
             WriteHeader(payload, ordinal, TdsDataType.NVarChar, name: name);
-            payload.WriteUInt16LittleEndian(8000);
-            WriteCollation(payload);
-            payload.WriteUInt16LittleEndian(ushort.MaxValue);
+            var span = payload.GetSpan(9);
+            BinaryPrimitives.WriteUInt16LittleEndian(span, 8000);
+            span[2] = 0x09;
+            span[3] = 0x04;
+            span[4] = 0xD0;
+            span[5] = 0x00;
+            span[6] = 0x34;
+            BinaryPrimitives.WriteUInt16LittleEndian(span[7..], ushort.MaxValue);
+            payload.Advance(9);
             return;
         }
 
@@ -720,32 +772,72 @@ internal static class TdsRequestWriter
         var byteCount = checked(value.Length * 2);
         if (byteCount > 8000)
         {
-            payload.WriteUInt16LittleEndian(ushort.MaxValue);
-            WriteCollation(payload);
-            payload.WriteInt64LittleEndian(byteCount);
-            payload.WriteInt32LittleEndian(byteCount);
+            var hdr = payload.GetSpan(19);
+            BinaryPrimitives.WriteUInt16LittleEndian(hdr, ushort.MaxValue);
+            hdr[2] = 0x09;
+            hdr[3] = 0x04;
+            hdr[4] = 0xD0;
+            hdr[5] = 0x00;
+            hdr[6] = 0x34;
+            BinaryPrimitives.WriteInt64LittleEndian(hdr[7..], byteCount);
+            BinaryPrimitives.WriteInt32LittleEndian(hdr[15..], byteCount);
+            payload.Advance(19);
             payload.WriteUtf16(value);
             payload.WriteInt32LittleEndian(0);
         }
         else
         {
-            payload.WriteUInt16LittleEndian(8000);
-            WriteCollation(payload);
-            payload.WriteUInt16LittleEndian((ushort)byteCount);
-            payload.WriteUtf16(value);
+            var total = 9 + byteCount;
+            var span = payload.GetSpan(total);
+            BinaryPrimitives.WriteUInt16LittleEndian(span, 8000);
+            span[2] = 0x09;
+            span[3] = 0x04;
+            span[4] = 0xD0;
+            span[5] = 0x00;
+            span[6] = 0x34;
+            BinaryPrimitives.WriteUInt16LittleEndian(span[7..], (ushort)byteCount);
+            if (byteCount > 0)
+            {
+                if (BitConverter.IsLittleEndian && !value.ContainsAnyInRange('\uD800', '\uDFFF'))
+                {
+                    MemoryMarshal.AsBytes(value).CopyTo(span[9..]);
+                }
+                else
+                {
+                    _ = Encoding.Unicode.GetBytes(value, span[9..]);
+                }
+            }
+
+            payload.Advance(total);
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void WriteIntParameter(
         IBufferWriter<byte> payload,
         int ordinal,
         int value,
         bool output)
     {
+        if (ordinal == 0)
+        {
+            var span = payload.GetSpan(9);
+            span[0] = 0;
+            span[1] = output ? (byte)1 : (byte)0;
+            span[2] = TdsDataType.IntN;
+            span[3] = sizeof(int);
+            span[4] = sizeof(int);
+            BinaryPrimitives.WriteInt32LittleEndian(span[5..], value);
+            payload.Advance(9);
+            return;
+        }
+
         WriteHeader(payload, ordinal, TdsDataType.IntN, output);
-        payload.WriteByte(sizeof(int));
-        payload.WriteByte(sizeof(int));
-        payload.WriteInt32LittleEndian(value);
+        var tail = payload.GetSpan(6);
+        tail[0] = sizeof(int);
+        tail[1] = sizeof(int);
+        BinaryPrimitives.WriteInt32LittleEndian(tail[2..], value);
+        payload.Advance(6);
     }
 
     private static void WriteNullVarBinaryParameter(

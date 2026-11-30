@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using Apex.MySqlClient.Internal;
 using Apex.SqlClient;
@@ -13,31 +14,32 @@ public sealed partial class MySqlConnection
     /// the <see cref="MySqlServerStatus.MoreResultsExist"/> flag, which maps onto
     /// <see cref="SqlRowSet.Next"/>.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<SqlRowSet> ReadResultsAsync(
         bool binary,
         CancellationToken cancellationToken)
     {
-        var first = await ReadResultSetAsync(binary, cancellationToken).ConfigureAwait(false);
+        var first = await ReadResultSetRowSetAsync(binary, cancellationToken).ConfigureAwait(false);
         if ((_status & MySqlServerStatus.MoreResultsExist) == 0)
         {
-            // Most commands produce one result; skip the list used to chain several.
-            return new SqlRowSet(first.Columns, first.Rows, first.AffectedRows, first.CommandTag, null);
+            return first;
         }
 
-        List<ResultData> results = [first];
+        List<SqlRowSet> results = [first];
         while (true)
         {
-            results.Add(await ReadResultSetAsync(binary, cancellationToken).ConfigureAwait(false));
+            results.Add(await ReadResultSetRowSetAsync(binary, cancellationToken).ConfigureAwait(false));
             if ((_status & MySqlServerStatus.MoreResultsExist) == 0)
             {
                 break;
             }
         }
 
-        return BuildChain(results);
+        return BuildRowSetChain(results);
     }
 
-    private async ValueTask<ResultData> ReadResultSetAsync(
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlRowSet> ReadResultSetRowSetAsync(
         bool binary,
         CancellationToken cancellationToken)
     {
@@ -51,17 +53,19 @@ public sealed partial class MySqlConnection
                 var fileName = s_utf8.GetString(packet.Span[1..]);
                 await HandleLocalInfileAsync(fileName, packet.Sequence, cancellationToken)
                   .ConfigureAwait(false);
-                return new ResultData(
-                  [],
-                  [],
-                  _lastCommandInfo.AffectedRows,
-                  _lastCommandInfo.Info);
+                var affected = _lastCommandInfo.AffectedRows;
+                var info = _lastCommandInfo.Info;
+                return affected == 0 && info.Length == 0
+                  ? SqlRowSet.Empty
+                  : new SqlRowSet([], Array.Empty<SqlRow>(), affected, info);
             }
 
             if (header.IsCompletion)
             {
                 _lastColumns = Array.Empty<MySqlColumnMetadata>();
-                return new ResultData([], [], header.AffectedRows, header.Info);
+                return header.AffectedRows == 0 && header.Info.Length == 0
+                  ? SqlRowSet.Empty
+                  : new SqlRowSet([], Array.Empty<SqlRow>(), header.AffectedRows, header.Info);
             }
 
             columnCount = header.ColumnCount;
@@ -71,7 +75,82 @@ public sealed partial class MySqlConnection
           columnCount,
           binary,
           cancellationToken).ConfigureAwait(false);
-        SqlRowPageCollectionBuilder builder = new(decoder);
+        _rowBuilder.Reset();
+        try
+        {
+            while (true)
+            {
+                using var packet = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
+                if (TryCompleteResultSet(packet.Span))
+                {
+                    break;
+                }
+
+                decoder.ValidateRow(packet.Span);
+                _rowBuilder.Add(packet.Span);
+            }
+
+            var rowSet = _rowBuilder.BuildRowSet(decoder.Context, 0, string.Empty);
+            _rowBuilder.Reset();
+            return rowSet;
+        }
+        catch
+        {
+            _rowBuilder.Reset();
+            throw;
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<SqlCommandResult> ReadNonQueryResultsAsync(
+        bool binary,
+        CancellationToken cancellationToken)
+    {
+        var (firstAffected, firstInfo) = await ReadSingleNonQueryResultAsync(binary, cancellationToken)
+            .ConfigureAwait(false);
+        while ((_status & MySqlServerStatus.MoreResultsExist) != 0)
+        {
+            _ = await ReadSingleNonQueryResultAsync(binary, cancellationToken).ConfigureAwait(false);
+        }
+
+        return new SqlCommandResult(
+            firstAffected,
+            firstInfo,
+            _lastCommandInfo.LastInsertId,
+            (uint)_lastCommandInfo.Status,
+            _lastCommandInfo.WarningCount);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<(long AffectedRows, string Info)> ReadSingleNonQueryResultAsync(
+        bool binary,
+        CancellationToken cancellationToken)
+    {
+        int columnCount;
+        using (var packet = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var header = ReadResultHeader(packet.Span);
+            if (header.IsLocalInfile)
+            {
+                var fileName = s_utf8.GetString(packet.Span[1..]);
+                await HandleLocalInfileAsync(fileName, packet.Sequence, cancellationToken)
+                  .ConfigureAwait(false);
+                return (_lastCommandInfo.AffectedRows, _lastCommandInfo.Info);
+            }
+
+            if (header.IsCompletion)
+            {
+                _lastColumns = Array.Empty<MySqlColumnMetadata>();
+                return (header.AffectedRows, header.Info);
+            }
+
+            columnCount = header.ColumnCount;
+        }
+
+        var decoder = await ReadColumnDefinitionsAsync(
+          columnCount,
+          binary,
+          cancellationToken).ConfigureAwait(false);
         while (true)
         {
             using var packet = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
@@ -81,10 +160,9 @@ public sealed partial class MySqlConnection
             }
 
             decoder.ValidateRow(packet.Span);
-            builder.Add(packet.Span);
         }
 
-        return new ResultData(decoder.Columns, builder.Build(decoder.Columns), 0, string.Empty);
+        return (0, string.Empty);
     }
 
     private async ValueTask<TState> ReadCollectedResultsAsync<TState>(
@@ -144,8 +222,7 @@ public sealed partial class MySqlConnection
             columnCount,
             binary: true,
             cancellationToken).ConfigureAwait(false);
-        var columns = decoder.Columns;
-        var ordinals = SqlColumnOrdinalMapCache.GetOrAdd(columns);
+        var context = decoder.Context;
         while (true)
         {
             using var packet = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
@@ -161,7 +238,7 @@ public sealed partial class MySqlConnection
                 {
                     collector(
                         state,
-                        new SqlRow(columns, ordinals, decoder, packet.Memory));
+                        new SqlRow(context, packet.Memory));
                 }
                 catch (Exception exception)
                 {
@@ -171,14 +248,61 @@ public sealed partial class MySqlConnection
         }
     }
 
-    private async ValueTask<MySqlRowDecoder> ReadColumnDefinitionsAsync(
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ValueTask<MySqlRowDecoder> ReadColumnDefinitionsAsync(
         int columnCount,
         bool binary,
         CancellationToken cancellationToken)
     {
         var shapes = _resultShapes ??= new MySqlResultShapeCache(_strings, _options.ZeroDateBehavior);
         shapes.Begin();
-        for (var i = 0; i < columnCount; i++)
+        var i = 0;
+        while (i < columnCount && _reader.TryPeek(out var packet, out var totalLength))
+        {
+            var span = packet.Span;
+            if (MySqlPackets.IsError(span))
+            {
+                _reader.Consume(totalLength);
+                throw ReadCommandError(span);
+            }
+
+            shapes.Append(span);
+            _reader.Consume(totalLength);
+            i++;
+        }
+
+        if (i == columnCount)
+        {
+            if (columnCount == 0 || DeprecateEof)
+            {
+                var decoder = shapes.Complete(columnCount, binary);
+                _lastColumns = decoder.Metadata;
+                return new ValueTask<MySqlRowDecoder>(decoder);
+            }
+
+            if (_reader.TryPeek(out var eofPacket, out var eofTotalLength))
+            {
+                var eofSpan = eofPacket.Span;
+                _reader.Consume(eofTotalLength);
+                EnsureEndOfMetadata(eofSpan);
+                var decoder = shapes.Complete(columnCount, binary);
+                _lastColumns = decoder.Metadata;
+                return new ValueTask<MySqlRowDecoder>(decoder);
+            }
+        }
+
+        return ReadColumnDefinitionsRemainingAsync(shapes, i, columnCount, binary, cancellationToken);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<MySqlRowDecoder> ReadColumnDefinitionsRemainingAsync(
+        MySqlResultShapeCache shapes,
+        int startIndex,
+        int columnCount,
+        bool binary,
+        CancellationToken cancellationToken)
+    {
+        for (var i = startIndex; i < columnCount; i++)
         {
             using var packet = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             if (MySqlPackets.IsError(packet.Span))
@@ -200,28 +324,40 @@ public sealed partial class MySqlConnection
         return decoder;
     }
 
-    private async ValueTask<MySqlColumnMetadata[]> ReadColumnMetadataAsync(
-        int columnCount,
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SkipMetadataPacketsAsync(
+        int count,
         CancellationToken cancellationToken)
     {
-        var metadata = columnCount == 0
-          ? []
-          : new MySqlColumnMetadata[columnCount];
-        for (var i = 0; i < columnCount; i++)
+        for (var i = 0; i < count; i++)
         {
+            if (_reader.TryPeek(out var peeked, out var totalLength))
+            {
+                var span = peeked.Span;
+                _reader.Consume(totalLength);
+                if (MySqlPackets.IsError(span))
+                {
+                    throw ReadCommandError(span);
+                }
+
+                continue;
+            }
+
             using var packet = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            metadata[i] = ReadColumnDefinition(packet.Span);
+            if (MySqlPackets.IsError(packet.Span))
+            {
+                throw ReadCommandError(packet.Span);
+            }
         }
 
-        if (columnCount > 0 && !DeprecateEof)
+        if (count > 0 && !DeprecateEof)
         {
             using var packet = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             EnsureEndOfMetadata(packet.Span);
         }
-
-        return metadata;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<MySqlStatement> ReadPrepareResponseAsync(
         string sql,
         CancellationToken cancellationToken)
@@ -237,13 +373,15 @@ public sealed partial class MySqlConnection
 
         if (parameterCount > 0)
         {
-            _ = await ReadColumnMetadataAsync(parameterCount, cancellationToken).ConfigureAwait(false);
+            await SkipMetadataPacketsAsync(parameterCount, cancellationToken).ConfigureAwait(false);
         }
 
-        var columns = columnCount > 0
-          ? await ReadColumnMetadataAsync(columnCount, cancellationToken).ConfigureAwait(false)
-          : [];
-        return new MySqlStatement(statementId, sql, parameterCount, columns);
+        if (columnCount > 0)
+        {
+            await SkipMetadataPacketsAsync(columnCount, cancellationToken).ConfigureAwait(false);
+        }
+
+        return new MySqlStatement(statementId, sql, parameterCount, []);
     }
 
     private async ValueTask HandleLocalInfileAsync(
@@ -434,16 +572,6 @@ public sealed partial class MySqlConnection
         return true;
     }
 
-    private MySqlColumnMetadata ReadColumnDefinition(ReadOnlySpan<byte> payload)
-    {
-        if (MySqlPackets.IsError(payload))
-        {
-            throw ReadCommandError(payload);
-        }
-
-        return MySqlColumnCodec.Read(payload);
-    }
-
     private void EnsureEndOfMetadata(ReadOnlySpan<byte> payload)
     {
         if (MySqlPackets.IsError(payload))
@@ -492,7 +620,7 @@ public sealed partial class MySqlConnection
         return MySqlPackets.ReadError(payload);
     }
 
-    private static SqlRowSet BuildChain(List<ResultData> results)
+    private static SqlRowSet BuildRowSetChain(List<SqlRowSet> results)
     {
         if (results.Count == 0)
         {
@@ -502,23 +630,25 @@ public sealed partial class MySqlConnection
         SqlRowSet? next = null;
         for (var i = results.Count - 1; i >= 0; i--)
         {
-            var result = results[i];
-            next = new SqlRowSet(
-              result.Columns,
-              result.Rows,
-              result.AffectedRows,
-              result.CommandTag,
-              next);
+            var current = results[i];
+            if (next is null)
+            {
+                next = current;
+            }
+            else
+            {
+                SqlRow[] copied = current.Count == 0 ? [] : new SqlRow[current.Count];
+                for (var r = 0; r < copied.Length; r++)
+                {
+                    copied[r] = current[r];
+                }
+
+                next = new SqlRowSet(current.Columns, copied, current.AffectedRows, current.CommandTag, next);
+            }
         }
 
         return next!;
     }
-
-    private readonly record struct ResultData(
-        SqlColumn[] Columns,
-        SqlRow[] Rows,
-        long AffectedRows,
-        string CommandTag);
 
     private readonly struct ResultHeader
     {

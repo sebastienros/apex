@@ -7,6 +7,11 @@ public interface ISqlPool : ISqlClient
 
     ValueTask<ISqlConnection> GetConnectionAsync(CancellationToken cancellationToken = default);
 
+    ValueTask<ISqlRowReader> ExecuteReaderAsync(
+        string sql,
+        SqlParameters parameters = default,
+        CancellationToken cancellationToken = default);
+
     async ValueTask<TResult> WithConnectionAsync<TResult>(
         Func<ISqlConnection, CancellationToken, ValueTask<TResult>> operation,
         CancellationToken cancellationToken = default)

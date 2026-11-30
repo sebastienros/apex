@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 
 namespace Apex.MySqlClient.Internal;
 
@@ -11,6 +12,7 @@ internal readonly struct MySqlPacket : IDisposable
     private readonly byte[]? _owner;
     private readonly ReadOnlyMemory<byte> _memory;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal MySqlPacket(
         ReadOnlyMemory<byte> memory,
         byte[]? owner,
@@ -32,10 +34,12 @@ internal readonly struct MySqlPacket : IDisposable
 
     internal byte Header => Length == 0 ? (byte)0 : _memory.Span[0];
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Dispose()
     {
         if (_owner is not null)
         {
+            MySqlRowDecoder.NotifyBufferMutated();
             ArrayPool<byte>.Shared.Return(_owner);
         }
     }
@@ -63,13 +67,11 @@ internal sealed class MySqlPacketReader
     {
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ValueTask<MySqlPacket> ReadAsync(
         CancellationToken cancellationToken,
         int maxPayloadLength = MySqlProtocol.MaximumPayloadLength)
     {
-        // A single frame that is already received is sliced out without the asynchronous path,
-        // which TryPeek leaves every other case to (a partial frame, a split packet, a frame larger
-        // than the buffer).
         if (TryPeek(out var packet, out var totalLength))
         {
             if (packet.Length > maxPayloadLength)
@@ -85,6 +87,7 @@ internal sealed class MySqlPacketReader
         return ReadSlowAsync(cancellationToken, maxPayloadLength);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<MySqlPacket> ReadSlowAsync(
         CancellationToken cancellationToken,
         int maxPayloadLength)
@@ -157,20 +160,15 @@ internal sealed class MySqlPacketReader
         }
     }
 
-    /// <summary>
-    /// Returns the next packet without consuming it when it is a single frame already received in
-    /// full, so a caller can inspect it and only then <see cref="Consume"/> it. The payload is valid
-    /// until the next read. Returns false whenever <see cref="ReadSlowAsync"/> would have more to do
-    /// than slice the buffer (a partial frame, or one that starts a split packet).
-    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryPeek(out MySqlPacket packet, out int totalLength)
     {
-        packet = default;
-        totalLength = 0;
         var buffer = _buffer;
         var available = _end - _start;
         if (buffer is null || available < MySqlProtocol.PacketHeaderLength)
         {
+            packet = default;
+            totalLength = 0;
             return false;
         }
 
@@ -180,18 +178,20 @@ internal sealed class MySqlPacketReader
         if (length >= MySqlProtocol.MaximumFramePayloadLength ||
             length > available - MySqlProtocol.PacketHeaderLength)
         {
+            packet = default;
+            totalLength = 0;
             return false;
         }
 
         totalLength = MySqlProtocol.PacketHeaderLength + length;
         packet = new MySqlPacket(
-            buffer.AsMemory(_start + MySqlProtocol.PacketHeaderLength, length),
+            new ReadOnlyMemory<byte>(buffer, _start + MySqlProtocol.PacketHeaderLength, length),
             owner: null,
             sequence: (byte)(header >> 24));
         return true;
     }
 
-    /// <summary>Consumes the packet returned by <see cref="TryPeek"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Consume(int totalLength)
     {
         Debug.Assert(
@@ -209,6 +209,7 @@ internal sealed class MySqlPacketReader
         var buffer = Interlocked.Exchange(ref _buffer, null);
         if (buffer is not null)
         {
+            MySqlRowDecoder.NotifyBufferMutated();
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
@@ -251,6 +252,7 @@ internal sealed class MySqlPacketReader
         return new MySqlPacket(payload.AsMemory(0, length), payload, sequence);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<MySqlPacket> ReadFrameAsync(
         CancellationToken cancellationToken,
         int maxPayloadLength)
@@ -318,7 +320,8 @@ internal sealed class MySqlPacketReader
 
         await EnsureBufferedAsync(totalLength, cancellationToken).ConfigureAwait(false);
         buffer = _buffer!;
-        var memory = buffer.AsMemory(
+        var memory = new ReadOnlyMemory<byte>(
+            buffer,
             _start + MySqlProtocol.PacketHeaderLength,
             length);
         _start += totalLength;
@@ -331,6 +334,7 @@ internal sealed class MySqlPacketReader
         return new MySqlPacket(memory, null, sequence);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask EnsureBufferedAsync(
         int required,
         CancellationToken cancellationToken)
@@ -343,6 +347,7 @@ internal sealed class MySqlPacketReader
             return;
         }
 
+        MySqlRowDecoder.NotifyBufferMutated();
         if (_start > 0)
         {
             buffer.AsSpan(_start, available).CopyTo(buffer);
@@ -365,6 +370,7 @@ internal sealed class MySqlPacketReader
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static void WriteHeader(Span<byte> destination, int payloadLength, byte sequence)
     {
         BinaryPrimitives.WriteUInt32LittleEndian(

@@ -1,11 +1,13 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace Apex.PgClient.Internal;
 
 internal readonly struct PgWireMessage : IDisposable
 {
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public PgWireMessage(byte type, ReadOnlyMemory<byte> payload)
     {
         Type = type;
@@ -43,6 +45,7 @@ internal sealed class PgWireReader
 
     internal int BufferLength => _buffer?.Length ?? 0;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ValueTask<PgWireMessage> ReadAsync(
         CancellationToken cancellationToken,
         int maximumMessageLength = MaximumMessageLength)
@@ -58,6 +61,7 @@ internal sealed class PgWireReader
         return ReadSlowAsync(cancellationToken, maximumMessageLength);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<PgWireMessage> ReadSlowAsync(
         CancellationToken cancellationToken,
         int maximumMessageLength)
@@ -89,7 +93,7 @@ internal sealed class PgWireReader
         buffer = _buffer!;
         var type = buffer[_start];
         var payloadLength = length - sizeof(int);
-        var payload = buffer.AsMemory(_start + 5, payloadLength);
+        var payload = new ReadOnlyMemory<byte>(buffer, _start + 5, payloadLength);
 
         _start += totalLength;
         if (_start == _end)
@@ -107,13 +111,12 @@ internal sealed class PgWireReader
     /// next read. Returns false whenever <see cref="ReadSlowAsync"/> would have more to do than slice
     /// the buffer (a partial or invalid message, or a grown buffer to shrink).
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryPeek(
         out PgWireMessage message,
         out int totalLength,
         int maximumMessageLength = MaximumMessageLength)
     {
-        message = default;
-        totalLength = 0;
         var buffer = _buffer;
         var available = _end - _start;
         // ReadSlowAsync would first give a grown buffer back to the pool (see ShrinkBuffer), so leave
@@ -123,23 +126,28 @@ internal sealed class PgWireReader
             (buffer.Length > MaximumRetainedBufferLength &&
              available <= MaximumRetainedBufferLength / 2))
         {
+            message = default;
+            totalLength = 0;
             return false;
         }
 
         var length = BinaryPrimitives.ReadInt32BigEndian(buffer.AsSpan(_start + 1, sizeof(int)));
         if (length < 4 || length > maximumMessageLength || length > available - 1)
         {
+            message = default;
+            totalLength = 0;
             return false;
         }
 
         totalLength = 1 + length;
         message = new PgWireMessage(
             buffer[_start],
-            buffer.AsMemory(_start + 5, length - sizeof(int)));
+            new ReadOnlyMemory<byte>(buffer, _start + 5, length - sizeof(int)));
         return true;
     }
 
     /// <summary>Consumes the message returned by <see cref="TryPeek"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void Consume(int totalLength)
     {
         Debug.Assert(totalLength >= 5 && totalLength <= _end - _start);
@@ -158,6 +166,7 @@ internal sealed class PgWireReader
         var buffer = Interlocked.Exchange(ref _buffer, null);
         if (buffer is not null)
         {
+            PgRowDecoder.NotifyBufferMutated();
             ArrayPool<byte>.Shared.Return(buffer);
         }
 
@@ -185,9 +194,11 @@ internal sealed class PgWireReader
 
         _start = 0;
         _end = available;
+        PgRowDecoder.NotifyBufferMutated();
         ArrayPool<byte>.Shared.Return(buffer);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask EnsureBufferedAsync(
         int required,
         CancellationToken cancellationToken)
@@ -200,6 +211,7 @@ internal sealed class PgWireReader
             return;
         }
 
+        PgRowDecoder.NotifyBufferMutated();
         if (required > buffer.Length)
         {
             var grown = ArrayPool<byte>.Shared.Rent(required);

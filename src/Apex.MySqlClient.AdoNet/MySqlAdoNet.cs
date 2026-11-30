@@ -36,10 +36,14 @@ public sealed class MySqlDbConnection : ApexDbConnection
         _options = options;
         _pooledOpen = pooledOpen;
     }
-    protected override async Task<ISqlConnection> OpenCoreAsync(CancellationToken cancellationToken) =>
+    protected override Task<ISqlConnection> OpenCoreAsync(CancellationToken cancellationToken) =>
+        OpenCoreValueAsync(cancellationToken).AsTask();
+    internal override ValueTask<ISqlConnection> OpenCoreValueAsync(CancellationToken cancellationToken) =>
         _pooledOpen is not null
-            ? await _pooledOpen(cancellationToken).ConfigureAwait(false)
-            : await MySqlClient.ConnectAsync(_options, cancellationToken).ConfigureAwait(false);
+            ? _pooledOpen(cancellationToken)
+            : OpenUnpooledAsync(cancellationToken);
+    private async ValueTask<ISqlConnection> OpenUnpooledAsync(CancellationToken cancellationToken) =>
+        await MySqlClient.ConnectAsync(_options, cancellationToken).ConfigureAwait(false);
     protected override void SetConnectionStringCore(string connectionString)
     {
         _options = string.IsNullOrWhiteSpace(connectionString)
@@ -69,11 +73,16 @@ public sealed class MySqlDbConnection : ApexDbConnection
             _ => throw new NotSupportedException($"Isolation level '{isolationLevel}' is not supported."),
         };
 
-        var transaction = await ApexExceptionBoundary.RunValueAsync(async () =>
+        ISqlTransaction transaction;
+        try
         {
             await NativeConnection.ExecuteAsync(sql, cancellationToken).ConfigureAwait(false);
-            return await NativeConnection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
-        }, TranslateException).ConfigureAwait(false);
+            transaction = await NativeConnection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (SqlClientException exception)
+        {
+            throw TranslateException(exception);
+        }
         return CreateTransaction(transaction, isolationLevel);
     }
     internal ISqlConnection GetConnectionForCommand() => NativeConnection;
@@ -110,6 +119,16 @@ public sealed class MySqlDbCommand : ApexDbCommand
         CancellationTokenSource operationCancellation,
         Func<ValueTask> onClose) =>
         new MySqlDbDataReader(reader, behavior, executedConnection, operationCancellation, onClose);
+    internal override ApexDbDataReader CreateReaderCore(
+        ISqlRowReader reader,
+        CommandBehavior behavior,
+        ExecutionConnection execution,
+        ApexOperationCancellation cancellation)
+    {
+        var result = new MySqlDbDataReader(reader, behavior, execution.ConnectionOwner);
+        result.ConfigureCommandCompletion(this, cancellation, execution.ConnectionOwner, execution.CloseWhenDone);
+        return result;
+    }
 }
 
 public sealed class MySqlDbParameter : ApexDbParameter { }
@@ -156,22 +175,24 @@ public sealed class MySqlDbDataSource : DbDataSource
     private readonly string _connectionString;
     private readonly MySqlConnectOptions _options;
     private readonly MySqlPool _pool;
+    private readonly Func<CancellationToken, ValueTask<ISqlConnection>> _pooledOpen;
     public MySqlDbDataSource(string connectionString) : this(connectionString, null) { }
     public MySqlDbDataSource(string connectionString, SqlPoolOptions? poolOptions)
     {
         _connectionString = connectionString;
         _options = MySqlConnectOptions.Parse(connectionString);
         _pool = MySqlPool.Create(_options, poolOptions);
+        _pooledOpen = _pool.GetConnectionAsync;
     }
 
     public override string ConnectionString => _connectionString;
     protected override DbConnection CreateDbConnection() =>
-        new MySqlDbConnection(_connectionString, _options, _pool.GetConnectionAsync);
+        new MySqlDbConnection(_connectionString, _options, _pooledOpen);
     protected override DbConnection OpenDbConnection() => throw ApexDbCommand.AsyncOnly();
     protected override async ValueTask<DbConnection> OpenDbConnectionAsync(CancellationToken cancellationToken = default)
     {
-        var connection = (MySqlDbConnection)CreateDbConnection();
-        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        var connection = new MySqlDbConnection(_connectionString, _options, _pooledOpen);
+        await connection.OpenValueAsync(cancellationToken).ConfigureAwait(false);
         return connection;
     }
 
@@ -180,7 +201,7 @@ public sealed class MySqlDbDataSource : DbDataSource
         var command = new MySqlDbCommand(new MySqlDbConnection(
             _connectionString,
             _options,
-            _pool.GetConnectionAsync,
+            _pooledOpen,
             autoOpenForCommands: true));
         command.CommandText = commandText;
         return command;
@@ -191,25 +212,70 @@ public sealed class MySqlDbDataSource : DbDataSource
             Connection = new MySqlDbConnection(
                 _connectionString,
                 _options,
-                _pool.GetConnectionAsync,
+                _pooledOpen,
                 autoOpenForCommands: true),
         };
     protected override void Dispose(bool disposing)
     {
         if (disposing)
-            ApexExceptionBoundary.RunValueAsync(_pool.DisposeAsync, MySqlAdoErrors.Translate).AsTask().GetAwaiter().GetResult();
+        {
+            try
+            {
+                _pool.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+            catch (SqlClientException exception)
+            {
+                throw MySqlAdoErrors.Translate(exception);
+            }
+        }
         base.Dispose(disposing);
     }
     protected override async ValueTask DisposeAsyncCore()
     {
-        await ApexExceptionBoundary.RunValueAsync(_pool.DisposeAsync, MySqlAdoErrors.Translate).ConfigureAwait(false);
+        try
+        {
+            await _pool.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (SqlClientException exception)
+        {
+            throw MySqlAdoErrors.Translate(exception);
+        }
         await base.DisposeAsyncCore().ConfigureAwait(false);
     }
 }
 
-internal static class MySqlAdoReaderFactory
+internal sealed class MySqlAdoReaderFactory : ApexResultReaderFactory
 {
-    internal static readonly IApexAdoReaderFactory Instance = new ApexResultReaderFactory("MySQL");
+    internal static readonly MySqlAdoReaderFactory Instance = new();
+
+    private MySqlAdoReaderFactory() : base("MySQL") { }
+
+    public override bool CanExecuteNonQuery(string sql, ApexDbParameterCollection parameters) =>
+        IsNonQueryKeyword(ApexSqlText.GetLeadingKeyword(sql, allowHashComments: true)) &&
+        !sql.Contains("RETURNING", StringComparison.OrdinalIgnoreCase) &&
+        ApexSqlText.IsSingleStatement(
+            sql,
+            backslashEscapes: true,
+            allowHashComments: true,
+            allowBacktickIdentifiers: true,
+            allowBracketIdentifiers: false);
+
+    private static bool IsNonQueryKeyword(ReadOnlySpan<char> keyword) =>
+        keyword.Equals("INSERT", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("UPDATE", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("DELETE", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("REPLACE", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("CREATE", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("ALTER", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("DROP", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("TRUNCATE", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("GRANT", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("REVOKE", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("SET", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("DO", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("LOCK", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("UNLOCK", StringComparison.OrdinalIgnoreCase) ||
+        keyword.Equals("RENAME", StringComparison.OrdinalIgnoreCase);
 }
 
 internal static class MySqlAdoErrors

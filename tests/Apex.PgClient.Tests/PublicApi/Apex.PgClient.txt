@@ -499,12 +499,13 @@ class Apex.PgClient.PgPolygon : System.IEquatable`1[Apex.PgClient.PgPolygon]
   Method: Void Deconstruct(System.Collections.Generic.IReadOnlyList`1[Apex.PgClient.PgPoint] ByRef)
   Method: Void set_Points(System.Collections.Generic.IReadOnlyList`1[Apex.PgClient.PgPoint])
   Property: System.Collections.Generic.IReadOnlyList`1[Apex.PgClient.PgPoint] Points
-class Apex.PgClient.PgPool : Apex.SqlClient.ISqlClient, Apex.SqlClient.ISqlPool, System.IAsyncDisposable
+class Apex.PgClient.PgPool : Apex.SqlClient.ISqlClient, Apex.SqlClient.ISqlPool, Apex.SqlClient.ISqlResultReaderConnection, System.IAsyncDisposable
   Method: Apex.PgClient.PgPool Create(Apex.PgClient.PgConnectOptions, Apex.SqlClient.SqlPoolOptions)
   Method: Int32 get_Size()
   Method: System.Collections.Generic.IAsyncEnumerable`1[Apex.SqlClient.SqlRow] StreamAsync(System.String, Apex.SqlClient.SqlParameters, Int32, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask DisposeAsync()
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.ISqlConnection] GetConnectionAsync(System.Threading.CancellationToken)
+  Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.ISqlRowReader] ExecuteReaderAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlCommandResult] ExecuteAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlCommandResult] ExecuteAsync(System.String, System.Threading.CancellationToken)
   Method: System.Threading.Tasks.ValueTask`1[Apex.SqlClient.SqlRowSet] QueryAsync(System.String, Apex.SqlClient.SqlParameters, System.Threading.CancellationToken)

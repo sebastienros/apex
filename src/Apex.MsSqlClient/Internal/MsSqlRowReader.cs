@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks.Sources;
 using Apex.SqlClient;
 using Apex.SqlClient.Internal;
@@ -35,23 +36,30 @@ internal sealed class MsSqlResultReader :
 
 internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
 {
+    private static readonly Func<ReaderSendState, CancellationToken, ValueTask> s_sendAsync =
+        static (state, token) => state.Reader.SendReaderCommandAsync(state, token);
+    private static readonly Func<ReaderSendState, CancellationToken, ValueTask<bool>> s_pumpAsync =
+        static (state, shutdownToken) => state.Reader.PumpAsync(shutdownToken);
+
     private readonly MsSqlConnection _connection;
     private readonly AsyncAutoResetEvent _advance = new();
     private readonly SqlResultReaderState? _results;
     private readonly object _gate = new();
-    private readonly Action _cancelAction;
     private readonly CancellationTokenRegistration _operationCancellation;
     private readonly CancellationToken _operationCancellationToken;
-    private readonly Task<bool> _operation;
+    private readonly Task _operation;
     private readonly TdsRowBuffer _current = new();
     private readonly MsSqlPreparedStatement? _statement;
+    private Action? _cancelAction;
     private ManualResetValueTaskSourceCore<bool> _readCompletion;
     private CancellationTokenRegistration _readCancellation;
     private CancellationToken _readCancellationToken;
     private CancellationToken _cancellationToken;
     private MsSqlConnection.AttentionState? _attention;
+    private TdsStreamingTokenReader? _tokens;
     private TdsColumn[] _tdsColumns = Array.Empty<TdsColumn>();
-    private IReadOnlyList<SqlColumn> _columns = Array.Empty<SqlColumn>();
+    private SqlColumn[] _columns = [];
+    private TdsResultShape? _shape;
     private SqlColumnOrdinalMap? _ordinals;
     private int _resultSetGeneration;
     private int _resultCount;
@@ -68,6 +76,18 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
     private bool _readSignaled;
     private bool _preparesHandle;
     private int _disposed;
+
+    private readonly struct ReaderSendState(
+        MsSqlRowReader reader,
+        string sql,
+        SqlParameters parameters,
+        string[]? parameterNames)
+    {
+        public readonly MsSqlRowReader Reader = reader;
+        public readonly string Sql = sql;
+        public readonly SqlParameters Parameters = parameters;
+        public readonly string[]? ParameterNames = parameterNames;
+    }
 
     internal MsSqlRowReader(
         MsSqlConnection connection,
@@ -104,43 +124,53 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
         _statement = statement;
         _results = preserveResultBoundaries ? new SqlResultReaderState() : null;
         _operationCancellationToken = cancellationToken;
-        _cancelAction = Cancel;
         _readCompletion.RunContinuationsAsynchronously = true;
         _operationCancellation = cancellationToken.CanBeCanceled
-          ? cancellationToken.Register(_cancelAction)
+          ? cancellationToken.Register(CancelAction)
           : default;
-        _operation = connection.Scheduler.ExecuteAsync(
-          async token =>
-          {
-              token.ThrowIfCancellationRequested();
-              if (statement is null)
-              {
-                  await connection.WriteRequestAsync(
-                sql,
-                parameters,
-                CancellationToken.None,
-                parameterNames).ConfigureAwait(false);
-              }
-              else
-              {
-                  _preparesHandle = await connection.WritePreparedRequestAsync(
-                statement,
-                parameters,
-                CancellationToken.None,
-                parameterNames).ConfigureAwait(false);
-              }
-          },
-          receiveToken => PumpAsync(receiveToken),
+        var scheduled = connection.Scheduler.ExecuteAsync(
+          new ReaderSendState(this, sql, parameters, parameterNames),
+          s_sendAsync,
+          s_pumpAsync,
           barrier: true,
-          cancellationToken).AsTask();
-        _ = ObserveOperationAsync();
+          cancellationToken);
+        _operation = RunOperationAsync(scheduled);
     }
+
+    private Action CancelAction => _cancelAction ??= Cancel;
+
+    internal SqlRowContext? CurrentContext => _shape?.GetContext(_connection.RowDecoder);
 
     public IReadOnlyList<SqlColumn> Columns => _columns;
 
-    public int FieldCount => _columns.Count;
+    public int FieldCount => _columns.Length;
 
     protected int RecordsAffected => _results?.RecordsAffected ?? -1;
+
+    private ValueTask SendReaderCommandAsync(ReaderSendState state, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (_statement is null)
+        {
+            return _connection.WriteRequestAsync(
+              state.Sql,
+              state.Parameters,
+              CancellationToken.None,
+              state.ParameterNames);
+        }
+
+        return WritePreparedForReaderAsync(state);
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask WritePreparedForReaderAsync(ReaderSendState state)
+    {
+        _preparesHandle = await _connection.WritePreparedRequestAsync(
+          _statement!,
+          state.Parameters,
+          CancellationToken.None,
+          state.ParameterNames).ConfigureAwait(false);
+    }
 
     public ValueTask<bool> InitializeAsync(CancellationToken cancellationToken = default)
     {
@@ -160,8 +190,6 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
             wait = results.Initialize();
         }
 
-        // Cancel the operation, not just the wait, so an abandoned initializer cannot later
-        // consume the first row of the result.
         return AwaitResultTransitionAsync(wait, cancellationToken);
     }
 
@@ -192,7 +220,7 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
         CancellationToken cancellationToken)
     {
         using var registration = cancellationToken.CanBeCanceled
-            ? cancellationToken.Register(_cancelAction)
+            ? cancellationToken.Register(CancelAction)
             : default;
         return await wait.ConfigureAwait(false);
     }
@@ -207,15 +235,29 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
         {
             EnsureCurrent();
             return new SqlRow(
-                _columns,
-                _ordinals!,
-                _connection.RowDecoder,
+                _shape!.GetContext(_connection.RowDecoder),
                 _current.WrittenMemory);
         }
     }
 
     public ValueTask<bool> ReadAsync(CancellationToken cancellationToken = default)
     {
+        if (_disposed == 0 &&
+            !_operationCancellationToken.CanBeCanceled &&
+            !cancellationToken.CanBeCanceled &&
+            _error is null &&
+            !_completed &&
+            _hasCurrent &&
+            _currentDelivered &&
+            !_readPending &&
+            !_stopped &&
+            _attention is { IsCancellationRequested: false } &&
+            (_results is null || (!_results.Ended && !_results.HasPendingTransition)) &&
+            TryReadBufferedRow())
+        {
+            return ValueTask.FromResult(true);
+        }
+
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         cancellationToken.ThrowIfCancellationRequested();
         bool advance;
@@ -255,33 +297,18 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
             version = _readCompletion.Version;
             _readCancellationToken = cancellationToken;
             _readCancellation = cancellationToken.CanBeCanceled
-              ? cancellationToken.Register(_cancelAction)
+              ? cancellationToken.Register(CancelAction)
               : default;
         }
 
         if (advance)
         {
-            // The pump resumes on this thread and handles what is already received (a token other
-            // than a row, a row split across packets, the end of the result) before this returns.
-            // The read is then already complete and its await does not yield; the pump only goes
-            // asynchronous, and the read with it, when it must wait for the network.
             _advance.Set(runContinuationInline: true);
         }
 
         return new ValueTask<bool>(this, version);
     }
 
-    /// <summary>
-    /// Replaces the delivered row with the next one when that row is already received in full,
-    /// without waking the pump. Runs under <see cref="_gate"/> once the current row is delivered:
-    /// the pump then has nothing left to do with the protocol until it is resumed through
-    /// <see cref="_advance"/>, which only happens after this reader stops taking this path
-    /// (a read that falls through, <see cref="Cancel"/>, <see cref="NextResultAsync"/> or dispose).
-    /// Anything other than a complete row leaves the reader position untouched for the pump.
-    /// The row may be decoded straight into <see cref="_current"/>, even partly on failure: once the
-    /// consumer asks for the next row the delivered one is no longer valid, and a read that falls
-    /// through stays pending until the pump has decoded the row again.
-    /// </summary>
     private bool TryReadBufferedRow()
     {
         if (_stopped ||
@@ -299,8 +326,6 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
         }
         catch (Exception)
         {
-            // An invalid packet header throws before anything is consumed: the pump reads the
-            // same bytes again and reports the failure the usual way, breaking the connection.
             return false;
         }
     }
@@ -356,9 +381,15 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
     public int GetOrdinal(string name)
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
-        for (var i = 0; i < _columns.Count; i++)
+        if (_ordinals is { } ordinals && ordinals.TryGetValue(name, out var ordinal))
         {
-            if (string.Equals(_columns[i].Name, name, StringComparison.Ordinal))
+            return ordinal;
+        }
+
+        var columns = _columns;
+        for (var i = 0; i < columns.Length; i++)
+        {
+            if (string.Equals(columns[i].Name, name, StringComparison.Ordinal))
             {
                 return i;
             }
@@ -516,10 +547,6 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
             _stopped = true;
         }
 
-        // Result-preserving (ADO.NET) readers drain like the PostgreSQL and MySQL readers so the
-        // remaining statements of a batch still execute and a reader parked at its final result
-        // boundary does not pay an attention round trip. Explicit cancellation and timeouts still
-        // reach Cancel() through the operation token.
         if (_results is null)
         {
             Cancel();
@@ -531,13 +558,15 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
         {
             await _operation.ConfigureAwait(false);
         }
-        catch (OperationCanceledException)
-        {
-        }
         finally
         {
             _operationCancellation.Dispose();
             DisposeCurrent();
+        }
+
+        if (_error is not null and not OperationCanceledException)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(_error).Throw();
         }
     }
 
@@ -549,7 +578,7 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
 
     private async ValueTask<bool> PumpAsync(CancellationToken shutdownToken)
     {
-        List<MsSqlInfo> errors = [];
+        List<MsSqlInfo>? errors = null;
         var final = false;
         var drainingError = false;
         var attention =
@@ -568,18 +597,14 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
             attention.Cancel(cancelToken);
         }
 
-        using var shutdownRegistration = shutdownToken.CanBeCanceled
-          ? shutdownToken.Register(
-            static state =>
-            {
-                var (reader, activeAttention) = ((MsSqlRowReader, MsSqlConnection.AttentionState))state!;
-                if (reader._connection.Scheduler.IsStopped || reader._connection.IsDisposed)
-                {
-                    activeAttention.AbortRead();
-                }
-            },
-            (this, attention))
+        var shutdownRegistration = shutdownToken.CanBeCanceled
+          ? shutdownToken.Register(MsSqlConnection.s_onSchedulerShutdown, _connection)
           : default;
+
+        var tokens = _tokens ??= new TdsStreamingTokenReader(
+          _connection.Reader,
+          attention.ReadCancellationToken);
+        tokens.Reset(attention.ReadCancellationToken);
 
         try
         {
@@ -589,6 +614,7 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
                 {
                     throw new OperationCanceledException(shutdownToken);
                 }
+
                 var messageType = await _connection.Reader.BeginMessageAsync(
                   attention.ReadCancellationToken).ConfigureAwait(false);
                 if (messageType != TdsMessageType.TabularResult)
@@ -597,9 +623,6 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
                       $"Expected SQL Server result, received TDS type 0x{messageType:X2}.");
                 }
 
-                TdsStreamingTokenReader tokens = new(
-                  _connection.Reader,
-                  attention.ReadCancellationToken);
                 while (tokens.HasRemaining)
                 {
                     var token = await tokens.ReadTokenTypeAsync().ConfigureAwait(false);
@@ -611,6 +634,7 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
                             _tdsColumns = shape.Columns;
                             if (!drainingError && !attention.IsCancellationRequested)
                             {
+                                _shape = shape;
                                 _columns = shape.SqlColumns;
                                 _ordinals = shape.Ordinals;
                                 _currentResultIndex = _resultCount;
@@ -636,7 +660,6 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
                             var attentionRequested = attention.IsCancellationRequested;
                             lock (_gate)
                             {
-                                // A pending NextResultAsync skips the rest of this result.
                                 if (!_stopped &&
                                     !drainingError &&
                                     !attentionRequested &&
@@ -687,15 +710,13 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
 
                             var hadCurrentResult = _hasCurrentResult;
                             var hasCountResult = (done.Status & TdsDoneStatus.Count) != 0;
-                            // Like SqlClient, count every DONE_COUNT except those reported for SELECT
-                            // statements, so OUTPUT clauses and multi-statement batches are classified
-                            // by the server rather than by the batch text.
                             if (_results is not null &&
                                 hasCountResult &&
                                 done.CurrentCommand != TdsSelectCommand)
                             {
                                 _results.AddRecordsAffected(done.RowCount);
                             }
+
                             var isTerminal = (done.Status & TdsDoneStatus.More) == 0;
                             var hasSyntheticResult = !hadCurrentResult &&
                                 (hasCountResult || (_resultCount == 0 && isTerminal));
@@ -710,18 +731,18 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
                             }
 
                             _tdsColumns = Array.Empty<TdsColumn>();
-                            // A failed statement must not surface as an empty result or complete a
-                            // started result without error: either would park the pump at the boundary
-                            // and defer the server error until NextResult or dispose.
                             var suppressingResults = drainingError || attention.IsCancellationRequested;
                             var publishSyntheticResult = _results is not null &&
                                 !suppressingResults &&
                                 hasSyntheticResult;
                             if (publishSyntheticResult)
                             {
-                                _columns = Array.Empty<SqlColumn>();
+                                _shape = null;
+                                _columns = [];
+                                _ordinals = null;
                                 ResultStarted();
                             }
+
                             if ((done.Status & TdsDoneStatus.Attention) != 0)
                             {
                                 attention.Acknowledge();
@@ -754,20 +775,27 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
 
                             break;
                         case TdsTokenType.ReturnValue:
-                            var returnValue =
-                              await tokens.ReadReturnValueAsync().ConfigureAwait(false);
                             if (_preparesHandle)
                             {
+                                var returnValue =
+                                  await tokens.ReadReturnValueAsync().ConfigureAwait(false);
                                 _statement!.CaptureReturnValue(returnValue);
                             }
+                            else
+                            {
+                                await tokens.SkipReturnValueAsync().ConfigureAwait(false);
+                            }
 
+                            break;
+                        case TdsTokenType.Error:
+                            (errors ??= []).Add(await tokens.ReadMessageAsync().ConfigureAwait(false));
                             break;
                         default:
                             await MsSqlConnection.ProcessAncillaryTokenAsync(
                               token,
                               tokens,
                               _connection,
-                              errors).ConfigureAwait(false);
+                              errors ??= []).ConfigureAwait(false);
                             break;
                     }
                 }
@@ -779,7 +807,7 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
                     continue;
                 }
 
-                if (errors.Count > 0)
+                if (errors is { Count: > 0 })
                 {
                     throw MsSqlConnection.CreateException(errors);
                 }
@@ -807,21 +835,21 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
         }
         finally
         {
+            shutdownRegistration.Dispose();
             lock (_gate)
             {
                 _attention = null;
             }
 
             _connection.EndAttention(attention);
-            attention.Dispose();
         }
     }
 
-    private async Task ObserveOperationAsync()
+    private async Task RunOperationAsync(ValueTask<bool> operation)
     {
         try
         {
-            await _operation.ConfigureAwait(false);
+            _ = await operation.ConfigureAwait(false);
         }
         catch (Exception exception)
         {
@@ -924,7 +952,19 @@ internal class MsSqlRowReader : ISqlRowReader, IValueTaskSource<bool>
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void EnsureCurrent()
+    {
+        if (_disposed == 0 && _error is null && _hasCurrent && _currentDelivered)
+        {
+            return;
+        }
+
+        EnsureCurrentSlow();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void EnsureCurrentSlow()
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         lock (_gate)
