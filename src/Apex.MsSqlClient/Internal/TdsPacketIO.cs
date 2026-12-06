@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 
 namespace Apex.MsSqlClient.Internal;
@@ -19,7 +20,7 @@ internal readonly record struct TdsMessage(byte Type, ReadOnlyMemory<byte> Paylo
 /// </remarks>
 internal sealed class TdsPacketReader
 {
-    internal const int DefaultReceiveBufferSize = 32 * 1024;
+    internal const int DefaultReceiveBufferSize = 64 * 1024;
     private const int HeaderLength = 8;
     private const int MaximumRetainedMessageBufferLength = 1024 * 1024;
     private const int Idle = 0;
@@ -27,6 +28,7 @@ internal sealed class TdsPacketReader
     private const int Released = 2;
 
     private readonly Stream _stream;
+    private readonly Socket? _socket;
     private readonly bool _buffered;
     private readonly byte[] _skipBuffer;
     private byte[] _buffer;
@@ -46,9 +48,10 @@ internal sealed class TdsPacketReader
         _skipBuffer = new byte[512];
     }
 
-    private TdsPacketReader(Stream stream, int receiveBufferSize)
+    private TdsPacketReader(Stream stream, Socket? socket, int receiveBufferSize)
     {
         _stream = stream;
+        _socket = socket;
         _buffered = true;
         _buffer = ArrayPool<byte>.Shared.Rent(receiveBufferSize);
         _skipBuffer = [];
@@ -59,6 +62,10 @@ internal sealed class TdsPacketReader
       _packetPayloadRemaining == 0 &&
       _packetEndsMessage;
 
+    internal byte[] ReceiveBuffer => _buffer;
+
+    internal int ReceiveBufferStart => _start;
+
     /// <summary>
     /// Creates a reader that receives into a pooled buffer and may read past the current message.
     /// Use it only once nothing else reads the stream (after PRELOGIN and the TLS switch), and call
@@ -66,10 +73,11 @@ internal sealed class TdsPacketReader
     /// </summary>
     internal static TdsPacketReader CreateBuffered(
         Stream stream,
-        int receiveBufferSize = DefaultReceiveBufferSize)
+        int receiveBufferSize = DefaultReceiveBufferSize,
+        Socket? socket = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(receiveBufferSize, 512);
-        return new TdsPacketReader(stream, receiveBufferSize);
+        return new TdsPacketReader(stream, socket, receiveBufferSize);
     }
 
     internal ValueTask<byte> BeginMessageAsync(CancellationToken cancellationToken)
@@ -177,6 +185,50 @@ internal sealed class TdsPacketReader
         return _buffer.AsSpan(_start, Math.Min(_end - _start, _packetPayloadRemaining));
     }
 
+    /// <summary>
+    /// Coalesces the current packet's buffered tail with the next TDS packet when that next
+    /// packet's header is already in <see cref="_buffer"/>, eliminating the 8-byte header between
+    /// them so a token or row split across packet boundaries can be parsed synchronously.
+    /// </summary>
+    internal bool TryCoalesceNextPacket()
+    {
+        if (!_buffered || !_messageActive || _packetEndsMessage)
+        {
+            return false;
+        }
+
+        var tail = _packetPayloadRemaining;
+        var headerOffset = _start + tail;
+        if (_end - headerOffset < HeaderLength)
+        {
+            return false;
+        }
+
+        var header = _buffer.AsSpan(headerOffset, HeaderLength);
+        int packetLength = BinaryPrimitives.ReadUInt16BigEndian(header[2..]);
+        if (packetLength < HeaderLength)
+        {
+            throw new InvalidDataException($"Invalid TDS packet length {packetLength}.");
+        }
+
+        if (header[0] != _messageType)
+        {
+            throw new InvalidDataException(
+              "A TDS message changed packet type before END_OF_MESSAGE.");
+        }
+
+        var endsMessage = (header[1] & 0x01) != 0;
+        if (tail > 0)
+        {
+            _buffer.AsSpan(_start, tail).CopyTo(_buffer.AsSpan(_start + HeaderLength));
+        }
+
+        _start += HeaderLength;
+        _packetPayloadRemaining = tail + (packetLength - HeaderLength);
+        _packetEndsMessage = endsMessage;
+        return true;
+    }
+
     /// <summary>Consumes bytes returned by <see cref="GetBufferedPayload"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void AdvancePayload(int count)
@@ -247,7 +299,51 @@ internal sealed class TdsPacketReader
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<byte> BeginMessageSlowAsync(CancellationToken cancellationToken)
     {
-        await FillAsync(HeaderLength, cancellationToken).ConfigureAwait(false);
+        ObjectDisposedException.ThrowIf(
+          Interlocked.CompareExchange(ref _state, Filling, Idle) != Idle,
+          this);
+
+        var released = false;
+        try
+        {
+            var buffer = _buffer;
+            var available = _end - _start;
+            if (available > 0 && _start > 0)
+            {
+                buffer.AsSpan(_start, available).CopyTo(buffer);
+            }
+
+            _start = 0;
+            _end = available;
+            while (_end < HeaderLength)
+            {
+                var target = _buffered
+                  ? buffer.AsMemory(_end)
+                  : buffer.AsMemory(_end, HeaderLength - _end);
+                var read = _socket is not null
+                  ? await _socket.ReceiveAsync(target, SocketFlags.None, cancellationToken)
+                    .ConfigureAwait(false)
+                  : await _stream.ReadAsync(target, cancellationToken)
+                    .ConfigureAwait(false);
+                if (read == 0)
+                {
+                    throw new EndOfStreamException(
+                      "SQL Server closed the connection in the middle of a TDS packet.");
+                }
+
+                _end += read;
+            }
+        }
+        finally
+        {
+            if (Interlocked.CompareExchange(ref _state, Idle, Filling) == Released)
+            {
+                ReturnBuffer();
+                released = true;
+            }
+        }
+
+        ObjectDisposedException.ThrowIf(released, this);
         _ = TryReadPacketHeader(expectedType: null);
         _messageActive = true;
         return _messageType;
@@ -371,6 +467,7 @@ internal sealed class TdsPacketReader
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private bool TryReadPacketHeader(byte? expectedType)
     {
         if (_end - _start < HeaderLength)
@@ -428,8 +525,11 @@ internal sealed class TdsPacketReader
                 var target = _buffered
                   ? buffer.AsMemory(_end)
                   : buffer.AsMemory(_end, minimumAvailable - _end);
-                var read = await _stream.ReadAsync(target, cancellationToken)
-                  .ConfigureAwait(false);
+                var read = _socket is not null
+                  ? await _socket.ReceiveAsync(target, SocketFlags.None, cancellationToken)
+                    .ConfigureAwait(false)
+                  : await _stream.ReadAsync(target, cancellationToken)
+                    .ConfigureAwait(false);
                 if (read == 0)
                 {
                     throw new EndOfStreamException(
@@ -481,14 +581,20 @@ internal sealed class TdsPacketReader
 internal sealed class TdsPacketWriter : IDisposable
 {
     private readonly Stream _stream;
-    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly Socket? _socket;
+    private readonly bool _skipFlush;
+    private readonly object _lockGate = new();
+    private Queue<WriteWaiter>? _waiters;
+    private int _lockState;
     private byte[] _packetBuffer = [];
     private int _packetSize;
     private bool _disposed;
 
-    internal TdsPacketWriter(Stream stream, int packetSize)
+    internal TdsPacketWriter(Stream stream, int packetSize, Socket? socket = null, bool skipFlush = false)
     {
         _stream = stream;
+        _socket = socket;
+        _skipFlush = skipFlush;
         PacketSize = packetSize;
     }
 
@@ -506,6 +612,111 @@ internal sealed class TdsPacketWriter : IDisposable
             if (_packetBuffer.Length != value)
             {
                 _packetBuffer = new byte[value];
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryAcquireWriteLock() =>
+      Interlocked.CompareExchange(ref _lockState, 1, 0) == 0;
+
+    private ValueTask AcquireWriteLockSlowAsync(CancellationToken cancellationToken)
+    {
+        WriteWaiter waiter;
+        lock (_lockGate)
+        {
+            if (Volatile.Read(ref _lockState) == 0)
+            {
+                Volatile.Write(ref _lockState, 1);
+                return ValueTask.CompletedTask;
+            }
+
+            Volatile.Write(ref _lockState, 2);
+            waiter = new WriteWaiter(cancellationToken);
+            (_waiters ??= new Queue<WriteWaiter>()).Enqueue(waiter);
+        }
+
+        return new ValueTask(waiter.Task);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ReleaseWriteLock()
+    {
+        if (Interlocked.CompareExchange(ref _lockState, 0, 1) == 1)
+        {
+            return;
+        }
+
+        ReleaseWriteLockSlow();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReleaseWriteLockSlow()
+    {
+        WriteWaiter? next = null;
+        lock (_lockGate)
+        {
+            if (_waiters is not null)
+            {
+                while (_waiters.TryDequeue(out var candidate))
+                {
+                    if (candidate.TryGrant())
+                    {
+                        next = candidate;
+                        break;
+                    }
+                }
+            }
+
+            if (next is null)
+            {
+                Volatile.Write(ref _lockState, 0);
+            }
+            else if (_waiters!.Count == 0)
+            {
+                Volatile.Write(ref _lockState, 1);
+            }
+        }
+
+        next?.Complete();
+    }
+
+    private sealed class WriteWaiter
+    {
+        private readonly TaskCompletionSource _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private CancellationTokenRegistration _registration;
+        private int _state; // 0 = pending, 1 = granted, 2 = cancelled
+
+        internal WriteWaiter(CancellationToken cancellationToken)
+        {
+            if (cancellationToken.CanBeCanceled)
+            {
+                _registration = cancellationToken.UnsafeRegister(
+                  static state => ((WriteWaiter)state!).Cancel(),
+                  this);
+            }
+        }
+
+        internal Task Task => _tcs.Task;
+
+        internal bool TryGrant()
+        {
+            if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
+            {
+                return false;
+            }
+
+            _registration.Dispose();
+            return true;
+        }
+
+        internal void Complete() => _tcs.TrySetResult();
+
+        private void Cancel()
+        {
+            if (Interlocked.CompareExchange(ref _state, 2, 0) == 0)
+            {
+                _tcs.TrySetCanceled();
             }
         }
     }
@@ -529,33 +740,94 @@ internal sealed class TdsPacketWriter : IDisposable
         span[6] = 1;
         span[7] = 0;
 
-        if (!_writeLock.Wait(0, cancellationToken))
+        if (!TryAcquireWriteLock())
         {
             return WriteSinglePacketDirectSlowAsync(frameWithReservedHeader, cancellationToken);
         }
 
         try
         {
+            if (_socket is not null)
+            {
+                var sendTask = _socket.SendAsync(frameWithReservedHeader, SocketFlags.None, cancellationToken);
+                if (!sendTask.IsCompletedSuccessfully)
+                {
+                    return AwaitSocketSendHoldingLockAsync(sendTask, frameWithReservedHeader, cancellationToken);
+                }
+
+                var sent = sendTask.Result;
+                if (sent < frameWithReservedHeader.Length)
+                {
+                    return SendSocketRemainingHoldingLockAsync(frameWithReservedHeader[sent..], cancellationToken);
+                }
+
+                ReleaseWriteLock();
+                return ValueTask.CompletedTask;
+            }
+
             var writeTask = _stream.WriteAsync(frameWithReservedHeader, cancellationToken);
             if (!writeTask.IsCompletedSuccessfully)
             {
                 return AwaitWriteAndFlushHoldingLockAsync(writeTask, cancellationToken);
             }
 
-            var flushTask = _stream.FlushAsync(cancellationToken);
-            if (!flushTask.IsCompletedSuccessfully)
+            if (!_skipFlush)
             {
-                return AwaitFlushHoldingLockAsync(flushTask);
+                var flushTask = _stream.FlushAsync(cancellationToken);
+                if (!flushTask.IsCompletedSuccessfully)
+                {
+                    return AwaitFlushHoldingLockAsync(flushTask);
+                }
             }
         }
         catch
         {
-            _writeLock.Release();
+            ReleaseWriteLock();
             throw;
         }
 
-        _writeLock.Release();
+        ReleaseWriteLock();
         return ValueTask.CompletedTask;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask AwaitSocketSendHoldingLockAsync(
+        ValueTask<int> sendTask,
+        ReadOnlyMemory<byte> frame,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var sent = await sendTask.ConfigureAwait(false);
+            while (sent < frame.Length)
+            {
+                frame = frame[sent..];
+                sent = await _socket!.SendAsync(frame, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            ReleaseWriteLock();
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask SendSocketRemainingHoldingLockAsync(
+        ReadOnlyMemory<byte> remaining,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!remaining.IsEmpty)
+            {
+                var sent = await _socket!.SendAsync(remaining, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+                remaining = remaining[sent..];
+            }
+        }
+        finally
+        {
+            ReleaseWriteLock();
+        }
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
@@ -563,19 +835,34 @@ internal sealed class TdsPacketWriter : IDisposable
         Memory<byte> frame,
         CancellationToken cancellationToken)
     {
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await AcquireWriteLockSlowAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _stream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
-            var flushTask = _stream.FlushAsync(cancellationToken);
-            if (!flushTask.IsCompletedSuccessfully)
+            if (_socket is not null)
             {
-                await flushTask.ConfigureAwait(false);
+                ReadOnlyMemory<byte> remaining = frame;
+                while (!remaining.IsEmpty)
+                {
+                    var sent = await _socket.SendAsync(remaining, SocketFlags.None, cancellationToken).ConfigureAwait(false);
+                    remaining = remaining[sent..];
+                }
+            }
+            else
+            {
+                await _stream.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
+                if (!_skipFlush)
+                {
+                    var flushTask = _stream.FlushAsync(cancellationToken);
+                    if (!flushTask.IsCompletedSuccessfully)
+                    {
+                        await flushTask.ConfigureAwait(false);
+                    }
+                }
             }
         }
         finally
         {
-            _writeLock.Release();
+            ReleaseWriteLock();
         }
     }
 
@@ -587,15 +874,18 @@ internal sealed class TdsPacketWriter : IDisposable
         try
         {
             await writeTask.ConfigureAwait(false);
-            var flushTask = _stream.FlushAsync(cancellationToken);
-            if (!flushTask.IsCompletedSuccessfully)
+            if (!_skipFlush)
             {
-                await flushTask.ConfigureAwait(false);
+                var flushTask = _stream.FlushAsync(cancellationToken);
+                if (!flushTask.IsCompletedSuccessfully)
+                {
+                    await flushTask.ConfigureAwait(false);
+                }
             }
         }
         finally
         {
-            _writeLock.Release();
+            ReleaseWriteLock();
         }
     }
 
@@ -608,7 +898,7 @@ internal sealed class TdsPacketWriter : IDisposable
         }
         finally
         {
-            _writeLock.Release();
+            ReleaseWriteLock();
         }
     }
 
@@ -619,9 +909,9 @@ internal sealed class TdsPacketWriter : IDisposable
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (!_writeLock.Wait(0, cancellationToken))
+        if (!TryAcquireWriteLock())
         {
-            await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await AcquireWriteLockSlowAsync(cancellationToken).ConfigureAwait(false);
         }
 
         try
@@ -632,11 +922,13 @@ internal sealed class TdsPacketWriter : IDisposable
               payload,
               _packetSize,
               cancellationToken,
-              _packetBuffer).ConfigureAwait(false);
+              _packetBuffer,
+              _socket,
+              _skipFlush).ConfigureAwait(false);
         }
         finally
         {
-            _writeLock.Release();
+            ReleaseWriteLock();
         }
     }
 
@@ -649,7 +941,9 @@ internal sealed class TdsPacketWriter : IDisposable
         ReadOnlyMemory<byte> payload,
         int packetSize,
         CancellationToken cancellationToken,
-        byte[]? reusablePacket = null)
+        byte[]? reusablePacket = null,
+        Socket? socket = null,
+        bool skipFlush = false)
     {
         var maximumPayload = packetSize - 8;
         var packet = reusablePacket is { Length: >= 512 } &&
@@ -671,16 +965,33 @@ internal sealed class TdsPacketWriter : IDisposable
                 payload.Span.Slice(position, count).CopyTo(packet.AsSpan(8));
             }
 
-            await stream.WriteAsync(packet.AsMemory(0, count + 8), cancellationToken)
-              .ConfigureAwait(false);
+            if (socket is not null)
+            {
+                ReadOnlyMemory<byte> chunk = packet.AsMemory(0, count + 8);
+                while (!chunk.IsEmpty)
+                {
+                    var sent = await socket.SendAsync(chunk, SocketFlags.None, cancellationToken)
+                      .ConfigureAwait(false);
+                    chunk = chunk[sent..];
+                }
+            }
+            else
+            {
+                await stream.WriteAsync(packet.AsMemory(0, count + 8), cancellationToken)
+                  .ConfigureAwait(false);
+            }
+
             position += count;
         }
         while (position < payload.Length);
 
-        var flushTask = stream.FlushAsync(cancellationToken);
-        if (!flushTask.IsCompletedSuccessfully)
+        if (!skipFlush && socket is null)
         {
-            await flushTask.ConfigureAwait(false);
+            var flushTask = stream.FlushAsync(cancellationToken);
+            if (!flushTask.IsCompletedSuccessfully)
+            {
+                await flushTask.ConfigureAwait(false);
+            }
         }
     }
 
@@ -692,6 +1003,5 @@ internal sealed class TdsPacketWriter : IDisposable
         }
 
         _disposed = true;
-        _writeLock.Dispose();
     }
 }

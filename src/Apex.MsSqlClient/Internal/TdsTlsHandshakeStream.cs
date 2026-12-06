@@ -7,7 +7,7 @@ internal sealed class TdsTlsHandshakeStream : Stream
     private readonly Stream _inner;
     private readonly int _packetSize;
     private readonly byte[] _header = new byte[8];
-    private readonly byte[] _writePacket;
+    private byte[] _writePacket;
     private byte[] _readPayload = [];
     private int _readLength;
     private int _readPosition;
@@ -20,7 +20,11 @@ internal sealed class TdsTlsHandshakeStream : Stream
         _writePacket = new byte[packetSize];
     }
 
-    internal void SwitchToRaw() => _raw = true;
+    internal void SwitchToRaw()
+    {
+        _raw = true;
+        _writePacket = [];
+    }
 
     public override bool CanRead => _inner.CanRead;
 
@@ -69,9 +73,21 @@ internal sealed class TdsTlsHandshakeStream : Stream
         return copied;
     }
 
-    public override async ValueTask<int> ReadAsync(
+    public override ValueTask<int> ReadAsync(
         Memory<byte> buffer,
         CancellationToken cancellationToken = default)
+    {
+        if (_raw && _readLength == 0)
+        {
+            return buffer.IsEmpty ? new ValueTask<int>(0) : _inner.ReadAsync(buffer, cancellationToken);
+        }
+
+        return ReadSlowAsync(buffer, cancellationToken);
+    }
+
+    private async ValueTask<int> ReadSlowAsync(
+        Memory<byte> buffer,
+        CancellationToken cancellationToken)
     {
         if (buffer.IsEmpty)
         {
@@ -110,23 +126,22 @@ internal sealed class TdsTlsHandshakeStream : Stream
         WriteFramed(buffer);
     }
 
-    public override async ValueTask WriteAsync(
+    public override ValueTask WriteAsync(
         ReadOnlyMemory<byte> buffer,
         CancellationToken cancellationToken = default)
     {
         if (_raw)
         {
-            await _inner.WriteAsync(buffer, cancellationToken).ConfigureAwait(false);
-            return;
+            return _inner.WriteAsync(buffer, cancellationToken);
         }
 
-        await TdsPacketWriter.WriteMessageCoreAsync(
+        return TdsPacketWriter.WriteMessageCoreAsync(
           _inner,
           TdsMessageType.PreLogin,
           buffer,
           _packetSize,
           cancellationToken,
-          _writePacket).ConfigureAwait(false);
+          _writePacket);
     }
 
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();

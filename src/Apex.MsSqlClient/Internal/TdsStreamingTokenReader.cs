@@ -66,6 +66,18 @@ internal sealed class TdsStreamingTokenReader
             return new ValueTask<TdsResultShape>(shape);
         }
 
+        while (_reader.TryCoalesceNextPacket())
+        {
+            buffered = _reader.GetBufferedPayload();
+            length = TdsTypeCodec.MeasureColumns(buffered);
+            if (length >= 0)
+            {
+                var shape = GetShape(cache, buffered[..length]);
+                _reader.AdvancePayload(length);
+                return new ValueTask<TdsResultShape>(shape);
+            }
+        }
+
         return ReadColumnMetadataSlowAsync(cache);
     }
 
@@ -135,19 +147,146 @@ internal sealed class TdsStreamingTokenReader
         }
 
         var token = buffered[0];
-        if (token is not (TdsTokenType.Row or TdsTokenType.NbcRow) ||
-            !TdsRowCodec.TryReadRow(
-              buffered[1..],
-              columns,
-              nullCompressed: token == TdsTokenType.NbcRow,
-              row,
-              out var consumed))
+        if (token is not (TdsTokenType.Row or TdsTokenType.NbcRow))
         {
             return false;
         }
 
-        reader.AdvancePayload(1 + consumed);
-        return true;
+        var nullCompressed = token == TdsTokenType.NbcRow;
+        if (TdsRowCodec.TryReadRow(
+              buffered[1..],
+              columns,
+              nullCompressed,
+              row,
+              out var consumed))
+        {
+            reader.AdvancePayload(1 + consumed);
+            return true;
+        }
+
+        while (reader.TryCoalesceNextPacket())
+        {
+            buffered = reader.GetBufferedPayload();
+            if (TdsRowCodec.TryReadRow(
+                  buffered[1..],
+                  columns,
+                  nullCompressed,
+                  row,
+                  out consumed))
+            {
+                reader.AdvancePayload(1 + consumed);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    internal bool TryReadBufferedRowToSpan(
+        ReadOnlySpan<TdsColumn> columns,
+        Span<byte> destination,
+        out int written)
+    {
+        written = 0;
+        var reader = _reader;
+        var buffered = reader.GetBufferedPayload();
+        if (buffered.IsEmpty)
+        {
+            return false;
+        }
+
+        var token = buffered[0];
+        if (token is not (TdsTokenType.Row or TdsTokenType.NbcRow))
+        {
+            return false;
+        }
+
+        var nullCompressed = token == TdsTokenType.NbcRow;
+        if (TdsRowCodec.TryReadRowToSpan(
+              buffered[1..],
+              columns,
+              nullCompressed,
+              destination,
+              out var consumed,
+              out written))
+        {
+            reader.AdvancePayload(1 + consumed);
+            return true;
+        }
+
+        while (reader.TryCoalesceNextPacket())
+        {
+            buffered = reader.GetBufferedPayload();
+            if (TdsRowCodec.TryReadRowToSpan(
+                  buffered[1..],
+                  columns,
+                  nullCompressed,
+                  destination,
+                  out consumed,
+                  out written))
+            {
+                reader.AdvancePayload(1 + consumed);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Scans the next buffered ROW or NBCROW token directly in the packet reader's receive buffer
+    /// without copying any field bytes.
+    /// </summary>
+    internal static bool TryScanBufferedRow(
+        TdsPacketReader reader,
+        ReadOnlySpan<TdsColumn> columns,
+        int[] fieldOffsets,
+        int[] fieldLengths)
+    {
+        var buffered = reader.GetBufferedPayload();
+        if (buffered.IsEmpty)
+        {
+            return false;
+        }
+
+        var token = buffered[0];
+        if (token is not (TdsTokenType.Row or TdsTokenType.NbcRow))
+        {
+            return false;
+        }
+
+        var nullCompressed = token == TdsTokenType.NbcRow;
+        if (TdsRowCodec.TryScanRow(
+              buffered[1..],
+              reader.ReceiveBufferStart + 1,
+              columns,
+              nullCompressed,
+              fieldOffsets,
+              fieldLengths,
+              out var consumed))
+        {
+            reader.AdvancePayload(1 + consumed);
+            return true;
+        }
+
+        while (reader.TryCoalesceNextPacket())
+        {
+            buffered = reader.GetBufferedPayload();
+            if (TdsRowCodec.TryScanRow(
+                  buffered[1..],
+                  reader.ReceiveBufferStart + 1,
+                  columns,
+                  nullCompressed,
+                  fieldOffsets,
+                  fieldLengths,
+                  out consumed))
+            {
+                reader.AdvancePayload(1 + consumed);
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static ReadOnlySpan<TdsColumn> AsSpan(IReadOnlyList<TdsColumn> columns) =>

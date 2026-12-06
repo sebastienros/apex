@@ -12,9 +12,9 @@ public sealed class MsSqlConnectOptionsTests
         Assert.AreEqual(1433, options.Port);
         Assert.AreEqual("sa", options.Username);
         Assert.AreEqual(MsSqlEncryptionMode.Require, options.EncryptionMode);
-        Assert.AreEqual(4096, options.PacketSize);
+        Assert.AreEqual(8000, options.PacketSize);
         Assert.AreEqual(1024, options.StringCacheCapacity);
-        Assert.AreEqual(128, options.StringCacheMaximumByteLength);
+        Assert.AreEqual(256, options.StringCacheMaximumByteLength);
     }
 
     [TestMethod]
