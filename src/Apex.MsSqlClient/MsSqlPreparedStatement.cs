@@ -48,18 +48,18 @@ internal sealed class MsSqlPreparedStatement : ISqlPreparedStatement, ISqlResult
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(collector);
-        MsSqlRowReader reader;
         lock (_gate)
         {
             ThrowIfDisposed();
             _hasExecution = true;
-            reader = new MsSqlRowReader(
-                _connection,
-                this,
-                parameters,
-                cancellationToken);
         }
 
+        var reader = await _connection.StartPreparedReaderAsync(
+            this,
+            parameters,
+            preserveResultBoundaries: false,
+            parameterNames: null,
+            cancellationToken).ConfigureAwait(false);
         await using (reader.ConfigureAwait(false))
         {
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -86,31 +86,23 @@ internal sealed class MsSqlPreparedStatement : ISqlPreparedStatement, ISqlResult
         }
     }
 
-    public async ValueTask<IReadOnlyList<SqlCommandResult>> ExecuteBatchAsync(
+    public ValueTask<IReadOnlyList<SqlCommandResult>> ExecuteBatchAsync(
         IReadOnlyList<SqlParameters> batch,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(batch);
         if (batch.Count == 0)
         {
-            return [];
+            return ValueTask.FromResult<IReadOnlyList<SqlCommandResult>>([]);
         }
 
-        Task<SqlCommandResult>[] pending = new Task<SqlCommandResult>[batch.Count];
         lock (_gate)
         {
             ThrowIfDisposed();
-            for (var i = 0; i < batch.Count; i++)
-            {
-                _hasExecution = true;
-                pending[i] = _connection.ExecutePreparedNonQueryAsync(
-                  this,
-                  batch[i],
-                  cancellationToken).AsTask();
-            }
+            _hasExecution = true;
         }
 
-        return await Task.WhenAll(pending).ConfigureAwait(false);
+        return _connection.ExecutePreparedBatchAsync(this, batch, cancellationToken);
     }
 
     public async ValueTask<ISqlCursor> OpenCursorAsync(
@@ -131,9 +123,14 @@ internal sealed class MsSqlPreparedStatement : ISqlPreparedStatement, ISqlResult
         {
             ThrowIfDisposed();
             _hasExecution = true;
-            return ValueTask.FromResult<ISqlRowReader>(
-              new MsSqlRowReader(_connection, this, parameters, cancellationToken));
         }
+
+        return _connection.StartPreparedReaderAsInterfaceAsync(
+            this,
+            in parameters,
+            preserveResultBoundaries: false,
+            parameterNames: null,
+            cancellationToken);
     }
 
     internal ValueTask<ISqlRowReader> ExecuteResultReaderAsync(
@@ -150,14 +147,14 @@ internal sealed class MsSqlPreparedStatement : ISqlPreparedStatement, ISqlResult
         {
             ThrowIfDisposed();
             _hasExecution = true;
-            return ValueTask.FromResult<ISqlRowReader>(
-              new MsSqlResultReader(
-                _connection,
-                this,
-                parameters,
-                cancellationToken,
-                parameterNames));
         }
+
+        return _connection.StartPreparedReaderAsInterfaceAsync(
+            this,
+            in parameters,
+            preserveResultBoundaries: true,
+            parameterNames,
+            cancellationToken);
     }
 
     ValueTask<ISqlRowReader> ISqlResultPreparedStatement.ExecuteResultReaderAsync(
@@ -171,15 +168,21 @@ internal sealed class MsSqlPreparedStatement : ISqlPreparedStatement, ISqlResult
         CancellationToken cancellationToken = default)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(fetchSize);
-        MsSqlRowReader reader;
         lock (_gate)
         {
             ThrowIfDisposed();
             _hasExecution = true;
-            reader = new MsSqlRowReader(_connection, this, parameters, cancellationToken);
         }
 
-        return _connection.StreamRowsAsync(reader, fetchSize, cancellationToken);
+        return _connection.StreamRowsCoreAsync(
+            _connection.StartPreparedReaderAsync(
+                this,
+                parameters,
+                preserveResultBoundaries: false,
+                parameterNames: null,
+                cancellationToken),
+            fetchSize,
+            cancellationToken);
     }
 
     public ValueTask DisposeAsync()

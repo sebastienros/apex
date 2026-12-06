@@ -35,11 +35,11 @@ public sealed record MsSqlConnectOptions : SqlConnectOptions
 
     public string? WorkstationId { get; init; }
 
-    public int PacketSize { get; init; } = 4096;
+    public int PacketSize { get; init; } = 8000;
 
     public int StringCacheCapacity { get; init; } = 1024;
 
-    public int StringCacheMaximumByteLength { get; init; } = 128;
+    public int StringCacheMaximumByteLength { get; init; } = 256;
 
     public static MsSqlConnectOptions Parse(string connectionString)
     {

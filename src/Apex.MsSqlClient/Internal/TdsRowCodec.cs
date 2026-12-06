@@ -75,6 +75,340 @@ internal static class TdsRowCodec
         return true;
     }
 
+    /// <summary>
+    /// Scans a ROW or NBCROW token directly in <paramref name="source"/> without copying any field
+    /// bytes, recording each field's offset (relative to <paramref name="baseOffset"/>) and byte
+    /// length (-1 for NULL) in caller-owned arrays. Returns <see langword="false"/> if the row is
+    /// incomplete or contains a multi-chunk PLP value that requires reassembly.
+    /// </summary>
+    internal static bool TryScanRow(
+        ReadOnlySpan<byte> source,
+        int baseOffset,
+        ReadOnlySpan<TdsColumn> columns,
+        bool nullCompressed,
+        int[] fieldOffsets,
+        int[] fieldLengths,
+        out int consumed)
+    {
+        consumed = 0;
+        var count = columns.Length;
+        var position = 0;
+        ReadOnlySpan<byte> nullBitmap = default;
+        if (nullCompressed)
+        {
+            var bitmapLength = (count + 7) >> 3;
+            if (source.Length < bitmapLength)
+            {
+                return false;
+            }
+
+            nullBitmap = source[..bitmapLength];
+            position = bitmapLength;
+        }
+
+        for (var i = 0; i < count; i++)
+        {
+            if (nullCompressed && (nullBitmap[i >> 3] & (1 << (i & 7))) != 0)
+            {
+                fieldOffsets[i] = 0;
+                fieldLengths[i] = -1;
+                continue;
+            }
+
+            var layout = columns[i].Layout;
+            int length;
+            switch (layout.Kind)
+            {
+                case TdsFieldKind.Fixed:
+                    length = layout.FixedLength;
+                    break;
+                case TdsFieldKind.ByteLength:
+                    if (position >= source.Length)
+                    {
+                        return false;
+                    }
+
+                    length = source[position++];
+                    if (length == 0)
+                    {
+                        fieldOffsets[i] = 0;
+                        fieldLengths[i] = -1;
+                        continue;
+                    }
+
+                    break;
+                case TdsFieldKind.UShortLength:
+                    if (source.Length - position < sizeof(ushort))
+                    {
+                        return false;
+                    }
+
+                    length = BinaryPrimitives.ReadUInt16LittleEndian(source[position..]);
+                    position += sizeof(ushort);
+                    if (length == ushort.MaxValue)
+                    {
+                        fieldOffsets[i] = 0;
+                        fieldLengths[i] = -1;
+                        continue;
+                    }
+
+                    break;
+                case TdsFieldKind.Plp:
+                    if (!TryScanPlpField(source, baseOffset, ref position, out fieldOffsets[i], out fieldLengths[i]))
+                    {
+                        return false;
+                    }
+
+                    continue;
+                case TdsFieldKind.TextPointer:
+                    if (!TryReadTextPointerLength(source, ref position, out length))
+                    {
+                        return false;
+                    }
+
+                    if (length < 0)
+                    {
+                        fieldOffsets[i] = 0;
+                        fieldLengths[i] = -1;
+                        continue;
+                    }
+
+                    break;
+                case TdsFieldKind.Null:
+                    fieldOffsets[i] = 0;
+                    fieldLengths[i] = -1;
+                    continue;
+                default:
+                    throw layout.Unsupported();
+            }
+
+            if (length > source.Length - position)
+            {
+                return false;
+            }
+
+            fieldOffsets[i] = baseOffset + position;
+            fieldLengths[i] = length;
+            position += length;
+        }
+
+        consumed = position;
+        return true;
+    }
+
+    private static bool TryScanPlpField(
+        ReadOnlySpan<byte> source,
+        int baseOffset,
+        ref int position,
+        out int offset,
+        out int length)
+    {
+        offset = 0;
+        length = -1;
+        if (source.Length - position < sizeof(ulong))
+        {
+            return false;
+        }
+
+        var totalLength = BinaryPrimitives.ReadUInt64LittleEndian(source[position..]);
+        position += sizeof(ulong);
+        if (totalLength == ulong.MaxValue)
+        {
+            return true;
+        }
+
+        if (source.Length - position < sizeof(uint))
+        {
+            return false;
+        }
+
+        var firstChunk = BinaryPrimitives.ReadUInt32LittleEndian(source[position..]);
+        position += sizeof(uint);
+        if (firstChunk == 0)
+        {
+            if (!PlpLengthMatches(totalLength, 0))
+            {
+                return false;
+            }
+
+            offset = baseOffset + position;
+            length = 0;
+            return true;
+        }
+
+        if (firstChunk > (uint)(source.Length - position))
+        {
+            return false;
+        }
+
+        var chunkStart = position;
+        position += (int)firstChunk;
+        if (source.Length - position < sizeof(uint))
+        {
+            return false;
+        }
+
+        var nextChunk = BinaryPrimitives.ReadUInt32LittleEndian(source[position..]);
+        if (nextChunk != 0)
+        {
+            // Multi-chunk PLP requires contiguous reassembly into TdsRowBuffer.
+            return false;
+        }
+
+        position += sizeof(uint);
+        if (!PlpLengthMatches(totalLength, (int)firstChunk))
+        {
+            return false;
+        }
+
+        offset = baseOffset + chunkStart;
+        length = (int)firstChunk;
+        return true;
+    }
+
+    /// <summary>
+    /// Decodes a ROW or NBCROW token directly into <paramref name="destination"/> (typically a
+    /// <see cref="Apex.SqlClient.Internal.SqlRowPageCollectionBuilder"/> scratch page), skipping
+    /// the intermediate <see cref="TdsRowBuffer"/> copy. Returns <see langword="false"/> if the
+    /// row does not fit in <paramref name="source"/> or <paramref name="destination"/>.
+    /// </summary>
+    internal static bool TryReadRowToSpan(
+        ReadOnlySpan<byte> source,
+        ReadOnlySpan<TdsColumn> columns,
+        bool nullCompressed,
+        Span<byte> destination,
+        out int consumed,
+        out int written)
+    {
+        consumed = 0;
+        written = 0;
+        var count = columns.Length;
+        var headerLength = sizeof(ushort) + (count << 2);
+        if (destination.Length < headerLength)
+        {
+            return false;
+        }
+
+        var position = 0;
+        ReadOnlySpan<byte> nullBitmap = default;
+        if (nullCompressed)
+        {
+            var bitmapLength = (count + 7) >> 3;
+            if (source.Length < bitmapLength)
+            {
+                return false;
+            }
+
+            nullBitmap = source[..bitmapLength];
+            position = bitmapLength;
+        }
+
+        BinaryPrimitives.WriteUInt16LittleEndian(destination, (ushort)count);
+        var writePos = headerLength;
+        var dirOffset = sizeof(ushort);
+
+        for (var i = 0; i < count; i++)
+        {
+            if (nullCompressed && (nullBitmap[i >> 3] & (1 << (i & 7))) != 0)
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(
+                    destination[dirOffset..],
+                    (writePos - headerLength) | TdsRowBuffer.NullDirectoryFlag);
+                dirOffset += sizeof(int);
+                continue;
+            }
+
+            var layout = columns[i].Layout;
+            int length;
+            switch (layout.Kind)
+            {
+                case TdsFieldKind.Fixed:
+                    length = layout.FixedLength;
+                    break;
+                case TdsFieldKind.ByteLength:
+                    if (position >= source.Length)
+                    {
+                        return false;
+                    }
+
+                    length = source[position++];
+                    if (length == 0)
+                    {
+                        BinaryPrimitives.WriteInt32LittleEndian(
+                            destination[dirOffset..],
+                            (writePos - headerLength) | TdsRowBuffer.NullDirectoryFlag);
+                        dirOffset += sizeof(int);
+                        continue;
+                    }
+
+                    break;
+                case TdsFieldKind.UShortLength:
+                    if (source.Length - position < sizeof(ushort))
+                    {
+                        return false;
+                    }
+
+                    length = BinaryPrimitives.ReadUInt16LittleEndian(source[position..]);
+                    position += sizeof(ushort);
+                    if (length == ushort.MaxValue)
+                    {
+                        BinaryPrimitives.WriteInt32LittleEndian(
+                            destination[dirOffset..],
+                            (writePos - headerLength) | TdsRowBuffer.NullDirectoryFlag);
+                        dirOffset += sizeof(int);
+                        continue;
+                    }
+
+                    break;
+                case TdsFieldKind.Plp:
+                    return false;
+                case TdsFieldKind.TextPointer:
+                    if (!TryReadTextPointerLength(source, ref position, out length))
+                    {
+                        return false;
+                    }
+
+                    if (length < 0)
+                    {
+                        BinaryPrimitives.WriteInt32LittleEndian(
+                            destination[dirOffset..],
+                            (writePos - headerLength) | TdsRowBuffer.NullDirectoryFlag);
+                        dirOffset += sizeof(int);
+                        continue;
+                    }
+
+                    break;
+                case TdsFieldKind.Null:
+                    BinaryPrimitives.WriteInt32LittleEndian(
+                        destination[dirOffset..],
+                        (writePos - headerLength) | TdsRowBuffer.NullDirectoryFlag);
+                    dirOffset += sizeof(int);
+                    continue;
+                default:
+                    throw layout.Unsupported();
+            }
+
+            if (length > source.Length - position || length > destination.Length - writePos)
+            {
+                return false;
+            }
+
+            if (length > 0)
+            {
+                source.Slice(position, length).CopyTo(destination[writePos..]);
+                position += length;
+                writePos += length;
+            }
+
+            BinaryPrimitives.WriteInt32LittleEndian(destination[dirOffset..], writePos - headerLength);
+            dirOffset += sizeof(int);
+        }
+
+        consumed = position;
+        written = writePos;
+        return true;
+    }
+
     internal static void ReadValue(
         ref TdsPayloadReader reader,
         TdsTypeInfo typeInfo,

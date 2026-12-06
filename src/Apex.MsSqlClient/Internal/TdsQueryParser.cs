@@ -91,9 +91,25 @@ internal sealed class TdsQueryParser
         {
             if (_currentShape is not null)
             {
-                while (tokens.TryReadBufferedRow(_columns, _row))
+                var columns = _columns;
+                var minHeader = sizeof(ushort) + (columns.Length << 2);
+                while (true)
                 {
-                    _rowBuilder.Add(_row.WrittenSpan);
+                    var scratch = _rowBuilder.GetScratchSpan(minHeader);
+                    if (!scratch.IsEmpty &&
+                        tokens.TryReadBufferedRowToSpan(columns, scratch, out var written))
+                    {
+                        _rowBuilder.AdvanceScratch(written);
+                        continue;
+                    }
+
+                    if (tokens.TryReadBufferedRow(columns, _row))
+                    {
+                        _rowBuilder.Add(_row.WrittenSpan);
+                        continue;
+                    }
+
+                    break;
                 }
 
                 if (!tokens.HasRemaining)

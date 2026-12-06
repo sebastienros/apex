@@ -804,6 +804,129 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
 
     internal void DisableCache() => _strings.Disable();
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool DecodeBooleanField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        byte type = checked((byte)column.TypeId);
+        EnsureType(column, type is TdsDataType.Bit or TdsDataType.BitN, typeof(bool));
+        if (isNull) ThrowNull(ordinal);
+        EnsureExact(value, 1);
+        return value[0] != 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static short DecodeInt16Field(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        byte type = checked((byte)column.TypeId);
+        EnsureType(column, type == TdsDataType.Int2 || type == TdsDataType.IntN && column.TypeSize == 2, typeof(short));
+        if (isNull) ThrowNull(ordinal);
+        return ReadInt16(value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int DecodeInt32Field(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        byte type = checked((byte)column.TypeId);
+        EnsureType(column, type == TdsDataType.Int4 || type == TdsDataType.IntN && column.TypeSize == 4, typeof(int));
+        if (isNull) ThrowNull(ordinal);
+        return ReadInt32(value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static long DecodeInt64Field(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        byte type = checked((byte)column.TypeId);
+        EnsureType(column, type == TdsDataType.Int8 || type == TdsDataType.IntN && column.TypeSize == 8, typeof(long));
+        if (isNull) ThrowNull(ordinal);
+        return ReadInt64(value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static float DecodeFloatField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        byte type = checked((byte)column.TypeId);
+        EnsureType(column, type == TdsDataType.Float4 || type == TdsDataType.FloatN && column.TypeSize == 4, typeof(float));
+        if (isNull) ThrowNull(ordinal);
+        return ReadSingle(value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static double DecodeDoubleField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        byte type = checked((byte)column.TypeId);
+        EnsureType(column, type == TdsDataType.Float8 || type == TdsDataType.FloatN && column.TypeSize == 8, typeof(double));
+        if (isNull) ThrowNull(ordinal);
+        return ReadDouble(value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static decimal DecodeDecimalField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        EnsureDecimalType(column, typeof(decimal));
+        if (isNull) ThrowNull(ordinal);
+        return DecodeDecimalValue(value, checked((byte)column.TypeId), (byte)column.TypeModifier);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal string? DecodeStringField(ReadOnlySpan<byte> value, bool isNull, SqlColumn column)
+    {
+        byte type = checked((byte)column.TypeId);
+        EnsureType(column, IsStringType(type), typeof(string));
+        return isNull ? null : DecodeStringValue(value, column);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static byte[]? DecodeBytesField(ReadOnlySpan<byte> value, bool isNull, SqlColumn column)
+    {
+        byte type = checked((byte)column.TypeId);
+        EnsureType(column, IsBinaryType(type), typeof(byte[]));
+        return isNull ? null : value.ToArray();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Guid DecodeGuidField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        EnsureType(column, column.TypeId == TdsDataType.Guid, typeof(Guid));
+        if (isNull) ThrowNull(ordinal);
+        return new Guid(value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static DateOnly DecodeDateOnlyField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        EnsureType(column, column.TypeId == TdsDataType.Date, typeof(DateOnly));
+        if (isNull) ThrowNull(ordinal);
+        return DecodeDate(value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static TimeOnly DecodeTimeOnlyField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        EnsureType(column, column.TypeId == TdsDataType.Time, typeof(TimeOnly));
+        if (isNull) ThrowNull(ordinal);
+        return DecodeTime(value, (byte)column.TypeModifier);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static DateTime DecodeDateTimeField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        EnsureDateTimeType(column, typeof(DateTime));
+        if (isNull) ThrowNull(ordinal);
+        return DecodeDateTimeValue(value, checked((byte)column.TypeId), (byte)column.TypeModifier);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static DateTimeOffset DecodeDateTimeOffsetField(ReadOnlySpan<byte> value, bool isNull, int ordinal, SqlColumn column)
+    {
+        EnsureType(column, column.TypeId == TdsDataType.DateTimeOffset, typeof(DateTimeOffset));
+        if (isNull) ThrowNull(ordinal);
+        return DecodeDateTimeOffsetValue(value, (byte)column.TypeModifier);
+    }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void ThrowNull(int ordinal) =>
+        throw new InvalidCastException($"Column {ordinal} contains NULL.");
+
     private static decimal DecodeDecimalValue(
         ReadOnlySpan<byte> value,
         byte type,
