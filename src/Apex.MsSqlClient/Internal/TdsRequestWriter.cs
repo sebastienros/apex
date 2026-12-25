@@ -245,7 +245,7 @@ internal static class TdsRequestWriter
             if (value.Kind == SqlValueKind.Decimal)
             {
                 if (!remaining.StartsWith(DecimalDefinitionPrefix, StringComparison.Ordinal) ||
-                    !GetDecimalScale(value.GetRequired<decimal>()).TryFormat(
+                    !GetDecimalScale(value.AsDecimal).TryFormat(
                       digits,
                       out var written,
                       provider: CultureInfo.InvariantCulture) ||
@@ -392,7 +392,7 @@ internal static class TdsRequestWriter
               ? parameterNames[i].Length + 1
               : 3 + CountDigits(i + 1);
             length = checked(length + nameAndSpace + (value.Kind == SqlValueKind.Decimal
-              ? DecimalDefinitionPrefix.Length + CountDigits(GetDecimalScale(value.GetRequired<decimal>())) + 1
+              ? DecimalDefinitionPrefix.Length + CountDigits(GetDecimalScale(value.AsDecimal)) + 1
               : GetDefinition(value).Length));
         }
 
@@ -436,7 +436,7 @@ internal static class TdsRequestWriter
             {
                 DecimalDefinitionPrefix.CopyTo(destination[position..]);
                 position += DecimalDefinitionPrefix.Length;
-                _ = GetDecimalScale(value.GetRequired<decimal>()).TryFormat(
+                _ = GetDecimalScale(value.AsDecimal).TryFormat(
                   destination[position..],
                   out var written,
                   provider: CultureInfo.InvariantCulture);
@@ -481,15 +481,15 @@ internal static class TdsRequestWriter
           // UTF-16 strings always encode to two bytes per char (lone surrogates become U+FFFD),
           // so the length decides the 8000-byte nvarchar(4000) limit without counting bytes.
           SqlValueKind.String =>
-          value.GetRequired<string>().Length > 4000
+          value.AsString.Length > 4000
             ? "nvarchar(max)"
             : "nvarchar(4000)",
           SqlValueKind.Bytes =>
-          value.GetRequired<byte[]>().Length > 8000
+          value.AsBytes.Length > 8000
             ? "varbinary(max)"
             : "varbinary(8000)",
           SqlValueKind.ReadOnlyMemory =>
-          value.GetRequired<ReadOnlyMemory<byte>>().Length > 8000
+          value.AsReadOnlyMemory.Length > 8000
             ? "varbinary(max)"
             : "varbinary(8000)",
           SqlValueKind.Guid => "uniqueidentifier",
@@ -498,19 +498,23 @@ internal static class TdsRequestWriter
           SqlValueKind.DateTime => "datetime2(7)",
           SqlValueKind.DateTimeOffset => "datetimeoffset(7)",
           SqlValueKind.JsonDocument or SqlValueKind.JsonElement => "nvarchar(max)",
-          SqlValueKind.Object when value.ToObject() is byte => "tinyint",
-          SqlValueKind.Object when value.ToObject() is sbyte => "smallint",
-          SqlValueKind.Object when value.ToObject() is Half => "real",
-          SqlValueKind.Object when value.ToObject() is BigInteger => "numeric(38,0)",
-          SqlValueKind.Object when value.ToObject() is Int128 or UInt128 => "numeric(38,0)",
-          SqlValueKind.Object when value.ToObject() is TimeSpan => "time(7)",
-          SqlValueKind.Object when value.ToObject() is char or IPAddress => "nvarchar(4000)",
-          SqlValueKind.Object when value.ToObject() is char[] characters =>
-            characters.Length > 4000 ? "nvarchar(max)" : "nvarchar(4000)",
-          SqlValueKind.Object when value.ToObject() is BitArray bits =>
-            bits.Count > 4000 ? "nvarchar(max)" : "nvarchar(4000)",
-          SqlValueKind.Object when value.ToObject() is PhysicalAddress address =>
-            address.GetAddressBytes().Length > 8000 ? "varbinary(max)" : "varbinary(8000)",
+          SqlValueKind.Object => value.RawReference switch
+          {
+              byte => "tinyint",
+              sbyte => "smallint",
+              Half => "real",
+              BigInteger => "numeric(38,0)",
+              Int128 or UInt128 => "numeric(38,0)",
+              TimeSpan => "time(7)",
+              char or IPAddress => "nvarchar(4000)",
+              char[] characters =>
+                characters.Length > 4000 ? "nvarchar(max)" : "nvarchar(4000)",
+              BitArray bits =>
+                bits.Count > 4000 ? "nvarchar(max)" : "nvarchar(4000)",
+              PhysicalAddress address =>
+                address.GetAddressBytes().Length > 8000 ? "varbinary(max)" : "varbinary(8000)",
+              _ => throw UnsupportedParameter(value),
+          },
           _ => throw UnsupportedParameter(value),
       };
 
@@ -529,125 +533,141 @@ internal static class TdsRequestWriter
                 WriteHeader(payload, ordinal, TdsDataType.BitN, name: name);
                 payload.WriteByte(1);
                 payload.WriteByte(1);
-                payload.WriteByte(value.GetRequired<bool>() ? (byte)1 : (byte)0);
+                payload.WriteByte(value.AsBoolean ? (byte)1 : (byte)0);
                 break;
             case SqlValueKind.Int16:
                 WriteHeader(payload, ordinal, TdsDataType.IntN, name: name);
                 payload.WriteByte(2);
                 payload.WriteByte(2);
-                payload.WriteInt16LittleEndian(value.GetRequired<short>());
+                payload.WriteInt16LittleEndian(value.AsInt16);
                 break;
             case SqlValueKind.Int32:
                 WriteHeader(payload, ordinal, TdsDataType.IntN, name: name);
                 payload.WriteByte(4);
                 payload.WriteByte(4);
-                payload.WriteInt32LittleEndian(value.GetRequired<int>());
+                payload.WriteInt32LittleEndian(value.AsInt32);
                 break;
             case SqlValueKind.Int64:
                 WriteHeader(payload, ordinal, TdsDataType.IntN, name: name);
                 payload.WriteByte(8);
                 payload.WriteByte(8);
-                payload.WriteInt64LittleEndian(value.GetRequired<long>());
+                payload.WriteInt64LittleEndian(value.AsInt64);
                 break;
             case SqlValueKind.Single:
                 WriteFloatingPoint(
                   payload,
                   ordinal,
-                  BitConverter.SingleToInt32Bits(value.GetRequired<float>()),
+                  BitConverter.SingleToInt32Bits(value.AsSingle),
                   name);
                 break;
             case SqlValueKind.Double:
                 WriteFloatingPoint(
                   payload,
                   ordinal,
-                  BitConverter.DoubleToInt64Bits(value.GetRequired<double>()),
+                  BitConverter.DoubleToInt64Bits(value.AsDouble),
                   name);
                 break;
             case SqlValueKind.Decimal:
-                WriteDecimal(payload, ordinal, value.GetRequired<decimal>(), name);
+                WriteDecimal(payload, ordinal, value.AsDecimal, name);
                 break;
             case SqlValueKind.String:
-                WriteNVarCharParameter(payload, ordinal, value.GetRequired<string>(), name);
+                WriteNVarCharParameter(payload, ordinal, value.AsString, name);
                 break;
             case SqlValueKind.Bytes:
-                WriteVarBinaryParameter(payload, ordinal, value.GetRequired<byte[]>(), name);
+                WriteVarBinaryParameter(payload, ordinal, value.AsBytes, name);
                 break;
             case SqlValueKind.ReadOnlyMemory:
                 WriteVarBinaryParameter(
                   payload,
                   ordinal,
-                  value.GetRequired<ReadOnlyMemory<byte>>().Span,
+                  value.AsReadOnlyMemory.Span,
                   name);
                 break;
             case SqlValueKind.Guid:
-                WriteGuid(payload, ordinal, value.GetRequired<Guid>(), name);
+                WriteGuid(payload, ordinal, value.AsGuid, name);
                 break;
             case SqlValueKind.DateOnly:
-                WriteDate(payload, ordinal, value.GetRequired<DateOnly>(), name);
+                WriteDate(payload, ordinal, value.AsDateOnly, name);
                 break;
             case SqlValueKind.TimeOnly:
-                WriteTime(payload, ordinal, value.GetRequired<TimeOnly>(), name);
+                WriteTime(payload, ordinal, value.AsTimeOnly, name);
                 break;
             case SqlValueKind.DateTime:
-                WriteDateTime(payload, ordinal, value.GetRequired<DateTime>(), name);
+                WriteDateTime(payload, ordinal, value.AsDateTime, name);
                 break;
             case SqlValueKind.DateTimeOffset:
-                WriteDateTimeOffset(payload, ordinal, value.GetRequired<DateTimeOffset>(), name);
+                WriteDateTimeOffset(payload, ordinal, value.AsDateTimeOffset, name);
                 break;
-            case SqlValueKind.JsonDocument:
+            case SqlValueKind.JsonDocument when value.RawReference is JsonDocument document:
                 WriteNVarCharParameter(
                   payload,
                   ordinal,
-                  value.GetRequired<JsonDocument>().RootElement.GetRawText(),
+                  document.RootElement.GetRawText(),
                   name);
                 break;
-            case SqlValueKind.JsonElement:
+            case SqlValueKind.JsonElement when value.RawReference is JsonElement element:
                 WriteNVarCharParameter(
                   payload,
                   ordinal,
-                  value.GetRequired<JsonElement>().GetRawText(),
+                  element.GetRawText(),
                   name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is byte byteValue:
+            case SqlValueKind.Object:
+                WriteObjectParameter(payload, ordinal, value, name);
+                break;
+            default:
+                throw UnsupportedParameter(value);
+        }
+    }
+
+    private static void WriteObjectParameter(
+        IBufferWriter<byte> payload,
+        int ordinal,
+        SqlValue value,
+        string? name)
+    {
+        switch (value.RawReference)
+        {
+            case byte byteValue:
                 WriteHeader(payload, ordinal, TdsDataType.IntN, name: name);
                 payload.WriteByte(1);
                 payload.WriteByte(1);
                 payload.WriteByte(byteValue);
                 break;
-            case SqlValueKind.Object when value.ToObject() is sbyte signedByte:
+            case sbyte signedByte:
                 WriteHeader(payload, ordinal, TdsDataType.IntN, name: name);
                 payload.WriteByte(2);
                 payload.WriteByte(2);
                 payload.WriteInt16LittleEndian(signedByte);
                 break;
-            case SqlValueKind.Object when value.ToObject() is Half half:
+            case Half half:
                 WriteFloatingPoint(payload, ordinal, BitConverter.SingleToInt32Bits((float)half), name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is BigInteger integer:
+            case BigInteger integer:
                 WriteBigInteger(payload, ordinal, integer, name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is Int128 integer:
-                WriteBigInteger(payload, ordinal, BigInteger.CreateChecked(integer), name);
+            case Int128 integer:
+                WriteInt128(payload, ordinal, integer, name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is UInt128 integer:
-                WriteBigInteger(payload, ordinal, BigInteger.CreateChecked(integer), name);
+            case UInt128 integer:
+                WriteUInt128(payload, ordinal, integer, name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is TimeSpan duration:
+            case TimeSpan duration:
                 WriteTime(payload, ordinal, duration, name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is char character:
+            case char character:
                 WriteNVarCharParameter(payload, ordinal, character.ToString(), name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is char[] characters:
+            case char[] characters:
                 WriteNVarCharParameter(payload, ordinal, new string(characters), name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is IPAddress address:
+            case IPAddress address:
                 WriteNVarCharParameter(payload, ordinal, address.ToString(), name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is PhysicalAddress address:
+            case PhysicalAddress address:
                 WriteVarBinaryParameter(payload, ordinal, address.GetAddressBytes(), name);
                 break;
-            case SqlValueKind.Object when value.ToObject() is BitArray bits:
+            case BitArray bits:
                 WriteNVarCharParameter(payload, ordinal, FormatBits(bits), name);
                 break;
             default:
@@ -943,12 +963,59 @@ internal static class TdsRequestWriter
           out _,
           isUnsigned: true,
           isBigEndian: false);
+        WriteNumeric128(payload, ordinal, value.Sign < 0, magnitude, name);
+    }
+
+    private static void WriteInt128(
+        IBufferWriter<byte> payload,
+        int ordinal,
+        Int128 value,
+        string? name = null)
+    {
+        var negative = value < 0;
+        UInt128 abs = negative ? (UInt128)(-(value + 1)) + 1 : (UInt128)value;
+        WriteUInt128Magnitude(payload, ordinal, negative, abs, name);
+    }
+
+    private static void WriteUInt128(
+        IBufferWriter<byte> payload,
+        int ordinal,
+        UInt128 value,
+        string? name = null) =>
+      WriteUInt128Magnitude(payload, ordinal, negative: false, value, name);
+
+    private static void WriteUInt128Magnitude(
+        IBufferWriter<byte> payload,
+        int ordinal,
+        bool negative,
+        UInt128 abs,
+        string? name)
+    {
+        UInt128 maxMagnitude =
+          ((UInt128)10_000_000_000_000_000_000UL * 10_000_000_000_000_000_000UL) - 1;
+        if (abs > maxMagnitude)
+        {
+            throw new OverflowException("SQL Server numeric parameters support at most 38 digits.");
+        }
+
+        Span<byte> magnitude = stackalloc byte[16];
+        BinaryPrimitives.WriteUInt128LittleEndian(magnitude, abs);
+        WriteNumeric128(payload, ordinal, negative, magnitude, name);
+    }
+
+    private static void WriteNumeric128(
+        IBufferWriter<byte> payload,
+        int ordinal,
+        bool negative,
+        ReadOnlySpan<byte> magnitude,
+        string? name)
+    {
         WriteHeader(payload, ordinal, TdsDataType.DecimalN, name: name);
         payload.WriteByte(17);
         payload.WriteByte(38);
         payload.WriteByte(0);
         payload.WriteByte(17);
-        payload.WriteByte(value.Sign < 0 ? (byte)0 : (byte)1);
+        payload.WriteByte(negative ? (byte)0 : (byte)1);
         payload.Write(magnitude);
     }
 

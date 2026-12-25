@@ -623,9 +623,7 @@ public sealed partial class MySqlConnection
         var first = true;
         foreach ((var name, var value) in _options.SessionVariables)
         {
-            if (name.Length == 0 ||
-                name.Any(static character =>
-                  !char.IsAsciiLetterOrDigit(character) && character != '_'))
+            if (!IsValidSessionVariableName(name))
             {
                 throw new ArgumentException(
                   $"MySQL session variable name '{name}' is invalid.");
@@ -658,5 +656,24 @@ public sealed partial class MySqlConnection
           : MySqlPackets.ReadOk(payload, _capabilities);
         _status = completion.Status;
         _lastCommandInfo = completion.ToCommandInfo();
+    }
+
+    private static bool IsValidSessionVariableName(string name)
+    {
+        if (name.Length == 0)
+        {
+            return false;
+        }
+
+        for (var i = 0; i < name.Length; i++)
+        {
+            var character = name[i];
+            if (!char.IsAsciiLetterOrDigit(character) && character != '_')
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

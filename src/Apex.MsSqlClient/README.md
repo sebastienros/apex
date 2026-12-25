@@ -111,11 +111,24 @@ XML, Microsoft SQL Server 2025 JSON, binary/image values, and opaque UDT payload
 
 Typed access includes `BigInteger`, `Int128`, `UInt128`, `Half`, `Guid`,
 `DateOnly`, `TimeOnly`, `TimeSpan`, `DateTimeOffset`, `IPAddress`, `BitArray`,
-`PhysicalAddress`, `char`, and `char[]`. Legacy and UTF-8 code-page collations
-are decoded through the platform code-page provider.
+`PhysicalAddress`, `char`, and `char[]`. UTF-16, UTF-8, and single-byte SQL Server
+code-page collations (`437`, `850`, `874`, `1250`–`1258`) are decoded directly;
+multi-byte DBCS collations (`932`, `936`, `949`, `950`) use `CodePagesEncodingProvider`.
 
 Table-valued parameters, interpreted spatial/CLR UDTs, `sql_variant`, bulk copy,
 and automatic prepared-statement caching are not supported.
+
+## NativeAOT size reduction
+
+In addition to the shared `Apex.SqlClient` feature switches
+(`ApexSqlEnableDiagnostics`, `ApexSqlEnableExperimentalLowLevelTls`, and
+`ApexSqlEnableTls`), `Apex.MsSqlClient` provides `ApexMsSqlEnableCodePages`
+(default `true`). Setting `<ApexMsSqlEnableCodePages>false</ApexMsSqlEnableCodePages>`
+trims `System.Text.Encoding.CodePages` (`codepages.nlp`) from NativeAOT binaries while
+retaining UTF-16 (`nvarchar`), UTF-8, and all 12 single-byte SQL Server code pages
+(`437`, `850`, `874`, `1250`–`1258`). Non-ASCII values in DBCS collations (`932`, `936`,
+`949`, `950`) throw `NotSupportedException` unless the application registers a
+code-page provider.
 
 ## Server compatibility
 

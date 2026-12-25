@@ -126,7 +126,7 @@ public sealed partial class MySqlConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? MySqlOperationName.Get(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
           ? SqlClientDiagnostics.StartQuery(
             "mysql",
             _options.Database,
@@ -159,21 +159,22 @@ public sealed partial class MySqlConnection
         catch (LocalInfileFileException wrapper)
         {
             error = wrapper.InnerException!;
-            activity?.SetStatus(ActivityStatusCode.Error, error.Message);
+            SqlClientDiagnostics.SetError(activity, error.Message);
             ExceptionDispatchInfo.Capture(error).Throw();
             throw;
         }
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   Stopwatch.GetElapsedTime(started),
                   "mysql",
                   operation,
@@ -191,7 +192,7 @@ public sealed partial class MySqlConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? MySqlOperationName.Get(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
           ? SqlClientDiagnostics.StartQuery(
             "mysql",
             _options.Database,
@@ -224,21 +225,22 @@ public sealed partial class MySqlConnection
         catch (LocalInfileFileException wrapper)
         {
             error = wrapper.InnerException!;
-            activity?.SetStatus(ActivityStatusCode.Error, error.Message);
+            SqlClientDiagnostics.SetError(activity, error.Message);
             ExceptionDispatchInfo.Capture(error).Throw();
             throw;
         }
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   Stopwatch.GetElapsedTime(started),
                   "mysql",
                   operation,
@@ -388,7 +390,7 @@ public sealed partial class MySqlConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
             ? SqlClientDiagnostics.StartQuery(
                 "mysql",
                 _options.Database,
@@ -411,21 +413,22 @@ public sealed partial class MySqlConnection
         catch (LocalInfileFileException wrapper)
         {
             error = wrapper.InnerException!;
-            activity?.SetStatus(ActivityStatusCode.Error, error.Message);
+            SqlClientDiagnostics.SetError(activity, error.Message);
             ExceptionDispatchInfo.Capture(error).Throw();
             throw;
         }
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                    activity,
                     Stopwatch.GetElapsedTime(started),
                     "mysql",
                     operation,
@@ -443,7 +446,7 @@ public sealed partial class MySqlConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
             ? SqlClientDiagnostics.StartQuery(
                 "mysql",
                 _options.Database,
@@ -466,21 +469,22 @@ public sealed partial class MySqlConnection
         catch (LocalInfileFileException wrapper)
         {
             error = wrapper.InnerException!;
-            activity?.SetStatus(ActivityStatusCode.Error, error.Message);
+            SqlClientDiagnostics.SetError(activity, error.Message);
             ExceptionDispatchInfo.Capture(error).Throw();
             throw;
         }
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                    activity,
                     Stopwatch.GetElapsedTime(started),
                     "mysql",
                     operation,
@@ -500,7 +504,7 @@ public sealed partial class MySqlConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
             ? SqlClientDiagnostics.StartQuery(
                 "mysql",
                 _options.Database,
@@ -539,21 +543,22 @@ public sealed partial class MySqlConnection
         catch (LocalInfileFileException wrapper)
         {
             error = wrapper.InnerException!;
-            activity?.SetStatus(ActivityStatusCode.Error, error.Message);
+            SqlClientDiagnostics.SetError(activity, error.Message);
             ExceptionDispatchInfo.Capture(error).Throw();
             throw;
         }
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                    activity,
                     Stopwatch.GetElapsedTime(started),
                     "mysql",
                     operation,

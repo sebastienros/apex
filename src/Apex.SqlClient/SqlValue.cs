@@ -27,6 +27,38 @@ public readonly struct SqlValue
 
     public bool IsNull => Kind == SqlValueKind.Null;
 
+    internal bool AsBoolean => _payload.Scalar != 0;
+
+    internal short AsInt16 => (short)_payload.Scalar;
+
+    internal int AsInt32 => (int)_payload.Scalar;
+
+    internal long AsInt64 => _payload.Scalar;
+
+    internal float AsSingle => BitConverter.Int32BitsToSingle((int)_payload.Scalar);
+
+    internal double AsDouble => BitConverter.Int64BitsToDouble(_payload.Scalar);
+
+    internal decimal AsDecimal => _payload.Decimal;
+
+    internal string AsString => (string)_reference!;
+
+    internal byte[] AsBytes => (byte[])_reference!;
+
+    internal ReadOnlyMemory<byte> AsReadOnlyMemory => GetReadOnlyMemory();
+
+    internal Guid AsGuid => _payload.Guid;
+
+    internal DateOnly AsDateOnly => DateOnly.FromDayNumber((int)_payload.Scalar);
+
+    internal TimeOnly AsTimeOnly => new(_payload.Scalar);
+
+    internal DateTime AsDateTime => DateTime.FromBinary(_payload.Scalar);
+
+    internal DateTimeOffset AsDateTimeOffset => _payload.DateTimeOffset;
+
+    internal object? RawReference => _reference;
+
     public static SqlValue From(object? value) =>
       value switch
       {

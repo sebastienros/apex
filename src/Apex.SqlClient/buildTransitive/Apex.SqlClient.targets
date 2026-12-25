@@ -1,0 +1,16 @@
+<Project>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Apex.SqlClient.EnableTls"
+                                    Condition="'$(ApexSqlEnableTls)' != ''"
+                                    Value="$(ApexSqlEnableTls)"
+                                    Trim="true" />
+    <RuntimeHostConfigurationOption Include="Apex.SqlClient.EnableDiagnostics"
+                                    Condition="'$(ApexSqlEnableDiagnostics)' != ''"
+                                    Value="$(ApexSqlEnableDiagnostics)"
+                                    Trim="true" />
+    <RuntimeHostConfigurationOption Include="Apex.SqlClient.EnableExperimentalLowLevelTls"
+                                    Condition="'$(ApexSqlEnableExperimentalLowLevelTls)' != ''"
+                                    Value="$(ApexSqlEnableExperimentalLowLevelTls)"
+                                    Trim="true" />
+  </ItemGroup>
+</Project>

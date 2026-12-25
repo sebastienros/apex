@@ -171,6 +171,42 @@ the token by default. See the
 [Azure Identity package documentation](src/Apex.SqlClient.AzureIdentity/README.md)
 for explicit usernames and sovereign-cloud scopes.
 
+## NativeAOT binary size
+
+All Apex drivers are trim- and NativeAOT-compatible. In addition to standard .NET
+NativeAOT size settings (`OptimizationPreference=Size`, `InvariantGlobalization=true`,
+`StackTraceSupport=false`, `EventSourceSupport=false`, `MetricsSupport=false`,
+`HttpActivityPropagationSupport=false`, `UseSystemResourceKeys=true`), Apex exposes
+trimmable MSBuild feature switches (all enabled by default) to strip optional
+subsystems when publishing with `<PublishAot>true</PublishAot>`:
+
+| MSBuild property | Package | Default | Effect when set to `false` |
+| --- | --- | --- | --- |
+| `ApexSqlEnableDiagnostics` | `Apex.SqlClient` (all drivers) | `true` | Trims Apex OpenTelemetry `ActivitySource`/`Meter` instrumentation and `Trace` error logging. |
+| `ApexMsSqlEnableCodePages` | `Apex.MsSqlClient` | `true` | Trims `System.Text.Encoding.CodePages` (`codepages.nlp`, ~750 KB). UTF-16 (`nvarchar`), UTF-8, and all 12 single-byte SQL Server code pages (`437`, `850`, `874`, `1250`–`1258`) remain supported via compact embedded tables; multi-byte DBCS collations (`932`, `936`, `949`, `950`) throw `NotSupportedException` for non-ASCII data unless the application registers a code-page provider. |
+| `ApexSqlEnableExperimentalLowLevelTls` | `Apex.SqlClient` (.NET 11+) | `true` | Trims the opt-in .NET 11 `TlsBufferSession` transport while keeping `SslStream`. |
+| `ApexSqlEnableTls` | `Apex.SqlClient` (all drivers) | `true` | Trims `SslStream` and its X.509/crypto/HTTP chain validation graph (several megabytes). **Security note:** only disable TLS for trusted local or isolated networks where encryption is disabled (`Encrypt=false` / `SslMode=Disable`); connections requiring TLS throw `NotSupportedException`. |
+
+```xml
+<PropertyGroup>
+  <PublishAot>true</PublishAot>
+  <OptimizationPreference>Size</OptimizationPreference>
+  <InvariantGlobalization>true</InvariantGlobalization>
+  <StackTraceSupport>false</StackTraceSupport>
+  <EventSourceSupport>false</EventSourceSupport>
+  <MetricsSupport>false</MetricsSupport>
+  <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+  <UseSystemResourceKeys>true</UseSystemResourceKeys>
+
+  <!-- Apex trimmable feature switches -->
+  <ApexSqlEnableDiagnostics>false</ApexSqlEnableDiagnostics>
+  <ApexMsSqlEnableCodePages>false</ApexMsSqlEnableCodePages>
+  <ApexSqlEnableExperimentalLowLevelTls>false</ApexSqlEnableExperimentalLowLevelTls>
+  <!-- Only when plaintext connections are intentional: -->
+  <!-- <ApexSqlEnableTls>false</ApexSqlEnableTls> -->
+</PropertyGroup>
+```
+
 ## Build and test
 
 ```bash

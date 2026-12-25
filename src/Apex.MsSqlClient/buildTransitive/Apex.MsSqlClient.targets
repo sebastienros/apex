@@ -1,0 +1,8 @@
+<Project>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="Apex.MsSqlClient.EnableCodePages"
+                                    Condition="'$(ApexMsSqlEnableCodePages)' != ''"
+                                    Value="$(ApexMsSqlEnableCodePages)"
+                                    Trim="true" />
+  </ItemGroup>
+</Project>

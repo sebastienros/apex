@@ -148,20 +148,44 @@ internal static class BoxedScalarCache
 {
     private const int Minimum = -128;
     private const int Maximum = 255;
-    private static readonly object[] s_int32Values =
-      Enumerable.Range(Minimum, Maximum - Minimum + 1)
-        .Select(static value => (object)value)
-        .ToArray();
-    private static readonly object[] s_int16Values =
-      Enumerable.Range(Minimum, Maximum - Minimum + 1)
-        .Select(static value => (object)(short)value)
-        .ToArray();
-    private static readonly object[] s_int64Values =
-      Enumerable.Range(Minimum, Maximum - Minimum + 1)
-        .Select(static value => (object)(long)value)
-        .ToArray();
+    private static readonly object[] s_int32Values = CreateInt32Cache();
+    private static readonly object[] s_int16Values = CreateInt16Cache();
+    private static readonly object[] s_int64Values = CreateInt64Cache();
     private static readonly object s_true = true;
     private static readonly object s_false = false;
+
+    private static object[] CreateInt32Cache()
+    {
+        var values = new object[Maximum - Minimum + 1];
+        for (var i = 0; i < values.Length; i++)
+        {
+            values[i] = Minimum + i;
+        }
+
+        return values;
+    }
+
+    private static object[] CreateInt16Cache()
+    {
+        var values = new object[Maximum - Minimum + 1];
+        for (var i = 0; i < values.Length; i++)
+        {
+            values[i] = (short)(Minimum + i);
+        }
+
+        return values;
+    }
+
+    private static object[] CreateInt64Cache()
+    {
+        var values = new object[Maximum - Minimum + 1];
+        for (var i = 0; i < values.Length; i++)
+        {
+            values[i] = (long)(Minimum + i);
+        }
+
+        return values;
+    }
 
     internal static object Box(bool value) => value ? s_true : s_false;
 

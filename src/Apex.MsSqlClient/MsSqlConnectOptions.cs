@@ -3,6 +3,7 @@ using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using Apex.MsSqlClient.Internal;
 using Apex.SqlClient;
+using Apex.SqlClient.Internal;
 
 namespace Apex.MsSqlClient;
 
@@ -51,7 +52,7 @@ public sealed record MsSqlConnectOptions : SqlConnectOptions
 
     private static MsSqlConnectOptions ParseUri(string connectionString)
     {
-        if (!Uri.TryCreate(connectionString, UriKind.Absolute, out var uri) ||
+        if (!ConnectionUriParser.TryParse(connectionString, out var uri) ||
             !string.Equals(uri.Scheme, "sqlserver", StringComparison.OrdinalIgnoreCase))
         {
             throw new FormatException("Invalid SQL Server connection URI.");
@@ -59,20 +60,20 @@ public sealed record MsSqlConnectOptions : SqlConnectOptions
 
         MsSqlConnectOptions options = new()
         {
-            Host = uri.DnsSafeHost,
-            Port = uri.IsDefaultPort ? 1433 : uri.Port,
-            Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
+            Host = uri.Host,
+            Port = uri.Port ?? 1433,
+            Database = ConnectionUriParser.UnescapeDataString(uri.Path.AsSpan().TrimStart('/')),
         };
         if (uri.UserInfo.Length > 0)
         {
             var separator = uri.UserInfo.IndexOf(':');
             options = options with
             {
-                Username = Uri.UnescapeDataString(
-                separator < 0 ? uri.UserInfo : uri.UserInfo[..separator]),
+                Username = ConnectionUriParser.UnescapeDataString(
+                separator < 0 ? uri.UserInfo.AsSpan() : uri.UserInfo.AsSpan(0, separator)),
                 Password = separator < 0
                 ? string.Empty
-                : Uri.UnescapeDataString(uri.UserInfo[(separator + 1)..]),
+                : ConnectionUriParser.UnescapeDataString(uri.UserInfo.AsSpan(separator + 1)),
             };
         }
 

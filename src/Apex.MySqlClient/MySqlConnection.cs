@@ -365,7 +365,21 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
     private static bool IsUnixSocket(MySqlConnectOptions options) =>
       options.Host.Length > 0 && options.Host[0] == '/';
 
-    private static async ValueTask<Stream> UpgradeToTlsAsync(
+    private static ValueTask<Stream> UpgradeToTlsAsync(
+        Stream stream,
+        MySqlConnectOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (!SqlClientFeatures.EnableTls)
+        {
+            throw new NotSupportedException(
+              "TLS support is disabled because the 'Apex.SqlClient.EnableTls' feature switch is set to false.");
+        }
+
+        return UpgradeToTlsCoreAsync(stream, options, cancellationToken);
+    }
+
+    private static async ValueTask<Stream> UpgradeToTlsCoreAsync(
         Stream stream,
         MySqlConnectOptions options,
         CancellationToken cancellationToken)
@@ -379,13 +393,21 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
               _ => null,
           };
 
+        X509CertificateCollection? clientCertificates = null;
+        if (options.ClientCertificates.Count > 0)
+        {
+            clientCertificates = new X509CertificateCollection();
+            for (var i = 0; i < options.ClientCertificates.Count; i++)
+            {
+                _ = clientCertificates.Add(options.ClientCertificates[i]);
+            }
+        }
+
         SslClientAuthenticationOptions authenticationOptions = new()
         {
             TargetHost = IsUnixSocket(options) ? "localhost" : options.Host,
             EnabledSslProtocols = SslProtocols.None,
-            ClientCertificates = options.ClientCertificates.Count == 0
-              ? null
-              : new X509CertificateCollection(options.ClientCertificates.ToArray()),
+            ClientCertificates = clientCertificates,
             CertificateRevocationCheckMode = options.CertificateRevocationCheckMode,
             RemoteCertificateValidationCallback = validation,
         };
@@ -393,6 +415,12 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
         if (options.UseExperimentalLowLevelTls)
         {
 #if NET11_0_OR_GREATER
+            if (!SqlClientFeatures.EnableExperimentalLowLevelTls)
+            {
+                throw new NotSupportedException(
+                  "Experimental low-level TLS is disabled because the 'Apex.SqlClient.EnableExperimentalLowLevelTls' feature switch is set to false.");
+            }
+
             return await LowLevelTlsStream.AuthenticateAsClientAsync(
                 stream,
                 authenticationOptions,
@@ -479,6 +507,13 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
             throw new ArgumentException(
               "Cleartext passwords require TLS.",
               nameof(options));
+        }
+
+        if (!SqlClientFeatures.EnableTls &&
+            options.SslMode is MySqlSslMode.Required or MySqlSslMode.VerifyCa or MySqlSslMode.VerifyIdentity)
+        {
+            throw new NotSupportedException(
+              "TLS support is disabled because the 'Apex.SqlClient.EnableTls' feature switch is set to false.");
         }
     }
 }

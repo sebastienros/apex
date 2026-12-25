@@ -534,6 +534,41 @@ public sealed partial class MySqlConnectionWireTests
     }
 
     [TestMethod]
+    public async Task RowReaderDecodesDecimalDirectly()
+    {
+        await using var harness = await ServerHarness.StartAsync();
+        Task server = Task.Run(async () =>
+        {
+            await using var connection = await harness.AcceptAsync();
+            await connection.CompleteHandshakeAsync("8.4.2");
+
+            await connection.ExpectTextCommandAsync(MySqlCommand.Query, "SELECT amount FROM prices");
+            await connection.WriteColumnCountAsync(1);
+            await connection.WriteColumnAsync("amount", MySqlType.NewDecimal);
+            await connection.WriteTextRowAsync("123.45");
+            await connection.WriteTextRowAsync("-0.05");
+            await connection.WriteFinalOkAsync();
+
+            await connection.ExpectCommandAsync(MySqlCommand.Quit);
+        });
+
+        await using var client = await MySqlClient.ConnectAsync(harness.CreateOptions());
+        List<decimal> values = [];
+        await using (var reader = await client.ExecuteReaderAsync("SELECT amount FROM prices"))
+        {
+            while (await reader.ReadAsync())
+            {
+                values.Add(reader.GetDecimal(0));
+            }
+        }
+
+        CollectionAssert.AreEqual(new[] { 123.45m, -0.05m }, values);
+
+        await client.DisposeAsync();
+        await server;
+    }
+
+    [TestMethod]
     public async Task CancellationSendsKillQueryOnASecondConnectionAndReusesTheFirst()
     {
         await using var harness = await ServerHarness.StartAsync();

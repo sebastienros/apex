@@ -276,13 +276,13 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             throw new ArgumentException("A PostgreSQL batch must contain at least one command.", nameof(batch));
         }
 
-        using var activity = SqlClientDiagnostics.StartQuery(
+        var activity = SqlClientDiagnostics.StartQuery(
             "postgresql",
             _options.Database,
             _options.Host,
             _options.Port,
             "BATCH");
-        activity?.SetTag("db.operation.batch.size", batch.Count);
+        SqlClientDiagnostics.SetTag(activity, "db.operation.batch.size", batch.Count);
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         Exception? error = null;
         try
@@ -302,12 +302,13 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
+            SqlClientDiagnostics.FinishQuery(
+                activity,
                 System.Diagnostics.Stopwatch.GetElapsedTime(started),
                 "postgresql",
                 "BATCH",
@@ -368,10 +369,8 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
                 Volatile.Write(ref _copyActive, 0);
             }
-            activity?.SetStatus(
-                System.Diagnostics.ActivityStatusCode.Error,
-                exception.Message);
-            activity?.Dispose();
+            SqlClientDiagnostics.SetError(activity, exception.Message);
+            SqlClientDiagnostics.DisposeActivity(activity);
             SqlClientDiagnostics.RecordQuery(
                 System.Diagnostics.Stopwatch.GetElapsedTime(started),
                 "postgresql",
@@ -846,7 +845,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         ThrowIfCopyActive();
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
             ? SqlClientDiagnostics.StartQuery(
                 "postgresql",
                 _options.Database,
@@ -945,14 +944,15 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   System.Diagnostics.Stopwatch.GetElapsedTime(started),
                   "postgresql",
                   operation,
@@ -971,7 +971,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         ThrowIfCopyActive();
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
             ? SqlClientDiagnostics.StartQuery(
                 "postgresql",
                 _options.Database,
@@ -1025,14 +1025,15 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   System.Diagnostics.Stopwatch.GetElapsedTime(started),
                   "postgresql",
                   operation,
@@ -1073,7 +1074,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         ThrowIfCopyActive();
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
             ? SqlClientDiagnostics.StartQuery(
                 "postgresql",
                 _options.Database,
@@ -1103,14 +1104,15 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                    activity,
                     System.Diagnostics.Stopwatch.GetElapsedTime(started),
                     "postgresql",
                     operation,
@@ -1273,7 +1275,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         CancellationToken cancellationToken)
     {
         var operation = statement.Operation;
-        using var activity = SqlClientDiagnostics.StartQuery(
+        var activity = SqlClientDiagnostics.StartQuery(
             "postgresql",
             _options.Database,
             _options.Host,
@@ -1314,12 +1316,13 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
+            SqlClientDiagnostics.FinishQuery(
+                activity,
                 System.Diagnostics.Stopwatch.GetElapsedTime(started),
                 "postgresql",
                 operation,
@@ -1372,7 +1375,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         CancellationToken cancellationToken)
     {
         var operation = statement.Operation;
-        using var activity = SqlClientDiagnostics.StartQuery(
+        var activity = SqlClientDiagnostics.StartQuery(
             "postgresql",
             _options.Database,
             _options.Host,
@@ -1412,12 +1415,13 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
+            SqlClientDiagnostics.FinishQuery(
+                activity,
                 System.Diagnostics.Stopwatch.GetElapsedTime(started),
                 "postgresql",
                 operation,
@@ -1477,7 +1481,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         CancellationToken cancellationToken)
     {
         var operation = statement.Operation;
-        using var activity = SqlClientDiagnostics.StartQuery(
+        var activity = SqlClientDiagnostics.StartQuery(
             "postgresql",
             _options.Database,
             _options.Host,
@@ -1520,14 +1524,13 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(
-                System.Diagnostics.ActivityStatusCode.Error,
-                exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
-            SqlClientDiagnostics.RecordQuery(
+            SqlClientDiagnostics.FinishQuery(
+                activity,
                 System.Diagnostics.Stopwatch.GetElapsedTime(started),
                 "postgresql",
                 operation,
@@ -1866,7 +1869,8 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     {
         while (true)
         {
-            if (_stream is SslStream &&
+            var isSslStream = SqlClientFeatures.EnableTls && _stream is SslStream;
+            if (isSslStream &&
                 !_reader.HasBufferedData &&
                 cancellationToken.CanBeCanceled)
             {
@@ -1878,7 +1882,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     cancellationToken).ConfigureAwait(false);
             }
 
-            var readToken = _stream is SslStream ? CancellationToken.None : cancellationToken;
+            var readToken = isSslStream ? CancellationToken.None : cancellationToken;
             using var message = await _reader.ReadAsync(readToken).ConfigureAwait(false);
             switch (message.Type)
             {
@@ -2894,17 +2898,20 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             return;
         }
 
-        foreach (var handler in handlers.GetInvocationList().Cast<Action<T>>())
+        foreach (var entry in handlers.GetInvocationList())
         {
             try
             {
-                handler(value);
+                ((Action<T>)entry)(value);
             }
             catch (Exception exception)
             {
-                System.Diagnostics.Trace.TraceError(
-                  "Apex SQL client event handler failed: {0}",
-                  exception);
+                if (SqlClientFeatures.EnableDiagnostics)
+                {
+                    System.Diagnostics.Trace.TraceError(
+                      "Apex SQL client event handler failed: {0}",
+                      exception);
+                }
             }
         }
     }
@@ -3054,7 +3061,21 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         return response[0];
     }
 
-    private static async ValueTask<Stream> UpgradeToTlsAsync(
+    private static ValueTask<Stream> UpgradeToTlsAsync(
+        Stream stream,
+        PgConnectOptions options,
+        CancellationToken cancellationToken)
+    {
+        if (!SqlClientFeatures.EnableTls)
+        {
+            throw new NotSupportedException(
+              "TLS support is disabled because the 'Apex.SqlClient.EnableTls' feature switch is set to false.");
+        }
+
+        return UpgradeToTlsCoreAsync(stream, options, cancellationToken);
+    }
+
+    private static async ValueTask<Stream> UpgradeToTlsCoreAsync(
         Stream stream,
         PgConnectOptions options,
         CancellationToken cancellationToken)
@@ -3068,9 +3089,16 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 _ => null,
             };
 
-        var clientCertificates = options.ClientCertificates.Count == 0
-            ? null
-            : new X509CertificateCollection(options.ClientCertificates.ToArray());
+        X509CertificateCollection? clientCertificates = null;
+        if (options.ClientCertificates.Count > 0)
+        {
+            clientCertificates = new X509CertificateCollection();
+            for (var i = 0; i < options.ClientCertificates.Count; i++)
+            {
+                _ = clientCertificates.Add(options.ClientCertificates[i]);
+            }
+        }
+
         SslClientAuthenticationOptions authenticationOptions = new()
         {
             TargetHost = options.Host,
@@ -3088,6 +3116,12 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         if (options.UseExperimentalLowLevelTls)
         {
 #if NET11_0_OR_GREATER
+            if (!SqlClientFeatures.EnableExperimentalLowLevelTls)
+            {
+                throw new NotSupportedException(
+                  "Experimental low-level TLS is disabled because the 'Apex.SqlClient.EnableExperimentalLowLevelTls' feature switch is set to false.");
+            }
+
             LowLevelTlsStream tls = await LowLevelTlsStream.AuthenticateAsClientAsync(
                 stream,
                 authenticationOptions,
@@ -3147,15 +3181,32 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
     private static byte[] GetChannelBindingData(Stream stream)
     {
-        var certificate = stream switch
+        if (!SqlClientFeatures.EnableTls)
         {
-           SslStream ssl => ssl.RemoteCertificate,
+            throw new NotSupportedException(
+              "TLS support is disabled because the 'Apex.SqlClient.EnableTls' feature switch is set to false.");
+        }
+
+        return GetChannelBindingDataCore(stream);
+    }
+
+    private static byte[] GetChannelBindingDataCore(Stream stream)
+    {
+        X509Certificate? certificate = stream is SslStream ssl ? ssl.RemoteCertificate : null;
 #if NET11_0_OR_GREATER
-           LowLevelTlsStream tls => tls.RemoteCertificate,
+        if (certificate is null &&
+            SqlClientFeatures.EnableExperimentalLowLevelTls &&
+            stream is LowLevelTlsStream tls)
+        {
+            certificate = tls.RemoteCertificate;
+        }
 #endif
-           _ => null,
-        } ?? throw new AuthenticationException(
-            "The TLS server certificate is unavailable for PostgreSQL channel binding.");
+        if (certificate is null)
+        {
+            throw new AuthenticationException(
+                "The TLS server certificate is unavailable for PostgreSQL channel binding.");
+        }
+
         using var certificate2 =
           X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
         var signatureAlgorithm = certificate2.SignatureAlgorithm.Value ?? string.Empty;
@@ -3251,6 +3302,13 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             throw new ArgumentException(
               "PostgreSQL direct TLS requires Require, VerifyCa, or VerifyFull SSL mode.",
               nameof(options));
+        }
+
+        if (!SqlClientFeatures.EnableTls &&
+            options.SslMode is PgSslMode.Require or PgSslMode.VerifyCa or PgSslMode.VerifyFull)
+        {
+            throw new NotSupportedException(
+              "TLS support is disabled because the 'Apex.SqlClient.EnableTls' feature switch is set to false.");
         }
     }
 

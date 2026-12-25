@@ -1,7 +1,10 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <ProjectReference Include="..\Apex.SqlClient\Apex.SqlClient.csproj" />
+    <None Include="buildTransitive\Apex.MsSqlClient.targets"
+          Pack="true"
+          PackagePath="buildTransitive\" />
   </ItemGroup>
 
   <PropertyGroup>

@@ -120,7 +120,7 @@ public sealed class PgBinaryImporter : IAsyncDisposable
         catch (Exception exception)
         {
             error = exception;
-            _activity?.SetStatus(ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(_activity, exception.Message);
             throw;
         }
         finally
@@ -152,7 +152,7 @@ public sealed class PgBinaryImporter : IAsyncDisposable
             }
             finally
             {
-                _activity?.SetStatus(ActivityStatusCode.Error, error.Message);
+                SqlClientDiagnostics.SetError(_activity, error.Message);
                 RecordDiagnostics(error);
             }
         }
@@ -187,7 +187,7 @@ public sealed class PgBinaryImporter : IAsyncDisposable
             return;
         }
 
-        _activity?.Dispose();
+        SqlClientDiagnostics.DisposeActivity(_activity);
         SqlClientDiagnostics.RecordQuery(
             Stopwatch.GetElapsedTime(_started),
             "postgresql",

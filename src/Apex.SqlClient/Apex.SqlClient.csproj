@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
@@ -12,6 +12,9 @@
 
   <ItemGroup>
     <PackageReference Include="System.IO.Hashing" />
+    <None Include="buildTransitive\Apex.SqlClient.targets"
+          Pack="true"
+          PackagePath="buildTransitive\" />
   </ItemGroup>
 
 </Project>

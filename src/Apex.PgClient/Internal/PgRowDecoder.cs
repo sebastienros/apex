@@ -548,464 +548,488 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
             return Unsafe.As<PgPoint, T>(ref value);
         }
 
-        var kind = TypedDecoder<T>.s_kind;
-        switch (kind)
+        if (typeof(T) == typeof(long))
         {
-            case TypedDecoderKind.Int32:
-                {
-                    var value = DecodeInt32(row, ordinal, column);
-                    return Unsafe.As<int, T>(ref value);
-                }
-            case TypedDecoderKind.String:
-                {
-                    var value = DecodeString(row, ordinal, column);
-                    return Unsafe.As<string?, T>(ref value);
-                }
-            case TypedDecoderKind.Int64:
-                {
-                    var value = DecodeInt64(row, ordinal, column);
-                    return Unsafe.As<long, T>(ref value);
-                }
-            case TypedDecoderKind.Boolean:
-                {
-                    var value = DecodeBoolean(row, ordinal, column);
-                    return Unsafe.As<bool, T>(ref value);
-                }
-            case TypedDecoderKind.Int16:
-                {
-                    var value = DecodeInt16(row, ordinal, column);
-                    return Unsafe.As<short, T>(ref value);
-                }
-            case TypedDecoderKind.Float:
-                {
-                    var value = DecodeFloat(row, ordinal, column);
-                    return Unsafe.As<float, T>(ref value);
-                }
-            case TypedDecoderKind.Double:
-                {
-                    var value = DecodeDouble(row, ordinal, column);
-                    return Unsafe.As<double, T>(ref value);
-                }
-            case TypedDecoderKind.Decimal:
-                {
-                    var value = DecodeDecimal(row, ordinal, column);
-                    return Unsafe.As<decimal, T>(ref value);
-                }
-            case TypedDecoderKind.Guid:
-                {
-                    var value = DecodeGuid(row, ordinal, column);
-                    return Unsafe.As<Guid, T>(ref value);
-                }
-            case TypedDecoderKind.DateOnly:
-                {
-                    var value = DecodeDateOnly(row, ordinal, column);
-                    return Unsafe.As<DateOnly, T>(ref value);
-                }
-            case TypedDecoderKind.TimeOnly:
-                {
-                    var value = DecodeTimeOnly(row, ordinal, column);
-                    return Unsafe.As<TimeOnly, T>(ref value);
-                }
-            case TypedDecoderKind.DateTime:
-                {
-                    var value = DecodeDateTime(row, ordinal, column);
-                    return Unsafe.As<DateTime, T>(ref value);
-                }
-            case TypedDecoderKind.DateTimeOffset:
-                {
-                    var value =
-                      DecodeDateTimeOffset(row, ordinal, column);
-                    return Unsafe.As<DateTimeOffset, T>(ref value);
-                }
-            case TypedDecoderKind.Bytes:
-                {
-                    var value = DecodeBytes(row, ordinal, column);
-                    return Unsafe.As<byte[]?, T>(ref value);
-                }
-            case TypedDecoderKind.ReadOnlyMemory:
-                {
-                    var value =
-                      DecodeReadOnlyMemory(row, ordinal, column);
-                    if (copyReadOnlyMemory)
-                    {
-                        value = value.ToArray();
-                    }
-
-                    return Unsafe.As<ReadOnlyMemory<byte>, T>(ref value);
-                }
-            case TypedDecoderKind.JsonElement:
-                {
-                    var value =
-                      DecodeJsonElement(row, ordinal, column);
-                    return Unsafe.As<JsonElement, T>(ref value);
-                }
-            case TypedDecoderKind.Object:
-                return (T)DecodeObject(row, ordinal, column)!;
-            case TypedDecoderKind.NullableInt32:
-                {
-                    var value = DecodeNullableInt32(row, ordinal, column);
-                    return Unsafe.As<int?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableInt64:
-                {
-                    var value = DecodeNullableInt64(row, ordinal, column);
-                    return Unsafe.As<long?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableBoolean:
-                {
-                    var value =
-                      DecodeNullableBoolean(row, ordinal, column);
-                    return Unsafe.As<bool?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableInt16:
-                {
-                    var value = DecodeNullableInt16(row, ordinal, column);
-                    return Unsafe.As<short?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableFloat:
-                {
-                    var value = DecodeNullableFloat(row, ordinal, column);
-                    return Unsafe.As<float?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableDouble:
-                {
-                    var value =
-                      DecodeNullableDouble(row, ordinal, column);
-                    return Unsafe.As<double?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableDecimal:
-                {
-                    var value =
-                      DecodeNullableDecimal(row, ordinal, column);
-                    return Unsafe.As<decimal?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableGuid:
-                {
-                    var value = DecodeNullableGuid(row, ordinal, column);
-                    return Unsafe.As<Guid?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableDateOnly:
-                {
-                    var value =
-                      DecodeNullableDateOnly(row, ordinal, column);
-                    return Unsafe.As<DateOnly?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableTimeOnly:
-                {
-                    var value =
-                      DecodeNullableTimeOnly(row, ordinal, column);
-                    return Unsafe.As<TimeOnly?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableDateTime:
-                {
-                    var value =
-                      DecodeNullableDateTime(row, ordinal, column);
-                    return Unsafe.As<DateTime?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableDateTimeOffset:
-                {
-                    var value =
-                      DecodeNullableDateTimeOffset(row, ordinal, column);
-                    return Unsafe.As<DateTimeOffset?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableReadOnlyMemory:
-                {
-                    var value =
-                      DecodeNullableReadOnlyMemory(row, ordinal, column);
-                    if (copyReadOnlyMemory && value.HasValue)
-                    {
-                        value = value.Value.ToArray();
-                    }
-
-                    return Unsafe.As<ReadOnlyMemory<byte>?, T>(ref value);
-                }
-            case TypedDecoderKind.NullableJsonElement:
-                {
-                    var value =
-                      DecodeNullableJsonElement(row, ordinal, column);
-                    return Unsafe.As<JsonElement?, T>(ref value);
-                }
-            case TypedDecoderKind.PgNumeric:
-                {
-                    var value = DecodePgNumeric(row, ordinal, column);
-                    return Unsafe.As<PgNumeric, T>(ref value);
-                }
-            case TypedDecoderKind.PgMoney:
-                {
-                    var value = DecodePgMoney(row, ordinal, column);
-                    return Unsafe.As<PgMoney, T>(ref value);
-                }
-            case TypedDecoderKind.PgInterval:
-                {
-                    var value =
-                      DecodePgInterval(row, ordinal, column);
-                    return Unsafe.As<PgInterval, T>(ref value);
-                }
-            case TypedDecoderKind.PgTimeWithTimeZone:
-                {
-                    var value =
-                      DecodePgTimeWithTimeZone(row, ordinal, column);
-                    return Unsafe.As<PgTimeWithTimeZone, T>(ref value);
-                }
-            case TypedDecoderKind.PgPoint:
-                {
-                    var value = DecodePgPoint(row, ordinal, column);
-                    return Unsafe.As<PgPoint, T>(ref value);
-                }
-            case TypedDecoderKind.PgLineSegment:
-                {
-                    var value =
-                      DecodePgLineSegment(row, ordinal, column);
-                    return Unsafe.As<PgLineSegment, T>(ref value);
-                }
-            case TypedDecoderKind.PgPath:
-                {
-                    var value = DecodePgPath(row, ordinal, column);
-                    return Unsafe.As<PgPath?, T>(ref value);
-                }
-            case TypedDecoderKind.PgBox:
-                {
-                    var value = DecodePgBox(row, ordinal, column);
-                    return Unsafe.As<PgBox, T>(ref value);
-                }
-            case TypedDecoderKind.PgPolygon:
-                {
-                    var value =
-                      DecodePgPolygon(row, ordinal, column);
-                    return Unsafe.As<PgPolygon?, T>(ref value);
-                }
-            case TypedDecoderKind.PgLine:
-                {
-                    var value = DecodePgLine(row, ordinal, column);
-                    return Unsafe.As<PgLine, T>(ref value);
-                }
-            case TypedDecoderKind.PgCidr:
-                {
-                    var value = DecodePgCidr(row, ordinal, column);
-                    return Unsafe.As<PgCidr, T>(ref value);
-                }
-            case TypedDecoderKind.PgCircle:
-                {
-                    var value = DecodePgCircle(row, ordinal, column);
-                    return Unsafe.As<PgCircle, T>(ref value);
-                }
-            case TypedDecoderKind.PgInet:
-                {
-                    var value = DecodePgInet(row, ordinal, column);
-                    return Unsafe.As<PgInet, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgNumeric:
-                {
-                    var value =
-                      DecodeNullablePgNumeric(row, ordinal, column);
-                    return Unsafe.As<PgNumeric?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgMoney:
-                {
-                    var value =
-                      DecodeNullablePgMoney(row, ordinal, column);
-                    return Unsafe.As<PgMoney?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgInterval:
-                {
-                    var value =
-                      DecodeNullablePgInterval(row, ordinal, column);
-                    return Unsafe.As<PgInterval?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgTimeWithTimeZone:
-                {
-                    var value =
-                      DecodeNullablePgTimeWithTimeZone(
-                        row,
-                        ordinal,
-                        column);
-                    return Unsafe.As<PgTimeWithTimeZone?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgPoint:
-                {
-                    var value =
-                      DecodeNullablePgPoint(row, ordinal, column);
-                    return Unsafe.As<PgPoint?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgLineSegment:
-                {
-                    var value =
-                      DecodeNullablePgLineSegment(row, ordinal, column);
-                    return Unsafe.As<PgLineSegment?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgBox:
-                {
-                    var value =
-                      DecodeNullablePgBox(row, ordinal, column);
-                    return Unsafe.As<PgBox?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgLine:
-                {
-                    var value =
-                      DecodeNullablePgLine(row, ordinal, column);
-                    return Unsafe.As<PgLine?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgCidr:
-                {
-                    var value =
-                      DecodeNullablePgCidr(row, ordinal, column);
-                    return Unsafe.As<PgCidr?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgCircle:
-                {
-                    var value =
-                      DecodeNullablePgCircle(row, ordinal, column);
-                    return Unsafe.As<PgCircle?, T>(ref value);
-                }
-            case TypedDecoderKind.NullablePgInet:
-                {
-                    var value =
-                      DecodeNullablePgInet(row, ordinal, column);
-                    return Unsafe.As<PgInet?, T>(ref value);
-                }
-            case TypedDecoderKind.Byte:
-            case TypedDecoderKind.NullableByte:
-            case TypedDecoderKind.SByte:
-            case TypedDecoderKind.NullableSByte:
-            case TypedDecoderKind.Half:
-            case TypedDecoderKind.NullableHalf:
-            case TypedDecoderKind.BigInteger:
-            case TypedDecoderKind.NullableBigInteger:
-            case TypedDecoderKind.Int128:
-            case TypedDecoderKind.NullableInt128:
-            case TypedDecoderKind.UInt128:
-            case TypedDecoderKind.NullableUInt128:
-            case TypedDecoderKind.TimeSpan:
-            case TypedDecoderKind.NullableTimeSpan:
-            case TypedDecoderKind.Char:
-            case TypedDecoderKind.NullableChar:
-            case TypedDecoderKind.Chars:
-            case TypedDecoderKind.IPAddress:
-            case TypedDecoderKind.PhysicalAddress:
-            case TypedDecoderKind.BitArray:
-                return DecodeAlternative<T>(row, ordinal, column, kind);
-            default:
-                throw CannotRead(column, typeof(T));
+            var value = DecodeInt64(row, ordinal, column);
+            return Unsafe.As<long, T>(ref value);
         }
+
+        if (typeof(T) == typeof(bool))
+        {
+            var value = DecodeBoolean(row, ordinal, column);
+            return Unsafe.As<bool, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(short))
+        {
+            var value = DecodeInt16(row, ordinal, column);
+            return Unsafe.As<short, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(float))
+        {
+            var value = DecodeFloat(row, ordinal, column);
+            return Unsafe.As<float, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            var value = DecodeDouble(row, ordinal, column);
+            return Unsafe.As<double, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(decimal))
+        {
+            var value = DecodeDecimal(row, ordinal, column);
+            return Unsafe.As<decimal, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(DateOnly))
+        {
+            var value = DecodeDateOnly(row, ordinal, column);
+            return Unsafe.As<DateOnly, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(TimeOnly))
+        {
+            var value = DecodeTimeOnly(row, ordinal, column);
+            return Unsafe.As<TimeOnly, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(DateTime))
+        {
+            var value = DecodeDateTime(row, ordinal, column);
+            return Unsafe.As<DateTime, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(DateTimeOffset))
+        {
+            var value = DecodeDateTimeOffset(row, ordinal, column);
+            return Unsafe.As<DateTimeOffset, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(ReadOnlyMemory<byte>))
+        {
+            var value = DecodeReadOnlyMemory(row, ordinal, column);
+            if (copyReadOnlyMemory)
+            {
+                value = value.ToArray();
+            }
+
+            return Unsafe.As<ReadOnlyMemory<byte>, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(JsonElement))
+        {
+            var value = DecodeJsonElement(row, ordinal, column);
+            return Unsafe.As<JsonElement, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(int?))
+        {
+            var value = DecodeNullableInt32(row, ordinal, column);
+            return Unsafe.As<int?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(long?))
+        {
+            var value = DecodeNullableInt64(row, ordinal, column);
+            return Unsafe.As<long?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(bool?))
+        {
+            var value = DecodeNullableBoolean(row, ordinal, column);
+            return Unsafe.As<bool?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(short?))
+        {
+            var value = DecodeNullableInt16(row, ordinal, column);
+            return Unsafe.As<short?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(float?))
+        {
+            var value = DecodeNullableFloat(row, ordinal, column);
+            return Unsafe.As<float?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(double?))
+        {
+            var value = DecodeNullableDouble(row, ordinal, column);
+            return Unsafe.As<double?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(decimal?))
+        {
+            var value = DecodeNullableDecimal(row, ordinal, column);
+            return Unsafe.As<decimal?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(Guid?))
+        {
+            var value = DecodeNullableGuid(row, ordinal, column);
+            return Unsafe.As<Guid?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(DateOnly?))
+        {
+            var value = DecodeNullableDateOnly(row, ordinal, column);
+            return Unsafe.As<DateOnly?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(TimeOnly?))
+        {
+            var value = DecodeNullableTimeOnly(row, ordinal, column);
+            return Unsafe.As<TimeOnly?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(DateTime?))
+        {
+            var value = DecodeNullableDateTime(row, ordinal, column);
+            return Unsafe.As<DateTime?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(DateTimeOffset?))
+        {
+            var value = DecodeNullableDateTimeOffset(row, ordinal, column);
+            return Unsafe.As<DateTimeOffset?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(ReadOnlyMemory<byte>?))
+        {
+            var value = DecodeNullableReadOnlyMemory(row, ordinal, column);
+            if (copyReadOnlyMemory && value.HasValue)
+            {
+                value = value.Value.ToArray();
+            }
+
+            return Unsafe.As<ReadOnlyMemory<byte>?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(JsonElement?))
+        {
+            var value = DecodeNullableJsonElement(row, ordinal, column);
+            return Unsafe.As<JsonElement?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgNumeric))
+        {
+            var value = DecodePgNumeric(row, ordinal, column);
+            return Unsafe.As<PgNumeric, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgMoney))
+        {
+            var value = DecodePgMoney(row, ordinal, column);
+            return Unsafe.As<PgMoney, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgInterval))
+        {
+            var value = DecodePgInterval(row, ordinal, column);
+            return Unsafe.As<PgInterval, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgTimeWithTimeZone))
+        {
+            var value = DecodePgTimeWithTimeZone(row, ordinal, column);
+            return Unsafe.As<PgTimeWithTimeZone, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgLineSegment))
+        {
+            var value = DecodePgLineSegment(row, ordinal, column);
+            return Unsafe.As<PgLineSegment, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgPath))
+        {
+            var value = DecodePgPath(row, ordinal, column);
+            return Unsafe.As<PgPath?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgBox))
+        {
+            var value = DecodePgBox(row, ordinal, column);
+            return Unsafe.As<PgBox, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgPolygon))
+        {
+            var value = DecodePgPolygon(row, ordinal, column);
+            return Unsafe.As<PgPolygon?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgLine))
+        {
+            var value = DecodePgLine(row, ordinal, column);
+            return Unsafe.As<PgLine, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgCidr))
+        {
+            var value = DecodePgCidr(row, ordinal, column);
+            return Unsafe.As<PgCidr, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgCircle))
+        {
+            var value = DecodePgCircle(row, ordinal, column);
+            return Unsafe.As<PgCircle, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgInet))
+        {
+            var value = DecodePgInet(row, ordinal, column);
+            return Unsafe.As<PgInet, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgNumeric?))
+        {
+            var value = DecodeNullablePgNumeric(row, ordinal, column);
+            return Unsafe.As<PgNumeric?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgMoney?))
+        {
+            var value = DecodeNullablePgMoney(row, ordinal, column);
+            return Unsafe.As<PgMoney?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgInterval?))
+        {
+            var value = DecodeNullablePgInterval(row, ordinal, column);
+            return Unsafe.As<PgInterval?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgTimeWithTimeZone?))
+        {
+            var value = DecodeNullablePgTimeWithTimeZone(row, ordinal, column);
+            return Unsafe.As<PgTimeWithTimeZone?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgPoint?))
+        {
+            var value = DecodeNullablePgPoint(row, ordinal, column);
+            return Unsafe.As<PgPoint?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgLineSegment?))
+        {
+            var value = DecodeNullablePgLineSegment(row, ordinal, column);
+            return Unsafe.As<PgLineSegment?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgBox?))
+        {
+            var value = DecodeNullablePgBox(row, ordinal, column);
+            return Unsafe.As<PgBox?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgLine?))
+        {
+            var value = DecodeNullablePgLine(row, ordinal, column);
+            return Unsafe.As<PgLine?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgCidr?))
+        {
+            var value = DecodeNullablePgCidr(row, ordinal, column);
+            return Unsafe.As<PgCidr?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgCircle?))
+        {
+            var value = DecodeNullablePgCircle(row, ordinal, column);
+            return Unsafe.As<PgCircle?, T>(ref value);
+        }
+
+        if (typeof(T) == typeof(PgInet?))
+        {
+            var value = DecodeNullablePgInet(row, ordinal, column);
+            return Unsafe.As<PgInet?, T>(ref value);
+        }
+
+        return DecodeAlternative<T>(row, ordinal, column);
     }
 
     private static T DecodeAlternative<T>(
         ReadOnlyMemory<byte> row,
         int ordinal,
-        SqlColumn column,
-        TypedDecoderKind kind)
+        SqlColumn column)
     {
         var requestedType = typeof(T);
-        switch (kind)
+
+        if (typeof(T) == typeof(byte) || typeof(T) == typeof(byte?))
         {
-            case TypedDecoderKind.Byte:
-            case TypedDecoderKind.NullableByte:
-            case TypedDecoderKind.SByte:
-            case TypedDecoderKind.NullableSByte:
-                EnsureType(column, 21, requestedType);
-                break;
-            case TypedDecoderKind.Half:
-            case TypedDecoderKind.NullableHalf:
-                EnsureType(column, 700, requestedType);
-                break;
-            case TypedDecoderKind.BigInteger:
-            case TypedDecoderKind.NullableBigInteger:
-            case TypedDecoderKind.Int128:
-            case TypedDecoderKind.NullableInt128:
-            case TypedDecoderKind.UInt128:
-            case TypedDecoderKind.NullableUInt128:
-                EnsureType(column, 1700, requestedType);
-                break;
-            case TypedDecoderKind.TimeSpan:
-            case TypedDecoderKind.NullableTimeSpan:
-                EnsureOneOfTypes(column, requestedType, 1083, 1186);
-                break;
-            case TypedDecoderKind.Char:
-            case TypedDecoderKind.NullableChar:
-            case TypedDecoderKind.Chars:
-                EnsureStringType(column, requestedType);
-                break;
-            case TypedDecoderKind.IPAddress:
-                EnsureType(column, 869, requestedType);
-                break;
-            case TypedDecoderKind.PhysicalAddress:
-                EnsureOneOfTypes(column, requestedType, 774, 829);
-                break;
-            case TypedDecoderKind.BitArray:
-                EnsureOneOfTypes(column, requestedType, 1560, 1562);
-                break;
-            default:
-                throw CannotRead(column, requestedType);
+            EnsureType(column, 21, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, byte>(checked((byte)DecodeInt16Value(column.Format, bytes)));
         }
 
+        if (typeof(T) == typeof(sbyte) || typeof(T) == typeof(sbyte?))
+        {
+            EnsureType(column, 21, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, sbyte>(checked((sbyte)DecodeInt16Value(column.Format, bytes)));
+        }
+
+        if (typeof(T) == typeof(Half) || typeof(T) == typeof(Half?))
+        {
+            EnsureType(column, 700, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, Half>(checked((Half)DecodeFloatValue(column.Format, bytes)));
+        }
+
+        if (typeof(T) == typeof(BigInteger) || typeof(T) == typeof(BigInteger?))
+        {
+            EnsureType(column, 1700, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, BigInteger>(DecodeBigIntegerValue(column.Format, bytes));
+        }
+
+        if (typeof(T) == typeof(Int128) || typeof(T) == typeof(Int128?))
+        {
+            EnsureType(column, 1700, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, Int128>(checked((Int128)DecodeBigIntegerValue(column.Format, bytes)));
+        }
+
+        if (typeof(T) == typeof(UInt128) || typeof(T) == typeof(UInt128?))
+        {
+            EnsureType(column, 1700, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, UInt128>(checked((UInt128)DecodeBigIntegerValue(column.Format, bytes)));
+        }
+
+        if (typeof(T) == typeof(TimeSpan) || typeof(T) == typeof(TimeSpan?))
+        {
+            EnsureOneOfTypes(column, requestedType, 1083, 1186);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            TimeSpan duration = column.TypeId == 1083
+              ? DecodeTimeOnlyValue(column.Format, bytes).ToTimeSpan()
+              : column.Format == SqlDataFormat.Binary
+                ? PgBinaryCodec.DecodeTimeSpan(bytes)
+                : PgTextCodec.DecodeTimeSpan(bytes);
+            return CastAlternative<T, TimeSpan>(duration);
+        }
+
+        if (typeof(T) == typeof(char) || typeof(T) == typeof(char?))
+        {
+            EnsureStringType(column, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, char>(PgTextCodec.DecodeChar(bytes));
+        }
+
+        if (typeof(T) == typeof(char[]))
+        {
+            EnsureStringType(column, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return (T)(object)PgTextCodec.DecodeChars(bytes);
+        }
+
+        if (typeof(T) == typeof(IPAddress))
+        {
+            EnsureType(column, 869, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            IPAddress address = column.Format == SqlDataFormat.Binary
+              ? PgBinaryCodec.DecodeIPAddress(bytes)
+              : PgTextCodec.DecodeIPAddress(bytes);
+            return (T)(object)address;
+        }
+
+        if (typeof(T) == typeof(PhysicalAddress))
+        {
+            EnsureOneOfTypes(column, requestedType, 774, 829);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            PhysicalAddress physicalAddress = column.Format == SqlDataFormat.Binary
+              ? PgBinaryCodec.DecodePhysicalAddress(bytes)
+              : PgTextCodec.DecodePhysicalAddress(bytes);
+            return (T)(object)physicalAddress;
+        }
+
+        if (typeof(T) == typeof(BitArray))
+        {
+            EnsureOneOfTypes(column, requestedType, 1560, 1562);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            BitArray bits = column.Format == SqlDataFormat.Binary
+              ? PgBinaryCodec.DecodeBitArray(bytes)
+              : PgTextCodec.DecodeBitArray(bytes);
+            return (T)(object)bits;
+        }
+
+        throw CannotRead(column, requestedType);
+    }
+
+    private static bool TryGetAlternativeBytes<T>(
+        ReadOnlyMemory<byte> row,
+        int ordinal,
+        out ReadOnlySpan<byte> bytes)
+    {
         var field = GetField(row, ordinal);
         if (field.IsNull)
         {
             if (default(T) is null)
             {
-                return default!;
+                bytes = default;
+                return false;
             }
 
             throw new InvalidCastException($"Column {ordinal} contains NULL.");
         }
 
-        var bytes = field.Value.Span;
-                switch (kind)
-        {
-                        case TypedDecoderKind.Byte:
-                        case TypedDecoderKind.NullableByte:
-                                return CastAlternative<T, byte>(
-                                    checked((byte)DecodeInt16Value(column.Format, bytes)));
-                        case TypedDecoderKind.SByte:
-                        case TypedDecoderKind.NullableSByte:
-                                return CastAlternative<T, sbyte>(
-                                    checked((sbyte)DecodeInt16Value(column.Format, bytes)));
-                        case TypedDecoderKind.Half:
-                        case TypedDecoderKind.NullableHalf:
-                                return CastAlternative<T, Half>(
-                                    checked((Half)DecodeFloatValue(column.Format, bytes)));
-                        case TypedDecoderKind.BigInteger:
-                        case TypedDecoderKind.NullableBigInteger:
-                                return CastAlternative<T, BigInteger>(DecodeBigIntegerValue(column.Format, bytes));
-                        case TypedDecoderKind.Int128:
-                        case TypedDecoderKind.NullableInt128:
-                                return CastAlternative<T, Int128>(
-                                    checked((Int128)DecodeBigIntegerValue(column.Format, bytes)));
-                        case TypedDecoderKind.UInt128:
-                        case TypedDecoderKind.NullableUInt128:
-                                return CastAlternative<T, UInt128>(
-                                    checked((UInt128)DecodeBigIntegerValue(column.Format, bytes)));
-                        case TypedDecoderKind.TimeSpan:
-                        case TypedDecoderKind.NullableTimeSpan:
-                                TimeSpan duration = column.TypeId == 1083
-                                    ? DecodeTimeOnlyValue(column.Format, bytes).ToTimeSpan()
-                                    : column.Format == SqlDataFormat.Binary
-                                        ? PgBinaryCodec.DecodeTimeSpan(bytes)
-                                        : PgTextCodec.DecodeTimeSpan(bytes);
-                                return CastAlternative<T, TimeSpan>(duration);
-                        case TypedDecoderKind.Char:
-                        case TypedDecoderKind.NullableChar:
-                                return CastAlternative<T, char>(PgTextCodec.DecodeChar(bytes));
-                        case TypedDecoderKind.Chars:
-                                return (T)(object)PgTextCodec.DecodeChars(bytes);
-                        case TypedDecoderKind.IPAddress:
-                                IPAddress address = column.Format == SqlDataFormat.Binary
-                                    ? PgBinaryCodec.DecodeIPAddress(bytes)
-                                    : PgTextCodec.DecodeIPAddress(bytes);
-                                return (T)(object)address;
-                        case TypedDecoderKind.PhysicalAddress:
-                                PhysicalAddress physicalAddress = column.Format == SqlDataFormat.Binary
-                                    ? PgBinaryCodec.DecodePhysicalAddress(bytes)
-                                    : PgTextCodec.DecodePhysicalAddress(bytes);
-                                return (T)(object)physicalAddress;
-                        case TypedDecoderKind.BitArray:
-                                BitArray bits = column.Format == SqlDataFormat.Binary
-                                    ? PgBinaryCodec.DecodeBitArray(bytes)
-                                    : PgTextCodec.DecodeBitArray(bytes);
-                                return (T)(object)bits;
-                        default:
-                                throw CannotRead(column, requestedType);
-                }
+        bytes = field.Value.Span;
+        return true;
     }
 
     private static T CastAlternative<T, TValue>(TValue value)
@@ -1026,387 +1050,6 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
       format == SqlDataFormat.Binary
         ? PgBinaryCodec.DecodeBigInteger(value)
         : PgTextCodec.DecodeBigInteger(value);
-
-    private static TypedDecoderKind ResolveTypedDecoder<T>()
-    {
-        var type = typeof(T);
-        if (type == typeof(int))
-        {
-            return TypedDecoderKind.Int32;
-        }
-
-        if (type == typeof(string))
-        {
-            return TypedDecoderKind.String;
-        }
-
-        if (type == typeof(long))
-        {
-            return TypedDecoderKind.Int64;
-        }
-
-        if (type == typeof(bool))
-        {
-            return TypedDecoderKind.Boolean;
-        }
-
-        if (type == typeof(short))
-        {
-            return TypedDecoderKind.Int16;
-        }
-
-        if (type == typeof(float))
-        {
-            return TypedDecoderKind.Float;
-        }
-
-        if (type == typeof(double))
-        {
-            return TypedDecoderKind.Double;
-        }
-
-        if (type == typeof(decimal))
-        {
-            return TypedDecoderKind.Decimal;
-        }
-
-        if (type == typeof(Guid))
-        {
-            return TypedDecoderKind.Guid;
-        }
-
-        if (type == typeof(DateOnly))
-        {
-            return TypedDecoderKind.DateOnly;
-        }
-
-        if (type == typeof(TimeOnly))
-        {
-            return TypedDecoderKind.TimeOnly;
-        }
-
-        if (type == typeof(DateTime))
-        {
-            return TypedDecoderKind.DateTime;
-        }
-
-        if (type == typeof(DateTimeOffset))
-        {
-            return TypedDecoderKind.DateTimeOffset;
-        }
-
-        if (type == typeof(byte[]))
-        {
-            return TypedDecoderKind.Bytes;
-        }
-
-        if (type == typeof(ReadOnlyMemory<byte>))
-        {
-            return TypedDecoderKind.ReadOnlyMemory;
-        }
-
-        if (type == typeof(JsonElement))
-        {
-            return TypedDecoderKind.JsonElement;
-        }
-
-        if (type == typeof(object))
-        {
-            return TypedDecoderKind.Object;
-        }
-
-        if (type == typeof(int?))
-        {
-            return TypedDecoderKind.NullableInt32;
-        }
-
-        if (type == typeof(long?))
-        {
-            return TypedDecoderKind.NullableInt64;
-        }
-
-        if (type == typeof(bool?))
-        {
-            return TypedDecoderKind.NullableBoolean;
-        }
-
-        if (type == typeof(short?))
-        {
-            return TypedDecoderKind.NullableInt16;
-        }
-
-        if (type == typeof(float?))
-        {
-            return TypedDecoderKind.NullableFloat;
-        }
-
-        if (type == typeof(double?))
-        {
-            return TypedDecoderKind.NullableDouble;
-        }
-
-        if (type == typeof(decimal?))
-        {
-            return TypedDecoderKind.NullableDecimal;
-        }
-
-        if (type == typeof(Guid?))
-        {
-            return TypedDecoderKind.NullableGuid;
-        }
-
-        if (type == typeof(DateOnly?))
-        {
-            return TypedDecoderKind.NullableDateOnly;
-        }
-
-        if (type == typeof(TimeOnly?))
-        {
-            return TypedDecoderKind.NullableTimeOnly;
-        }
-
-        if (type == typeof(DateTime?))
-        {
-            return TypedDecoderKind.NullableDateTime;
-        }
-
-        if (type == typeof(DateTimeOffset?))
-        {
-            return TypedDecoderKind.NullableDateTimeOffset;
-        }
-
-        if (type == typeof(ReadOnlyMemory<byte>?))
-        {
-            return TypedDecoderKind.NullableReadOnlyMemory;
-        }
-
-        if (type == typeof(JsonElement?))
-        {
-            return TypedDecoderKind.NullableJsonElement;
-        }
-
-        if (type == typeof(PgNumeric))
-        {
-            return TypedDecoderKind.PgNumeric;
-        }
-
-        if (type == typeof(PgMoney))
-        {
-            return TypedDecoderKind.PgMoney;
-        }
-
-        if (type == typeof(PgInterval))
-        {
-            return TypedDecoderKind.PgInterval;
-        }
-
-        if (type == typeof(PgTimeWithTimeZone))
-        {
-            return TypedDecoderKind.PgTimeWithTimeZone;
-        }
-
-        if (type == typeof(PgPoint))
-        {
-            return TypedDecoderKind.PgPoint;
-        }
-
-        if (type == typeof(PgLineSegment))
-        {
-            return TypedDecoderKind.PgLineSegment;
-        }
-
-        if (type == typeof(PgPath))
-        {
-            return TypedDecoderKind.PgPath;
-        }
-
-        if (type == typeof(PgBox))
-        {
-            return TypedDecoderKind.PgBox;
-        }
-
-        if (type == typeof(PgPolygon))
-        {
-            return TypedDecoderKind.PgPolygon;
-        }
-
-        if (type == typeof(PgLine))
-        {
-            return TypedDecoderKind.PgLine;
-        }
-
-        if (type == typeof(PgCidr))
-        {
-            return TypedDecoderKind.PgCidr;
-        }
-
-        if (type == typeof(PgCircle))
-        {
-            return TypedDecoderKind.PgCircle;
-        }
-
-        if (type == typeof(PgInet))
-        {
-            return TypedDecoderKind.PgInet;
-        }
-
-        if (type == typeof(PgNumeric?))
-        {
-            return TypedDecoderKind.NullablePgNumeric;
-        }
-
-        if (type == typeof(PgMoney?))
-        {
-            return TypedDecoderKind.NullablePgMoney;
-        }
-
-        if (type == typeof(PgInterval?))
-        {
-            return TypedDecoderKind.NullablePgInterval;
-        }
-
-        if (type == typeof(PgTimeWithTimeZone?))
-        {
-            return TypedDecoderKind.NullablePgTimeWithTimeZone;
-        }
-
-        if (type == typeof(PgPoint?))
-        {
-            return TypedDecoderKind.NullablePgPoint;
-        }
-
-        if (type == typeof(PgLineSegment?))
-        {
-            return TypedDecoderKind.NullablePgLineSegment;
-        }
-
-        if (type == typeof(PgBox?))
-        {
-            return TypedDecoderKind.NullablePgBox;
-        }
-
-        if (type == typeof(PgLine?))
-        {
-            return TypedDecoderKind.NullablePgLine;
-        }
-
-        if (type == typeof(PgCidr?))
-        {
-            return TypedDecoderKind.NullablePgCidr;
-        }
-
-        if (type == typeof(PgCircle?))
-        {
-            return TypedDecoderKind.NullablePgCircle;
-        }
-
-        if (type == typeof(PgInet?))
-        {
-            return TypedDecoderKind.NullablePgInet;
-        }
-
-        if (type == typeof(byte))
-        {
-            return TypedDecoderKind.Byte;
-        }
-
-        if (type == typeof(byte?))
-        {
-            return TypedDecoderKind.NullableByte;
-        }
-
-        if (type == typeof(sbyte))
-        {
-            return TypedDecoderKind.SByte;
-        }
-
-        if (type == typeof(sbyte?))
-        {
-            return TypedDecoderKind.NullableSByte;
-        }
-
-        if (type == typeof(Half))
-        {
-            return TypedDecoderKind.Half;
-        }
-
-        if (type == typeof(Half?))
-        {
-            return TypedDecoderKind.NullableHalf;
-        }
-
-        if (type == typeof(BigInteger))
-        {
-            return TypedDecoderKind.BigInteger;
-        }
-
-        if (type == typeof(BigInteger?))
-        {
-            return TypedDecoderKind.NullableBigInteger;
-        }
-
-        if (type == typeof(Int128))
-        {
-            return TypedDecoderKind.Int128;
-        }
-
-        if (type == typeof(Int128?))
-        {
-            return TypedDecoderKind.NullableInt128;
-        }
-
-        if (type == typeof(UInt128))
-        {
-            return TypedDecoderKind.UInt128;
-        }
-
-        if (type == typeof(UInt128?))
-        {
-            return TypedDecoderKind.NullableUInt128;
-        }
-
-        if (type == typeof(TimeSpan))
-        {
-            return TypedDecoderKind.TimeSpan;
-        }
-
-        if (type == typeof(TimeSpan?))
-        {
-            return TypedDecoderKind.NullableTimeSpan;
-        }
-
-        if (type == typeof(char))
-        {
-            return TypedDecoderKind.Char;
-        }
-
-        if (type == typeof(char?))
-        {
-            return TypedDecoderKind.NullableChar;
-        }
-
-        if (type == typeof(char[]))
-        {
-            return TypedDecoderKind.Chars;
-        }
-
-        if (type == typeof(IPAddress))
-        {
-            return TypedDecoderKind.IPAddress;
-        }
-
-        if (type == typeof(PhysicalAddress))
-        {
-            return TypedDecoderKind.PhysicalAddress;
-        }
-
-        if (type == typeof(BitArray))
-        {
-            return TypedDecoderKind.BitArray;
-        }
-
-        return TypedDecoderKind.Unsupported;
-    }
 
     internal void DisableCache()
     {
@@ -2196,92 +1839,6 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
             throw new InvalidDataException(
               "PostgreSQL row is truncated.");
         }
-    }
-
-    private static class TypedDecoder<T>
-    {
-        internal static readonly TypedDecoderKind s_kind =
-          ResolveTypedDecoder<T>();
-    }
-
-    private enum TypedDecoderKind : byte
-    {
-        Unsupported,
-        Int32,
-        String,
-        Int64,
-        Boolean,
-        Int16,
-        Float,
-        Double,
-        Decimal,
-        Guid,
-        DateOnly,
-        TimeOnly,
-        DateTime,
-        DateTimeOffset,
-        Bytes,
-        ReadOnlyMemory,
-        JsonElement,
-        Object,
-        NullableInt32,
-        NullableInt64,
-        NullableBoolean,
-        NullableInt16,
-        NullableFloat,
-        NullableDouble,
-        NullableDecimal,
-        NullableGuid,
-        NullableDateOnly,
-        NullableTimeOnly,
-        NullableDateTime,
-        NullableDateTimeOffset,
-        NullableReadOnlyMemory,
-        NullableJsonElement,
-        PgNumeric,
-        PgMoney,
-        PgInterval,
-        PgTimeWithTimeZone,
-        PgPoint,
-        PgLineSegment,
-        PgPath,
-        PgBox,
-        PgPolygon,
-        PgLine,
-        PgCidr,
-        PgCircle,
-        PgInet,
-        NullablePgNumeric,
-        NullablePgMoney,
-        NullablePgInterval,
-        NullablePgTimeWithTimeZone,
-        NullablePgPoint,
-        NullablePgLineSegment,
-        NullablePgBox,
-        NullablePgLine,
-        NullablePgCidr,
-        NullablePgCircle,
-        NullablePgInet,
-        Byte,
-        NullableByte,
-        SByte,
-        NullableSByte,
-        Half,
-        NullableHalf,
-        BigInteger,
-        NullableBigInteger,
-        Int128,
-        NullableInt128,
-        UInt128,
-        NullableUInt128,
-        TimeSpan,
-        NullableTimeSpan,
-        Char,
-        NullableChar,
-        Chars,
-        IPAddress,
-        PhysicalAddress,
-        BitArray,
     }
 
     private readonly record struct Field(

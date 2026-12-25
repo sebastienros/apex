@@ -118,7 +118,7 @@ public sealed record PgConnectOptions : SqlConnectOptions
 
     private static PgConnectOptions ParseUri(string connectionString)
     {
-        if (!Uri.TryCreate(connectionString, UriKind.Absolute, out var uri) ||
+        if (!ConnectionUriParser.TryParse(connectionString, out var uri) ||
             uri.Scheme is not ("postgres" or "postgresql"))
         {
             throw new FormatException("Invalid PostgreSQL connection URI.");
@@ -126,9 +126,9 @@ public sealed record PgConnectOptions : SqlConnectOptions
 
         PgConnectOptions options = new()
         {
-            Host = uri.DnsSafeHost,
-            Port = uri.IsDefaultPort ? 5432 : uri.Port,
-            Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
+            Host = uri.Host,
+            Port = uri.Port ?? 5432,
+            Database = ConnectionUriParser.UnescapeDataString(uri.Path.AsSpan().TrimStart('/')),
         };
         if (options.Database.Length == 0)
         {
@@ -140,11 +140,11 @@ public sealed record PgConnectOptions : SqlConnectOptions
             var separator = uri.UserInfo.IndexOf(':');
             options = options with
             {
-                Username = Uri.UnescapeDataString(
-                separator < 0 ? uri.UserInfo : uri.UserInfo[..separator]),
+                Username = ConnectionUriParser.UnescapeDataString(
+                separator < 0 ? uri.UserInfo.AsSpan() : uri.UserInfo.AsSpan(0, separator)),
                 Password = separator < 0
                 ? string.Empty
-                : Uri.UnescapeDataString(uri.UserInfo[(separator + 1)..]),
+                : ConnectionUriParser.UnescapeDataString(uri.UserInfo.AsSpan(separator + 1)),
             };
         }
 

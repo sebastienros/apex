@@ -86,7 +86,7 @@ internal static class MySqlParameterEncoder
           SqlValueKind.TimeOnly => (MySqlType.Time, false),
           SqlValueKind.DateTime or SqlValueKind.DateTimeOffset => (MySqlType.DateTime, false),
           SqlValueKind.JsonDocument or SqlValueKind.JsonElement => (MySqlType.VarString, false),
-          _ => GetObjectWireType(value.ToObject()),
+          _ => GetObjectWireType(value.RawReference),
       };
 
     private static (MySqlType Type, bool Unsigned) GetObjectWireType(object? value) =>
@@ -118,28 +118,28 @@ internal static class MySqlParameterEncoder
         switch (value.Kind)
         {
             case SqlValueKind.Boolean:
-                writer.WriteByte(value.GetRequired<bool>() ? (byte)1 : (byte)0);
+                writer.WriteByte(value.AsBoolean ? (byte)1 : (byte)0);
                 return;
             case SqlValueKind.Int16:
-                writer.WriteUInt16(unchecked((ushort)value.GetRequired<short>()));
+                writer.WriteUInt16(unchecked((ushort)value.AsInt16));
                 return;
             case SqlValueKind.Int32:
-                writer.WriteInt32(value.GetRequired<int>());
+                writer.WriteInt32(value.AsInt32);
                 return;
             case SqlValueKind.Int64:
-                writer.WriteInt64(value.GetRequired<long>());
+                writer.WriteInt64(value.AsInt64);
                 return;
             case SqlValueKind.Single:
-                writer.WriteSingle(value.GetRequired<float>());
+                writer.WriteSingle(value.AsSingle);
                 return;
             case SqlValueKind.Double:
-                writer.WriteDouble(value.GetRequired<double>());
+                writer.WriteDouble(value.AsDouble);
                 return;
             case SqlValueKind.Decimal:
                 {
                     // Same text as ToString(InvariantCulture), formatted without a string.
                     Span<byte> text = stackalloc byte[64];
-                    _ = value.GetRequired<decimal>().TryFormat(
+                    _ = value.AsDecimal.TryFormat(
                       text,
                       out var written,
                       default,
@@ -148,41 +148,41 @@ internal static class MySqlParameterEncoder
                     return;
                 }
             case SqlValueKind.String:
-                writer.WriteLengthEncodedString(value.GetRequired<string>());
+                writer.WriteLengthEncodedString(value.AsString);
                 return;
             case SqlValueKind.Bytes:
-                writer.WriteLengthEncodedBytes(value.GetRequired<byte[]>());
+                writer.WriteLengthEncodedBytes(value.AsBytes);
                 return;
             case SqlValueKind.ReadOnlyMemory:
-                writer.WriteLengthEncodedBytes(value.GetRequired<ReadOnlyMemory<byte>>().Span);
+                writer.WriteLengthEncodedBytes(value.AsReadOnlyMemory.Span);
                 return;
             case SqlValueKind.Guid:
                 {
                     Span<byte> text = stackalloc byte[36];
-                    _ = value.GetRequired<Guid>().TryFormat(text, out var written, "D");
+                    _ = value.AsGuid.TryFormat(text, out var written, "D");
                     writer.WriteLengthEncodedBytes(text[..written]);
                     return;
                 }
             case SqlValueKind.DateOnly:
-                WriteDate(writer, value.GetRequired<DateOnly>());
+                WriteDate(writer, value.AsDateOnly);
                 return;
             case SqlValueKind.TimeOnly:
-                WriteTime(writer, value.GetRequired<TimeOnly>().ToTimeSpan());
+                WriteTime(writer, value.AsTimeOnly.ToTimeSpan());
                 return;
             case SqlValueKind.DateTime:
-                WriteDateTime(writer, value.GetRequired<DateTime>());
+                WriteDateTime(writer, value.AsDateTime);
                 return;
             case SqlValueKind.DateTimeOffset:
-                WriteDateTime(writer, value.GetRequired<DateTimeOffset>().UtcDateTime);
+                WriteDateTime(writer, value.AsDateTimeOffset.UtcDateTime);
                 return;
-            case SqlValueKind.JsonDocument:
-                writer.WriteLengthEncodedString(value.GetRequired<JsonDocument>().RootElement.GetRawText());
+            case SqlValueKind.JsonDocument when value.RawReference is JsonDocument document:
+                writer.WriteLengthEncodedString(document.RootElement.GetRawText());
                 return;
-            case SqlValueKind.JsonElement:
-                writer.WriteLengthEncodedString(value.GetRequired<JsonElement>().GetRawText());
+            case SqlValueKind.JsonElement when value.RawReference is JsonElement element:
+                writer.WriteLengthEncodedString(element.GetRawText());
                 return;
             default:
-                WriteObject(writer, value.ToObject());
+                WriteObject(writer, value.RawReference);
                 return;
         }
     }

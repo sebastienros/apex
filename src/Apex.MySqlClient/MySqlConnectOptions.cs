@@ -2,6 +2,7 @@ using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using Apex.MySqlClient.Internal;
 using Apex.SqlClient;
+using Apex.SqlClient.Internal;
 
 namespace Apex.MySqlClient;
 
@@ -134,7 +135,7 @@ public sealed record MySqlConnectOptions : SqlConnectOptions
 
     private static MySqlConnectOptions ParseUri(string connectionString)
     {
-        if (!Uri.TryCreate(connectionString, UriKind.Absolute, out var uri) ||
+        if (!ConnectionUriParser.TryParse(connectionString, out var uri) ||
             uri.Scheme is not ("mysql" or "mariadb"))
         {
             throw new FormatException("Invalid MySQL connection URI.");
@@ -142,9 +143,9 @@ public sealed record MySqlConnectOptions : SqlConnectOptions
 
         MySqlConnectOptions options = new()
         {
-            Host = uri.DnsSafeHost.Length == 0 ? new MySqlConnectOptions().Host : uri.DnsSafeHost,
-            Port = uri.IsDefaultPort ? 3306 : uri.Port,
-            Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
+            Host = uri.Host.Length == 0 ? new MySqlConnectOptions().Host : uri.Host,
+            Port = uri.Port ?? 3306,
+            Database = ConnectionUriParser.UnescapeDataString(uri.Path.AsSpan().TrimStart('/')),
         };
 
         if (uri.UserInfo.Length > 0)
@@ -152,11 +153,11 @@ public sealed record MySqlConnectOptions : SqlConnectOptions
             var separator = uri.UserInfo.IndexOf(':', StringComparison.Ordinal);
             options = options with
             {
-                Username = Uri.UnescapeDataString(
-                separator < 0 ? uri.UserInfo : uri.UserInfo[..separator]),
+                Username = ConnectionUriParser.UnescapeDataString(
+                separator < 0 ? uri.UserInfo.AsSpan() : uri.UserInfo.AsSpan(0, separator)),
                 Password = separator < 0
                 ? string.Empty
-                : Uri.UnescapeDataString(uri.UserInfo[(separator + 1)..]),
+                : ConnectionUriParser.UnescapeDataString(uri.UserInfo.AsSpan(separator + 1)),
             };
         }
 

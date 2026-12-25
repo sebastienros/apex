@@ -102,23 +102,47 @@ public sealed class TdsRequestWriterTests
     [TestMethod]
     public void EncodesHalfAnd128BitIntegerParameters()
     {
+        var maxSql38 = UInt128.Parse("99999999999999999999999999999999999999", CultureInfo.InvariantCulture);
         SqlParameters parameters = SqlParameters.Create(
           SqlValue.From((Half)1.5f),
           SqlValue.From((Int128)1234567890123456789),
-          SqlValue.From((UInt128)12345678901234567890UL));
+          SqlValue.From((UInt128)12345678901234567890UL),
+          SqlValue.From(-(Int128)maxSql38),
+          SqlValue.From((Int128)maxSql38),
+          SqlValue.From(maxSql38));
 
         var payload = TdsRequestWriter.BuildExecuteSql(
-          "SELECT @P1, @P2, @P3",
+          "SELECT @P1, @P2, @P3, @P4, @P5, @P6",
           parameters,
           0);
 
         Assert.IsTrue(ContainsUtf16(
           payload.Span,
-          "@P1 real,@P2 numeric(38,0),@P3 numeric(38,0)"));
+          "@P1 real,@P2 numeric(38,0),@P3 numeric(38,0),@P4 numeric(38,0),@P5 numeric(38,0),@P6 numeric(38,0)"));
+        Assert.ThrowsExactly<OverflowException>(() =>
+          TdsRequestWriter.BuildExecuteSql(
+            "SELECT @P1",
+            SqlParameters.Create(SqlValue.From((Int128)(maxSql38 + 1))),
+            0));
+        Assert.ThrowsExactly<OverflowException>(() =>
+          TdsRequestWriter.BuildExecuteSql(
+            "SELECT @P1",
+            SqlParameters.Create(SqlValue.From(-(Int128)(maxSql38 + 1))),
+            0));
+        Assert.ThrowsExactly<OverflowException>(() =>
+          TdsRequestWriter.BuildExecuteSql(
+            "SELECT @P1",
+            SqlParameters.Create(SqlValue.From(maxSql38 + 1)),
+            0));
         Assert.ThrowsExactly<OverflowException>(() =>
           TdsRequestWriter.BuildExecuteSql(
             "SELECT @P1",
             SqlParameters.Create(SqlValue.From(Int128.MaxValue)),
+            0));
+        Assert.ThrowsExactly<OverflowException>(() =>
+          TdsRequestWriter.BuildExecuteSql(
+            "SELECT @P1",
+            SqlParameters.Create(SqlValue.From(Int128.MinValue)),
             0));
         Assert.ThrowsExactly<OverflowException>(() =>
           TdsRequestWriter.BuildExecuteSql(

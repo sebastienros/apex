@@ -1,6 +1,5 @@
 using System.Buffers;
 using System.Buffers.Binary;
-using System.Security.Cryptography;
 using System.Text;
 
 namespace Apex.MsSqlClient.Internal;
@@ -68,7 +67,7 @@ internal static class TdsLogin7
         WriteEmptyField(login, 64, data);
         WriteField(login, 68, ref data, options.Database, obfuscate: false);
 
-        RandomNumberGenerator.Fill(login.AsSpan(72, 6));
+        Random.Shared.NextBytes(login.AsSpan(72, 6));
         WriteEmptyField(login, 78, data);
         WriteEmptyField(login, 82, data);
         WriteEmptyField(login, 86, data);
