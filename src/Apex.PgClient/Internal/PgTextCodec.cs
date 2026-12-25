@@ -859,152 +859,111 @@ internal static class PgTextCodec
           throw new InvalidOperationException(
             "NULL parameters have no text payload."),
           SqlValueKind.Boolean =>
-          value.Get<bool>() ? "true" : "false",
+          value.AsBoolean ? "true" : "false",
+          SqlValueKind.Int16 =>
+          value.AsInt16.ToString(CultureInfo.InvariantCulture),
+          SqlValueKind.Int32 =>
+          value.AsInt32.ToString(CultureInfo.InvariantCulture),
+          SqlValueKind.Int64 =>
+          value.AsInt64.ToString(CultureInfo.InvariantCulture),
+          SqlValueKind.Single =>
+          value.AsSingle.ToString(CultureInfo.InvariantCulture),
+          SqlValueKind.Double =>
+          value.AsDouble.ToString(CultureInfo.InvariantCulture),
+          SqlValueKind.Decimal =>
+          value.AsDecimal.ToString(CultureInfo.InvariantCulture),
+          SqlValueKind.String => value.AsString,
           SqlValueKind.Bytes =>
-          "\\x" + Convert.ToHexStringLower(
-            value.GetRequired<byte[]>()),
+          "\\x" + Convert.ToHexStringLower(value.AsBytes),
           SqlValueKind.ReadOnlyMemory =>
-          "\\x" + Convert.ToHexStringLower(
-            value.Get<ReadOnlyMemory<byte>>().Span),
+          "\\x" + Convert.ToHexStringLower(value.AsReadOnlyMemory.Span),
           SqlValueKind.DateOnly =>
-          value.Get<DateOnly>().ToString(
+          value.AsDateOnly.ToString(
             "yyyy-MM-dd",
             CultureInfo.InvariantCulture),
           SqlValueKind.TimeOnly =>
-          value.Get<TimeOnly>().ToString(
+          value.AsTimeOnly.ToString(
             "HH:mm:ss.fffffff",
             CultureInfo.InvariantCulture),
-          SqlValueKind.DateTime => FormatDateTime(value.Get<DateTime>()),
+          SqlValueKind.DateTime => FormatDateTime(value.AsDateTime),
           SqlValueKind.DateTimeOffset =>
-          value.Get<DateTimeOffset>().ToString(
+          value.AsDateTimeOffset.ToString(
             "yyyy-MM-dd HH:mm:ss.fffffffzzz",
             CultureInfo.InvariantCulture),
-          SqlValueKind.Guid => value.Get<Guid>().ToString("D"),
-          SqlValueKind.JsonDocument =>
-          value.GetRequired<JsonDocument>().RootElement.GetRawText(),
-          SqlValueKind.JsonElement =>
-          value.Get<JsonElement>().GetRawText(),
-          SqlValueKind.Object when value.ToObject() is PgPoint point =>
-          FormatPoint(point),
-          SqlValueKind.Object when value.ToObject() is PgLine line =>
-          FormatLine(line),
-          SqlValueKind.Object when value.ToObject() is PgLineSegment segment =>
-          FormatLineSegment(segment),
-          SqlValueKind.Object when value.ToObject() is PgBox box =>
-          FormatBox(box),
-          SqlValueKind.Object when value.ToObject() is PgPath path =>
-          FormatPath(path),
-          SqlValueKind.Object when value.ToObject() is PgPolygon polygon =>
-          FormatPolygon(polygon),
-          SqlValueKind.Object when value.ToObject() is PgCircle circle =>
-          FormatCircle(circle),
-          SqlValueKind.Object when value.ToObject() is PgPoint[] points =>
-          FormatArray(points, FormatPoint),
-          SqlValueKind.Object when value.ToObject() is PgLine[] lines =>
-          FormatArray(lines, FormatLine),
-          SqlValueKind.Object when value.ToObject() is PgLineSegment[] segments =>
-          FormatArray(segments, FormatLineSegment),
-          SqlValueKind.Object when value.ToObject() is PgBox[] boxes =>
-          FormatArray(boxes, FormatBox, ';'),
-          SqlValueKind.Object when value.ToObject() is PgPath[] paths =>
-          FormatArray(paths, FormatPath),
-          SqlValueKind.Object when value.ToObject() is PgPolygon[] polygons =>
-          FormatArray(polygons, FormatPolygon),
-          SqlValueKind.Object when value.ToObject() is PgCircle[] circles =>
-          FormatArray(circles, FormatCircle),
-          SqlValueKind.Object when value.ToObject() is PgTimeWithTimeZone timeWithTimeZone =>
-          FormatTimeWithTimeZone(timeWithTimeZone),
-          SqlValueKind.Object when value.ToObject() is PgInterval interval =>
-          FormatInterval(interval),
-          SqlValueKind.Object when value.ToObject() is PgInet inet =>
+          SqlValueKind.Guid => value.AsGuid.ToString("D"),
+          SqlValueKind.JsonDocument when value.RawReference is JsonDocument document =>
+          document.RootElement.GetRawText(),
+          SqlValueKind.JsonElement when value.RawReference is JsonElement element =>
+          element.GetRawText(),
+          SqlValueKind.Object => FormatObjectParameter(value.RawReference),
+          _ => throw new InvalidOperationException("Parameter has no text representation."),
+      };
+
+    private static string FormatObjectParameter(object? value) =>
+      value switch
+      {
+          PgPoint point => FormatPoint(point),
+          PgLine line => FormatLine(line),
+          PgLineSegment segment => FormatLineSegment(segment),
+          PgBox box => FormatBox(box),
+          PgPath path => FormatPath(path),
+          PgPolygon polygon => FormatPolygon(polygon),
+          PgCircle circle => FormatCircle(circle),
+          PgPoint[] points => FormatArray(points, FormatPoint),
+          PgLine[] lines => FormatArray(lines, FormatLine),
+          PgLineSegment[] segments => FormatArray(segments, FormatLineSegment),
+          PgBox[] boxes => FormatArray(boxes, FormatBox, ';'),
+          PgPath[] paths => FormatArray(paths, FormatPath),
+          PgPolygon[] polygons => FormatArray(polygons, FormatPolygon),
+          PgCircle[] circles => FormatArray(circles, FormatCircle),
+          PgTimeWithTimeZone timeWithTimeZone => FormatTimeWithTimeZone(timeWithTimeZone),
+          PgInterval interval => FormatInterval(interval),
+          PgInet inet =>
           inet.Address + (inet.PrefixLength is { } prefix ? "/" + prefix : string.Empty),
-          SqlValueKind.Object when value.ToObject() is PgCidr cidr =>
-          cidr.Address + "/" + cidr.PrefixLength,
-          SqlValueKind.Object when value.ToObject() is PgMoney money =>
-          money.Value.ToString(CultureInfo.InvariantCulture),
-          SqlValueKind.Object when value.ToObject() is BigInteger integer =>
-          integer.ToString(CultureInfo.InvariantCulture),
-          SqlValueKind.Object when value.ToObject() is Int128 integer =>
-          integer.ToString(CultureInfo.InvariantCulture),
-          SqlValueKind.Object when value.ToObject() is UInt128 integer =>
-          integer.ToString(CultureInfo.InvariantCulture),
-          SqlValueKind.Object when value.ToObject() is Half number =>
-          number.ToString(CultureInfo.InvariantCulture),
-          SqlValueKind.Object when value.ToObject() is byte unsignedByte =>
-          unsignedByte.ToString(CultureInfo.InvariantCulture),
-          SqlValueKind.Object when value.ToObject() is sbyte signedByte =>
-          signedByte.ToString(CultureInfo.InvariantCulture),
-          SqlValueKind.Object when value.ToObject() is char character =>
-          character.ToString(),
-          SqlValueKind.Object when value.ToObject() is char[] characters =>
-          new string(characters),
-          SqlValueKind.Object when value.ToObject() is TimeSpan duration =>
-          FormatTimeSpan(duration),
-          SqlValueKind.Object when value.ToObject() is IPAddress address =>
-          address.ToString(),
-          SqlValueKind.Object when value.ToObject() is PhysicalAddress address =>
-          FormatPhysicalAddress(address),
-          SqlValueKind.Object when value.ToObject() is BitArray bits =>
-          FormatBitArray(bits),
-          SqlValueKind.Object when value.ToObject() is bool[] values =>
-          FormatArray(values, item => item ? "true" : "false"),
-          SqlValueKind.Object when value.ToObject() is short[] values =>
-          FormatArray(values, item => item.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is int[] values =>
-          FormatArray(values, item => item.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is long[] values =>
-          FormatArray(values, item => item.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is float[] values =>
-          FormatArray(values, item => item.ToString("R", CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is double[] values =>
-          FormatArray(values, item => item.ToString("R", CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is decimal[] values =>
-          FormatArray(values, item => item.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is string[] values =>
-          FormatArray(values, static item => item),
-          SqlValueKind.Object when value.ToObject() is Guid[] values =>
-          FormatArray(values, item => item.ToString("D")),
-          SqlValueKind.Object when value.ToObject() is byte[][] values =>
-          FormatArray(values, item => "\\x" + Convert.ToHexStringLower(item)),
-          SqlValueKind.Object when value.ToObject() is DateOnly[] values =>
-          FormatArray(values, item => item.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is DateTime[] values =>
-          FormatArray(values, FormatDateTime),
-          SqlValueKind.Object when value.ToObject() is DateTimeOffset[] values =>
-          FormatArray(values, item => item.ToString(
+          PgCidr cidr => cidr.Address + "/" + cidr.PrefixLength,
+          PgMoney money => money.Value.ToString(CultureInfo.InvariantCulture),
+          BigInteger integer => integer.ToString(CultureInfo.InvariantCulture),
+          Int128 integer => integer.ToString(CultureInfo.InvariantCulture),
+          UInt128 integer => integer.ToString(CultureInfo.InvariantCulture),
+          Half number => number.ToString(CultureInfo.InvariantCulture),
+          byte unsignedByte => unsignedByte.ToString(CultureInfo.InvariantCulture),
+          sbyte signedByte => signedByte.ToString(CultureInfo.InvariantCulture),
+          char character => character.ToString(),
+          char[] characters => new string(characters),
+          TimeSpan duration => FormatTimeSpan(duration),
+          IPAddress address => address.ToString(),
+          PhysicalAddress address => FormatPhysicalAddress(address),
+          BitArray bits => FormatBitArray(bits),
+          bool[] values => FormatArray(values, item => item ? "true" : "false"),
+          short[] values => FormatArray(values, item => item.ToString(CultureInfo.InvariantCulture)),
+          int[] values => FormatArray(values, item => item.ToString(CultureInfo.InvariantCulture)),
+          long[] values => FormatArray(values, item => item.ToString(CultureInfo.InvariantCulture)),
+          float[] values => FormatArray(values, item => item.ToString("R", CultureInfo.InvariantCulture)),
+          double[] values => FormatArray(values, item => item.ToString("R", CultureInfo.InvariantCulture)),
+          decimal[] values => FormatArray(values, item => item.ToString(CultureInfo.InvariantCulture)),
+          string[] values => FormatArray(values, static item => item),
+          Guid[] values => FormatArray(values, item => item.ToString("D")),
+          byte[][] values => FormatArray(values, item => "\\x" + Convert.ToHexStringLower(item)),
+          DateOnly[] values => FormatArray(values, item => item.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)),
+          DateTime[] values => FormatArray(values, FormatDateTime),
+          DateTimeOffset[] values => FormatArray(values, item => item.ToString(
             "yyyy-MM-dd HH:mm:ss.fffffffzzz",
             CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is JsonElement[] values =>
-          FormatArray(values, static item => item.GetRawText()),
-          SqlValueKind.Object when value.ToObject() is BigInteger[] integers =>
-          FormatArray(integers, integer => integer.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is Int128[] integers =>
-          FormatArray(integers, integer => integer.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is UInt128[] integers =>
-          FormatArray(integers, integer => integer.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is Half[] numbers =>
-          FormatArray(numbers, number => number.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is sbyte[] signedBytes =>
-          FormatArray(signedBytes, item => item.ToString(CultureInfo.InvariantCulture)),
-          SqlValueKind.Object when value.ToObject() is TimeSpan[] durations =>
-          FormatArray(durations, FormatTimeSpan),
-          SqlValueKind.Object when value.ToObject() is char[][] characterArrays =>
-          FormatArray(characterArrays, characters => new string(characters)),
-          SqlValueKind.Object when value.ToObject() is IPAddress[] addresses =>
-          FormatArray(addresses, address => address.ToString()),
-          SqlValueKind.Object when value.ToObject() is PhysicalAddress[] addresses =>
-          FormatArray(addresses, FormatPhysicalAddress),
-          SqlValueKind.Object when value.ToObject() is BitArray[] bitArrays =>
-          FormatArray(bitArrays, FormatBitArray),
-          SqlValueKind.Object when value.ToObject() is Array array && array.Rank == 1 =>
-          FormatUntypedArray(array),
-          _ => value.ToObject() is IFormattable formattable
-          ? formattable.ToString(
-            null,
-            CultureInfo.InvariantCulture)
-          : value.ToObject()?.ToString() ??
-            throw new InvalidOperationException(
-              "Parameter has no text representation."),
+          JsonElement[] values => FormatArray(values, static item => item.GetRawText()),
+          BigInteger[] integers => FormatArray(integers, integer => integer.ToString(CultureInfo.InvariantCulture)),
+          Int128[] integers => FormatArray(integers, integer => integer.ToString(CultureInfo.InvariantCulture)),
+          UInt128[] integers => FormatArray(integers, integer => integer.ToString(CultureInfo.InvariantCulture)),
+          Half[] numbers => FormatArray(numbers, number => number.ToString(CultureInfo.InvariantCulture)),
+          sbyte[] signedBytes => FormatArray(signedBytes, item => item.ToString(CultureInfo.InvariantCulture)),
+          TimeSpan[] durations => FormatArray(durations, FormatTimeSpan),
+          char[][] characterArrays => FormatArray(characterArrays, characters => new string(characters)),
+          IPAddress[] addresses => FormatArray(addresses, address => address.ToString()),
+          PhysicalAddress[] addresses => FormatArray(addresses, FormatPhysicalAddress),
+          BitArray[] bitArrays => FormatArray(bitArrays, FormatBitArray),
+          Array array when array.Rank == 1 => FormatUntypedArray(array),
+          IFormattable formattable => formattable.ToString(null, CultureInfo.InvariantCulture),
+          _ => value?.ToString() ??
+            throw new InvalidOperationException("Parameter has no text representation."),
       };
 
     private static string FormatPoint(PgPoint point) =>

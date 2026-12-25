@@ -523,6 +523,101 @@ public sealed class TdsRowCodecTests
           decoder.Decode<sbyte>(CreateDecoderRow(signed), 0, smallIntColumn, false));
     }
 
+    [TestMethod]
+    public void EmbeddedSingleByteCodePageTablesMatchCodePagesEncodingProvider()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        int[] singleByteCodePages = [437, 850, 874, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258];
+        var allBytes = new byte[256];
+        var longBytes = new byte[512];
+        for (var i = 0; i < 256; i++)
+        {
+            allBytes[i] = (byte)i;
+            longBytes[i] = (byte)i;
+            longBytes[i + 256] = (byte)(255 - i);
+        }
+
+        foreach (var codePage in singleByteCodePages)
+        {
+            var reference = Encoding.GetEncoding(codePage);
+            Assert.AreEqual(
+              reference.GetString(allBytes),
+              TdsCollationCodec.Decode(allBytes, codePage),
+              $"Short buffer mismatch for code page {codePage}.");
+            Assert.AreEqual(
+              reference.GetString(longBytes),
+              TdsCollationCodec.Decode(longBytes, codePage),
+              $"Pooled buffer mismatch for code page {codePage}.");
+        }
+    }
+
+    [TestMethod]
+    [DataRow(932, "日本語")]
+    [DataRow(936, "中文测试")]
+    [DataRow(949, "한국어")]
+    [DataRow(950, "繁體中文")]
+    public void DecodesDbcsCodePages(int codePage, string text)
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        var bytes = Encoding.GetEncoding(codePage).GetBytes(text);
+        Assert.AreEqual(text, TdsCollationCodec.Decode(bytes, codePage));
+        Assert.AreEqual("ASCII-123", TdsCollationCodec.Decode("ASCII-123"u8, codePage));
+    }
+
+    [TestMethod]
+    public void DecodesInt128AndUInt128BoundaryValues()
+    {
+        MsSqlRowDecoder decoder = new();
+        SqlColumn numericColumn = new(
+          "number", TdsDataType.DecimalN, 17, 0, SqlDataFormat.Binary);
+
+        static byte[] EncodeNumeric(bool positive, UInt128 magnitude)
+        {
+            var bytes = new byte[17];
+            bytes[0] = positive ? (byte)1 : (byte)0;
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(1, 8), (ulong)magnitude);
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes.AsSpan(9, 8), (ulong)(magnitude >> 64));
+            return bytes;
+        }
+
+        var maxSql38 = UInt128.Parse("99999999999999999999999999999999999999", CultureInfo.InvariantCulture);
+
+        Assert.AreEqual(
+          Int128.Zero,
+          decoder.Decode<Int128>(CreateDecoderRow(EncodeNumeric(true, 0)), 0, numericColumn, false));
+        Assert.AreEqual(
+          Int128.Zero,
+          decoder.Decode<Int128>(CreateDecoderRow(EncodeNumeric(false, 0)), 0, numericColumn, false));
+        Assert.AreEqual(
+          UInt128.Zero,
+          decoder.Decode<UInt128>(CreateDecoderRow(EncodeNumeric(false, 0)), 0, numericColumn, false));
+        Assert.AreEqual(
+          (Int128)maxSql38,
+          decoder.Decode<Int128>(CreateDecoderRow(EncodeNumeric(true, maxSql38)), 0, numericColumn, false));
+        Assert.AreEqual(
+          -(Int128)maxSql38,
+          decoder.Decode<Int128>(CreateDecoderRow(EncodeNumeric(false, maxSql38)), 0, numericColumn, false));
+        Assert.AreEqual(
+          maxSql38,
+          decoder.Decode<UInt128>(CreateDecoderRow(EncodeNumeric(true, maxSql38)), 0, numericColumn, false));
+        Assert.AreEqual(
+          Int128.MaxValue,
+          decoder.Decode<Int128>(CreateDecoderRow(EncodeNumeric(true, (UInt128)Int128.MaxValue)), 0, numericColumn, false));
+        Assert.AreEqual(
+          Int128.MinValue,
+          decoder.Decode<Int128>(CreateDecoderRow(EncodeNumeric(false, ((UInt128)Int128.MaxValue) + 1)), 0, numericColumn, false));
+        Assert.AreEqual(
+          UInt128.MaxValue,
+          decoder.Decode<UInt128>(CreateDecoderRow(EncodeNumeric(true, UInt128.MaxValue)), 0, numericColumn, false));
+
+        Assert.ThrowsExactly<OverflowException>(() =>
+          decoder.Decode<Int128>(CreateDecoderRow(EncodeNumeric(true, ((UInt128)Int128.MaxValue) + 1)), 0, numericColumn, false));
+        Assert.ThrowsExactly<OverflowException>(() =>
+          decoder.Decode<Int128>(CreateDecoderRow(EncodeNumeric(false, ((UInt128)Int128.MaxValue) + 2)), 0, numericColumn, false));
+        Assert.ThrowsExactly<OverflowException>(() =>
+          decoder.Decode<UInt128>(CreateDecoderRow(EncodeNumeric(false, 1)), 0, numericColumn, false));
+    }
+
     private static void WriteColumn(
         ArrayBufferWriter<byte> response,
         string name,

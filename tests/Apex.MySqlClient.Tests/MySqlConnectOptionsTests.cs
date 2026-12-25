@@ -249,4 +249,29 @@ public sealed class MySqlConnectOptionsTests
             new MySqlConnectOptions { Port = 70000 },
             CancellationToken.None).AsTask().GetAwaiter().GetResult());
     }
+
+    [TestMethod]
+    public async Task RejectsRequiredSslWhenTlsFeatureDisabled()
+    {
+        AppContext.SetSwitch("Apex.SqlClient.EnableTls", false);
+        try
+        {
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(async () =>
+              await MySqlConnection.ConnectAsync(
+                new MySqlConnectOptions { SslMode = MySqlSslMode.Required },
+                CancellationToken.None));
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(async () =>
+              await MySqlConnection.ConnectAsync(
+                new MySqlConnectOptions { SslMode = MySqlSslMode.VerifyCa },
+                CancellationToken.None));
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(async () =>
+              await MySqlConnection.ConnectAsync(
+                new MySqlConnectOptions { SslMode = MySqlSslMode.VerifyIdentity },
+                CancellationToken.None));
+        }
+        finally
+        {
+            AppContext.SetSwitch("Apex.SqlClient.EnableTls", true);
+        }
+    }
 }

@@ -73,6 +73,16 @@ shared ADO.NET adapter implementation.
 - A Microsoft SQL Server physical connection is not returned while a transaction,
   response, or `ATTENTION` drain is active.
 
+## NativeAOT feature switches
+
+`Apex.SqlClient` ships `buildTransitive/Apex.SqlClient.targets` so applications
+publishing with NativeAOT or trimming can opt out of unused subsystems via MSBuild
+properties (all default to `true`):
+
+- `ApexSqlEnableDiagnostics` (`Apex.SqlClient.EnableDiagnostics`): disables and trims Apex `ActivitySource`/`Meter` instrumentation and `Trace` error logging.
+- `ApexSqlEnableExperimentalLowLevelTls` (`Apex.SqlClient.EnableExperimentalLowLevelTls`): trims the experimental .NET 11 `TlsBufferSession` transport while preserving `SslStream`.
+- `ApexSqlEnableTls` (`Apex.SqlClient.EnableTls`): trims `SslStream` and TLS negotiation for plaintext-only deployments on trusted networks. Requiring TLS while disabled throws `NotSupportedException`.
+
 ## Microsoft SQL Server connection contract
 
 - `Apex.MsSqlClient` is a direct TDS implementation and has no runtime

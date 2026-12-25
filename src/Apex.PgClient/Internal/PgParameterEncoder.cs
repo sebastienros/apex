@@ -80,25 +80,25 @@ internal static class PgParameterEncoder
         PgTypeRegistry? typeRegistry) =>
         oid switch
         {
-            16 => [value.Get<bool>() ? (byte)1 : (byte)0],
-            17 => value.ToObject() switch
+            16 => [value.AsBoolean ? (byte)1 : (byte)0],
+            17 => value.Kind switch
             {
-                byte[] bytes => (byte[])bytes.Clone(),
-                ReadOnlyMemory<byte> memory => memory.ToArray(),
+                SqlValueKind.Bytes => (byte[])value.AsBytes.Clone(),
+                SqlValueKind.ReadOnlyMemory => value.AsReadOnlyMemory.ToArray(),
                 _ => Throw<byte[]>(oid, value),
             },
-            20 => WriteInt64(value.Get<long>()),
-            21 => WriteInt16(value.Get<short>()),
-            23 => WriteInt32(value.Get<int>()),
-            25 or 1043 => Encoding.UTF8.GetBytes(value.GetRequired<string>()),
-            700 => WriteInt32(BitConverter.SingleToInt32Bits(value.Get<float>())),
-            701 => WriteInt64(BitConverter.DoubleToInt64Bits(value.Get<double>())),
-            1082 => WriteInt32(value.Get<DateOnly>().DayNumber - s_dateEpoch.DayNumber),
-            1083 => WriteInt64(value.Get<TimeOnly>().Ticks / 10),
+            20 => WriteInt64(value.AsInt64),
+            21 => WriteInt16(value.AsInt16),
+            23 => WriteInt32(value.AsInt32),
+            25 or 1043 => Encoding.UTF8.GetBytes(value.AsString),
+            700 => WriteInt32(BitConverter.SingleToInt32Bits(value.AsSingle)),
+            701 => WriteInt64(BitConverter.DoubleToInt64Bits(value.AsDouble)),
+            1082 => WriteInt32(value.AsDateOnly.DayNumber - s_dateEpoch.DayNumber),
+            1083 => WriteInt64(value.AsTimeOnly.Ticks / 10),
             1114 => WriteInt64(
-                (value.Get<DateTime>().Ticks - s_timestampEpoch.Ticks) / 10),
+                (value.AsDateTime.Ticks - s_timestampEpoch.Ticks) / 10),
             1184 => WriteInt64(ToTimestampTz(value)),
-            2950 => EncodeGuid(value.Get<Guid>()),
+            2950 => EncodeGuid(value.AsGuid),
             114 => Encoding.UTF8.GetBytes(GetJson(value)),
             3802 => EncodeJsonb(value),
             _ when TryGetArrayElementOid(oid, out var elementOid) =>
@@ -126,11 +126,11 @@ internal static class PgParameterEncoder
     {
         DateTimeOffset timestamp = value.Kind switch
         {
-            SqlValueKind.DateTimeOffset => value.Get<DateTimeOffset>(),
-            SqlValueKind.DateTime when value.Get<DateTime>().Kind == DateTimeKind.Utc =>
-                new DateTimeOffset(value.Get<DateTime>()),
+            SqlValueKind.DateTimeOffset => value.AsDateTimeOffset,
+            SqlValueKind.DateTime when value.AsDateTime.Kind == DateTimeKind.Utc =>
+                new DateTimeOffset(value.AsDateTime),
             SqlValueKind.DateTime =>
-                new DateTimeOffset(value.Get<DateTime>().ToUniversalTime()),
+                new DateTimeOffset(value.AsDateTime.ToUniversalTime()),
             _ => Throw<DateTimeOffset>(1184, value),
         };
         return (timestamp.UtcTicks - s_timestampTzEpoch.UtcTicks) / 10;
@@ -153,21 +153,23 @@ internal static class PgParameterEncoder
     }
 
     private static string GetJson(Apex.SqlClient.SqlValue value) =>
-        value.ToObject() switch
+        value.Kind switch
         {
-            string json => json,
-            byte[] json => Encoding.UTF8.GetString(json),
-            ReadOnlyMemory<byte> json => Encoding.UTF8.GetString(json.Span),
-            JsonDocument document => document.RootElement.GetRawText(),
-            JsonElement element => element.GetRawText(),
+            SqlValueKind.String => value.AsString,
+            SqlValueKind.Bytes => Encoding.UTF8.GetString(value.AsBytes),
+            SqlValueKind.ReadOnlyMemory => Encoding.UTF8.GetString(value.AsReadOnlyMemory.Span),
+            SqlValueKind.JsonDocument when value.RawReference is JsonDocument document =>
+                document.RootElement.GetRawText(),
+            SqlValueKind.JsonElement when value.RawReference is JsonElement element =>
+                element.GetRawText(),
             _ => Throw<string>(3802, value),
         };
 
     private static byte[] GetJsonBytes(Apex.SqlClient.SqlValue value) =>
-        value.ToObject() switch
+        value.Kind switch
         {
-            byte[] json => (byte[])json.Clone(),
-            ReadOnlyMemory<byte> json => json.ToArray(),
+            SqlValueKind.Bytes => (byte[])value.AsBytes.Clone(),
+            SqlValueKind.ReadOnlyMemory => value.AsReadOnlyMemory.ToArray(),
             _ => Encoding.UTF8.GetBytes(GetJson(value)),
         };
 

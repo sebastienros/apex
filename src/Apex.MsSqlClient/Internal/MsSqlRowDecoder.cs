@@ -503,249 +503,379 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
         SqlColumn column,
         bool copyReadOnlyMemory)
     {
-        var kind = TypedDecoder<T>.s_kind;
-        switch (kind)
+        if (typeof(T) == typeof(bool))
         {
-            case TypedDecoderKind.Boolean:
-                return Cast<bool, T>(DecodeBoolean(row, ordinal, column));
-            case TypedDecoderKind.NullableBoolean:
-                return Cast<bool?, T>(DecodeNullableBoolean(row, ordinal, column));
-            case TypedDecoderKind.Int16:
-                return Cast<short, T>(DecodeInt16(row, ordinal, column));
-            case TypedDecoderKind.NullableInt16:
-                return Cast<short?, T>(DecodeNullableInt16(row, ordinal, column));
-            case TypedDecoderKind.Int32:
-                return Cast<int, T>(DecodeInt32(row, ordinal, column));
-            case TypedDecoderKind.NullableInt32:
-                return Cast<int?, T>(DecodeNullableInt32(row, ordinal, column));
-            case TypedDecoderKind.Int64:
-                return Cast<long, T>(DecodeInt64(row, ordinal, column));
-            case TypedDecoderKind.NullableInt64:
-                return Cast<long?, T>(DecodeNullableInt64(row, ordinal, column));
-            case TypedDecoderKind.Float:
-                return Cast<float, T>(DecodeFloat(row, ordinal, column));
-            case TypedDecoderKind.NullableFloat:
-                return Cast<float?, T>(DecodeNullableFloat(row, ordinal, column));
-            case TypedDecoderKind.Double:
-                return Cast<double, T>(DecodeDouble(row, ordinal, column));
-            case TypedDecoderKind.NullableDouble:
-                return Cast<double?, T>(DecodeNullableDouble(row, ordinal, column));
-            case TypedDecoderKind.Decimal:
-                return Cast<decimal, T>(DecodeDecimal(row, ordinal, column));
-            case TypedDecoderKind.NullableDecimal:
-                return Cast<decimal?, T>(DecodeNullableDecimal(row, ordinal, column));
-            case TypedDecoderKind.String:
-                return Cast<string?, T>(DecodeString(row, ordinal, column));
-            case TypedDecoderKind.Bytes:
-                return Cast<byte[]?, T>(DecodeBytes(row, ordinal, column));
-            case TypedDecoderKind.ReadOnlyMemory:
-                {
-                    var value =
-                      DecodeReadOnlyMemory(row, ordinal, column);
-                    if (copyReadOnlyMemory)
-                    {
-                        value = value.ToArray();
-                    }
-
-                    return Cast<ReadOnlyMemory<byte>, T>(value);
-                }
-            case TypedDecoderKind.NullableReadOnlyMemory:
-                {
-                    var value =
-                      DecodeNullableReadOnlyMemory(row, ordinal, column);
-                    if (copyReadOnlyMemory && value.HasValue)
-                    {
-                        value = value.Value.ToArray();
-                    }
-
-                    return Cast<ReadOnlyMemory<byte>?, T>(value);
-                }
-            case TypedDecoderKind.Guid:
-                return Cast<Guid, T>(DecodeGuid(row, ordinal, column));
-            case TypedDecoderKind.NullableGuid:
-                return Cast<Guid?, T>(DecodeNullableGuid(row, ordinal, column));
-            case TypedDecoderKind.DateOnly:
-                return Cast<DateOnly, T>(DecodeDateOnly(row, ordinal, column));
-            case TypedDecoderKind.NullableDateOnly:
-                return Cast<DateOnly?, T>(DecodeNullableDateOnly(row, ordinal, column));
-            case TypedDecoderKind.TimeOnly:
-                return Cast<TimeOnly, T>(DecodeTimeOnly(row, ordinal, column));
-            case TypedDecoderKind.NullableTimeOnly:
-                return Cast<TimeOnly?, T>(DecodeNullableTimeOnly(row, ordinal, column));
-            case TypedDecoderKind.DateTime:
-                return Cast<DateTime, T>(DecodeDateTime(row, ordinal, column));
-            case TypedDecoderKind.NullableDateTime:
-                return Cast<DateTime?, T>(DecodeNullableDateTime(row, ordinal, column));
-            case TypedDecoderKind.DateTimeOffset:
-                return Cast<DateTimeOffset, T>(
-                  DecodeDateTimeOffset(row, ordinal, column));
-            case TypedDecoderKind.NullableDateTimeOffset:
-                return Cast<DateTimeOffset?, T>(
-                  DecodeNullableDateTimeOffset(row, ordinal, column));
-            case TypedDecoderKind.JsonElement:
-                return Cast<JsonElement, T>(
-                  DecodeJsonElement(row, ordinal, column));
-            case TypedDecoderKind.NullableJsonElement:
-                return Cast<JsonElement?, T>(
-                  DecodeNullableJsonElement(row, ordinal, column));
-            case TypedDecoderKind.Object:
-                return (T)DecodeObject(row, ordinal, column)!;
-            case TypedDecoderKind.Byte:
-                return Cast<byte, T>(DecodeByte(row, ordinal, column));
-            case TypedDecoderKind.NullableByte:
-                return Cast<byte?, T>(DecodeNullableByte(row, ordinal, column));
-            case TypedDecoderKind.SByte:
-            case TypedDecoderKind.NullableSByte:
-            case TypedDecoderKind.Half:
-            case TypedDecoderKind.NullableHalf:
-            case TypedDecoderKind.BigInteger:
-            case TypedDecoderKind.NullableBigInteger:
-            case TypedDecoderKind.Int128:
-            case TypedDecoderKind.NullableInt128:
-            case TypedDecoderKind.UInt128:
-            case TypedDecoderKind.NullableUInt128:
-            case TypedDecoderKind.TimeSpan:
-            case TypedDecoderKind.NullableTimeSpan:
-            case TypedDecoderKind.Char:
-            case TypedDecoderKind.NullableChar:
-            case TypedDecoderKind.Chars:
-            case TypedDecoderKind.IPAddress:
-            case TypedDecoderKind.PhysicalAddress:
-            case TypedDecoderKind.BitArray:
-                return DecodeAlternative<T>(row, ordinal, column, kind);
-            default:
-                throw CreateInvalidCast(
-                  checked((byte)column.TypeId),
-                  typeof(T));
+            return Cast<bool, T>(DecodeBoolean(row, ordinal, column));
         }
+
+        if (typeof(T) == typeof(bool?))
+        {
+            return Cast<bool?, T>(DecodeNullableBoolean(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(short))
+        {
+            return Cast<short, T>(DecodeInt16(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(short?))
+        {
+            return Cast<short?, T>(DecodeNullableInt16(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(int))
+        {
+            return Cast<int, T>(DecodeInt32(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(int?))
+        {
+            return Cast<int?, T>(DecodeNullableInt32(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(long))
+        {
+            return Cast<long, T>(DecodeInt64(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(long?))
+        {
+            return Cast<long?, T>(DecodeNullableInt64(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(float))
+        {
+            return Cast<float, T>(DecodeFloat(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(float?))
+        {
+            return Cast<float?, T>(DecodeNullableFloat(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(double))
+        {
+            return Cast<double, T>(DecodeDouble(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(double?))
+        {
+            return Cast<double?, T>(DecodeNullableDouble(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(decimal))
+        {
+            return Cast<decimal, T>(DecodeDecimal(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(decimal?))
+        {
+            return Cast<decimal?, T>(DecodeNullableDecimal(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(string))
+        {
+            return Cast<string?, T>(DecodeString(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(byte[]))
+        {
+            return Cast<byte[]?, T>(DecodeBytes(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(ReadOnlyMemory<byte>))
+        {
+            var value = DecodeReadOnlyMemory(row, ordinal, column);
+            if (copyReadOnlyMemory)
+            {
+                value = value.ToArray();
+            }
+
+            return Cast<ReadOnlyMemory<byte>, T>(value);
+        }
+
+        if (typeof(T) == typeof(ReadOnlyMemory<byte>?))
+        {
+            var value = DecodeNullableReadOnlyMemory(row, ordinal, column);
+            if (copyReadOnlyMemory && value.HasValue)
+            {
+                value = value.Value.ToArray();
+            }
+
+            return Cast<ReadOnlyMemory<byte>?, T>(value);
+        }
+
+        if (typeof(T) == typeof(Guid))
+        {
+            return Cast<Guid, T>(DecodeGuid(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(Guid?))
+        {
+            return Cast<Guid?, T>(DecodeNullableGuid(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(DateOnly))
+        {
+            return Cast<DateOnly, T>(DecodeDateOnly(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(DateOnly?))
+        {
+            return Cast<DateOnly?, T>(DecodeNullableDateOnly(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(TimeOnly))
+        {
+            return Cast<TimeOnly, T>(DecodeTimeOnly(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(TimeOnly?))
+        {
+            return Cast<TimeOnly?, T>(DecodeNullableTimeOnly(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(DateTime))
+        {
+            return Cast<DateTime, T>(DecodeDateTime(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(DateTime?))
+        {
+            return Cast<DateTime?, T>(DecodeNullableDateTime(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(DateTimeOffset))
+        {
+            return Cast<DateTimeOffset, T>(DecodeDateTimeOffset(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(DateTimeOffset?))
+        {
+            return Cast<DateTimeOffset?, T>(DecodeNullableDateTimeOffset(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(JsonElement))
+        {
+            return Cast<JsonElement, T>(DecodeJsonElement(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(JsonElement?))
+        {
+            return Cast<JsonElement?, T>(DecodeNullableJsonElement(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(object))
+        {
+            return (T)DecodeObject(row, ordinal, column)!;
+        }
+
+        if (typeof(T) == typeof(byte))
+        {
+            return Cast<byte, T>(DecodeByte(row, ordinal, column));
+        }
+
+        if (typeof(T) == typeof(byte?))
+        {
+            return Cast<byte?, T>(DecodeNullableByte(row, ordinal, column));
+        }
+
+        return DecodeAlternative<T>(row, ordinal, column);
     }
 
     private T DecodeAlternative<T>(
         ReadOnlyMemory<byte> row,
         int ordinal,
-        SqlColumn column,
-        TypedDecoderKind kind)
+        SqlColumn column)
     {
         var requestedType = typeof(T);
         byte type = checked((byte)column.TypeId);
-        switch (kind)
+
+        if (typeof(T) == typeof(sbyte) || typeof(T) == typeof(sbyte?))
         {
-            case TypedDecoderKind.SByte:
-            case TypedDecoderKind.NullableSByte:
-                EnsureType(
-                  column,
-                  type is TdsDataType.Int1 or TdsDataType.Int2 ||
-                  type == TdsDataType.IntN && column.TypeSize is 1 or 2,
-                  requestedType);
-                break;
-            case TypedDecoderKind.Half:
-            case TypedDecoderKind.NullableHalf:
-                EnsureType(
-                  column,
-                  type == TdsDataType.Float4 ||
-                  type == TdsDataType.FloatN && column.TypeSize == 4,
-                  requestedType);
-                break;
-            case TypedDecoderKind.BigInteger:
-            case TypedDecoderKind.NullableBigInteger:
-            case TypedDecoderKind.Int128:
-            case TypedDecoderKind.NullableInt128:
-            case TypedDecoderKind.UInt128:
-            case TypedDecoderKind.NullableUInt128:
-                EnsureType(
-                  column,
-                  type is (TdsDataType.Decimal or TdsDataType.Numeric or
-                    TdsDataType.DecimalN or TdsDataType.NumericN) &&
-                    (byte)column.TypeModifier == 0,
-                  requestedType);
-                break;
-            case TypedDecoderKind.TimeSpan:
-            case TypedDecoderKind.NullableTimeSpan:
-                EnsureType(column, type == TdsDataType.Time, requestedType);
-                break;
-            case TypedDecoderKind.Char:
-            case TypedDecoderKind.NullableChar:
-            case TypedDecoderKind.Chars:
-            case TypedDecoderKind.IPAddress:
-            case TypedDecoderKind.BitArray:
-                EnsureType(column, IsStringType(type), requestedType);
-                break;
-            case TypedDecoderKind.PhysicalAddress:
-                EnsureType(column, IsBinaryType(type), requestedType);
-                break;
-            default:
-                throw CreateInvalidCast(type, requestedType);
+            EnsureType(
+              column,
+              type is TdsDataType.Int1 or TdsDataType.Int2 ||
+              type == TdsDataType.IntN && column.TypeSize is 1 or 2,
+              requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            sbyte signedByte = bytes.Length switch
+            {
+                1 => checked((sbyte)bytes[0]),
+                2 => checked((sbyte)ReadInt16(bytes)),
+                _ => throw CreateInvalidCast(type, requestedType),
+            };
+            return CastAlternative<T, sbyte>(signedByte);
         }
 
+        if (typeof(T) == typeof(Half) || typeof(T) == typeof(Half?))
+        {
+            EnsureType(
+              column,
+              type == TdsDataType.Float4 ||
+              type == TdsDataType.FloatN && column.TypeSize == 4,
+              requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, Half>(checked((Half)ReadSingle(bytes)));
+        }
+
+        if (typeof(T) == typeof(BigInteger) || typeof(T) == typeof(BigInteger?))
+        {
+            EnsureIntegralNumericType(column, type, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, BigInteger>(DecodeBigInteger(bytes));
+        }
+
+        if (typeof(T) == typeof(Int128) || typeof(T) == typeof(Int128?))
+        {
+            EnsureIntegralNumericType(column, type, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, Int128>(DecodeInt128(bytes));
+        }
+
+        if (typeof(T) == typeof(UInt128) || typeof(T) == typeof(UInt128?))
+        {
+            EnsureIntegralNumericType(column, type, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, UInt128>(DecodeUInt128(bytes));
+        }
+
+        if (typeof(T) == typeof(TimeSpan) || typeof(T) == typeof(TimeSpan?))
+        {
+            EnsureType(column, type == TdsDataType.Time, requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return CastAlternative<T, TimeSpan>(
+              DecodeTime(bytes, (byte)column.TypeModifier).ToTimeSpan());
+        }
+
+        if (typeof(T) == typeof(char) || typeof(T) == typeof(char?))
+        {
+            EnsureType(column, IsStringType(type), requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            string characterText = DecodeStringValue(bytes, column);
+            char character = characterText.Length == 1
+              ? characterText[0]
+              : throw CreateInvalidCast(type, requestedType);
+            return CastAlternative<T, char>(character);
+        }
+
+        if (typeof(T) == typeof(char[]))
+        {
+            EnsureType(column, IsStringType(type), requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return (T)(object)DecodeStringValue(bytes, column).ToCharArray();
+        }
+
+        if (typeof(T) == typeof(IPAddress))
+        {
+            EnsureType(column, IsStringType(type), requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return (T)(object)IPAddress.Parse(DecodeStringValue(bytes, column));
+        }
+
+        if (typeof(T) == typeof(PhysicalAddress))
+        {
+            EnsureType(column, IsBinaryType(type), requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            return (T)(object)new PhysicalAddress(bytes.ToArray());
+        }
+
+        if (typeof(T) == typeof(BitArray))
+        {
+            EnsureType(column, IsStringType(type), requestedType);
+            if (!TryGetAlternativeBytes<T>(row, ordinal, out var bytes))
+            {
+                return default!;
+            }
+
+            string bitText = DecodeStringValue(bytes, column);
+            var bits = new BitArray(bitText.Length);
+            for (var i = 0; i < bitText.Length; i++)
+            {
+                bits[i] = bitText[i] switch
+                {
+                    '0' => false,
+                    '1' => true,
+                    _ => throw CreateInvalidCast(type, requestedType),
+                };
+            }
+
+            return (T)(object)bits;
+        }
+
+        throw CreateInvalidCast(type, requestedType);
+    }
+
+    private static void EnsureIntegralNumericType(
+        SqlColumn column,
+        byte type,
+        Type requestedType) =>
+      EnsureType(
+        column,
+        type is (TdsDataType.Decimal or TdsDataType.Numeric or
+          TdsDataType.DecimalN or TdsDataType.NumericN) &&
+          (byte)column.TypeModifier == 0,
+        requestedType);
+
+    private static bool TryGetAlternativeBytes<T>(
+        ReadOnlyMemory<byte> row,
+        int ordinal,
+        out ReadOnlySpan<byte> bytes)
+    {
         var field = GetField(row, ordinal);
         if (field.IsNull)
         {
             if (default(T) is null)
             {
-                return default!;
+                bytes = default;
+                return false;
             }
 
             throw new InvalidCastException($"Column {ordinal} contains NULL.");
         }
 
-        var bytes = field.Value.Span;
-        switch (kind)
-        {
-            case TypedDecoderKind.SByte:
-            case TypedDecoderKind.NullableSByte:
-                sbyte signedByte = bytes.Length switch
-                {
-                    1 => checked((sbyte)bytes[0]),
-                    2 => checked((sbyte)ReadInt16(bytes)),
-                    _ => throw CreateInvalidCast(type, requestedType),
-                };
-                return CastAlternative<T, sbyte>(signedByte);
-            case TypedDecoderKind.Half:
-            case TypedDecoderKind.NullableHalf:
-                return CastAlternative<T, Half>(checked((Half)ReadSingle(bytes)));
-            case TypedDecoderKind.BigInteger:
-            case TypedDecoderKind.NullableBigInteger:
-                return CastAlternative<T, BigInteger>(DecodeBigInteger(bytes));
-            case TypedDecoderKind.Int128:
-            case TypedDecoderKind.NullableInt128:
-                return CastAlternative<T, Int128>(checked((Int128)DecodeBigInteger(bytes)));
-            case TypedDecoderKind.UInt128:
-            case TypedDecoderKind.NullableUInt128:
-                return CastAlternative<T, UInt128>(checked((UInt128)DecodeBigInteger(bytes)));
-            case TypedDecoderKind.TimeSpan:
-            case TypedDecoderKind.NullableTimeSpan:
-                return CastAlternative<T, TimeSpan>(
-                  DecodeTime(bytes, (byte)column.TypeModifier).ToTimeSpan());
-            case TypedDecoderKind.Char:
-            case TypedDecoderKind.NullableChar:
-                string characterText = DecodeStringValue(bytes, column);
-                char character = characterText.Length == 1
-                  ? characterText[0]
-                  : throw CreateInvalidCast(type, requestedType);
-                return CastAlternative<T, char>(character);
-            case TypedDecoderKind.Chars:
-                return (T)(object)DecodeStringValue(bytes, column).ToCharArray();
-            case TypedDecoderKind.IPAddress:
-                return (T)(object)IPAddress.Parse(DecodeStringValue(bytes, column));
-            case TypedDecoderKind.PhysicalAddress:
-                return (T)(object)new PhysicalAddress(bytes.ToArray());
-            case TypedDecoderKind.BitArray:
-                string bitText = DecodeStringValue(bytes, column);
-                var bits = new BitArray(bitText.Length);
-                for (var i = 0; i < bitText.Length; i++)
-                {
-                    bits[i] = bitText[i] switch
-                    {
-                        '0' => false,
-                        '1' => true,
-                        _ => throw CreateInvalidCast(type, requestedType),
-                    };
-                }
-
-                return (T)(object)bits;
-            default:
-                throw CreateInvalidCast(type, requestedType);
-        }
+        bytes = field.Value.Span;
+        return true;
     }
 
     private static T CastAlternative<T, TValue>(TValue value)
@@ -769,6 +899,71 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
 
         BigInteger result = new(value[1..], isUnsigned: true, isBigEndian: false);
         return value[0] == 0 ? -result : result;
+    }
+
+    private static UInt128 DecodeNumericMagnitude128(ReadOnlySpan<byte> value, out bool negative)
+    {
+        if (value.IsEmpty)
+        {
+            throw new InvalidDataException("Invalid SQL Server numeric value.");
+        }
+
+        negative = value[0] == 0;
+        var magnitude = value[1..];
+        if (magnitude.Length > 16)
+        {
+            for (var i = 16; i < magnitude.Length; i++)
+            {
+                if (magnitude[i] != 0)
+                {
+                    throw new OverflowException("SQL Server numeric value does not fit in a 128-bit integer.");
+                }
+            }
+
+            magnitude = magnitude[..16];
+        }
+
+        Span<byte> padded = stackalloc byte[16];
+        magnitude.CopyTo(padded);
+        return BinaryPrimitives.ReadUInt128LittleEndian(padded);
+    }
+
+    private static Int128 DecodeInt128(ReadOnlySpan<byte> value)
+    {
+        var magnitude = DecodeNumericMagnitude128(value, out var negative);
+        if (!negative)
+        {
+            if (magnitude > (UInt128)Int128.MaxValue)
+            {
+                throw new OverflowException("SQL Server numeric value overflows Int128.");
+            }
+
+            return (Int128)magnitude;
+        }
+
+        if (magnitude == 0)
+        {
+            return Int128.Zero;
+        }
+
+        UInt128 minMagnitude = (UInt128)Int128.MaxValue + 1;
+        if (magnitude > minMagnitude)
+        {
+            throw new OverflowException("SQL Server numeric value overflows Int128.");
+        }
+
+        return magnitude == minMagnitude ? Int128.MinValue : -(Int128)magnitude;
+    }
+
+    private static UInt128 DecodeUInt128(ReadOnlySpan<byte> value)
+    {
+        var magnitude = DecodeNumericMagnitude128(value, out var negative);
+        if (negative && magnitude != 0)
+        {
+            throw new OverflowException("SQL Server numeric value overflows UInt128.");
+        }
+
+        return magnitude;
     }
 
     private static byte DecodeByte(
@@ -1349,328 +1544,6 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static TTo Cast<TFrom, TTo>(TFrom value) =>
       Unsafe.As<TFrom, TTo>(ref value);
-
-    private static class TypedDecoder<T>
-    {
-        internal static readonly TypedDecoderKind s_kind = ResolveTypedDecoder<T>();
-    }
-
-    private static TypedDecoderKind ResolveTypedDecoder<T>()
-    {
-        var type = typeof(T);
-        if (type == typeof(bool))
-        {
-            return TypedDecoderKind.Boolean;
-        }
-
-        if (type == typeof(bool?))
-        {
-            return TypedDecoderKind.NullableBoolean;
-        }
-
-        if (type == typeof(short))
-        {
-            return TypedDecoderKind.Int16;
-        }
-
-        if (type == typeof(short?))
-        {
-            return TypedDecoderKind.NullableInt16;
-        }
-
-        if (type == typeof(int))
-        {
-            return TypedDecoderKind.Int32;
-        }
-
-        if (type == typeof(int?))
-        {
-            return TypedDecoderKind.NullableInt32;
-        }
-
-        if (type == typeof(long))
-        {
-            return TypedDecoderKind.Int64;
-        }
-
-        if (type == typeof(long?))
-        {
-            return TypedDecoderKind.NullableInt64;
-        }
-
-        if (type == typeof(float))
-        {
-            return TypedDecoderKind.Float;
-        }
-
-        if (type == typeof(float?))
-        {
-            return TypedDecoderKind.NullableFloat;
-        }
-
-        if (type == typeof(double))
-        {
-            return TypedDecoderKind.Double;
-        }
-
-        if (type == typeof(double?))
-        {
-            return TypedDecoderKind.NullableDouble;
-        }
-
-        if (type == typeof(decimal))
-        {
-            return TypedDecoderKind.Decimal;
-        }
-
-        if (type == typeof(decimal?))
-        {
-            return TypedDecoderKind.NullableDecimal;
-        }
-
-        if (type == typeof(string))
-        {
-            return TypedDecoderKind.String;
-        }
-
-        if (type == typeof(byte[]))
-        {
-            return TypedDecoderKind.Bytes;
-        }
-
-        if (type == typeof(ReadOnlyMemory<byte>))
-        {
-            return TypedDecoderKind.ReadOnlyMemory;
-        }
-
-        if (type == typeof(ReadOnlyMemory<byte>?))
-        {
-            return TypedDecoderKind.NullableReadOnlyMemory;
-        }
-
-        if (type == typeof(Guid))
-        {
-            return TypedDecoderKind.Guid;
-        }
-
-        if (type == typeof(Guid?))
-        {
-            return TypedDecoderKind.NullableGuid;
-        }
-
-        if (type == typeof(DateOnly))
-        {
-            return TypedDecoderKind.DateOnly;
-        }
-
-        if (type == typeof(DateOnly?))
-        {
-            return TypedDecoderKind.NullableDateOnly;
-        }
-
-        if (type == typeof(TimeOnly))
-        {
-            return TypedDecoderKind.TimeOnly;
-        }
-
-        if (type == typeof(TimeOnly?))
-        {
-            return TypedDecoderKind.NullableTimeOnly;
-        }
-
-        if (type == typeof(DateTime))
-        {
-            return TypedDecoderKind.DateTime;
-        }
-
-        if (type == typeof(DateTime?))
-        {
-            return TypedDecoderKind.NullableDateTime;
-        }
-
-        if (type == typeof(DateTimeOffset))
-        {
-            return TypedDecoderKind.DateTimeOffset;
-        }
-
-        if (type == typeof(DateTimeOffset?))
-        {
-            return TypedDecoderKind.NullableDateTimeOffset;
-        }
-
-        if (type == typeof(JsonElement))
-        {
-            return TypedDecoderKind.JsonElement;
-        }
-
-        if (type == typeof(JsonElement?))
-        {
-            return TypedDecoderKind.NullableJsonElement;
-        }
-
-        if (type == typeof(object))
-        {
-            return TypedDecoderKind.Object;
-        }
-
-        if (type == typeof(byte))
-        {
-            return TypedDecoderKind.Byte;
-        }
-
-        if (type == typeof(byte?))
-        {
-            return TypedDecoderKind.NullableByte;
-        }
-
-        if (type == typeof(sbyte))
-        {
-            return TypedDecoderKind.SByte;
-        }
-
-        if (type == typeof(sbyte?))
-        {
-            return TypedDecoderKind.NullableSByte;
-        }
-
-        if (type == typeof(Half))
-        {
-            return TypedDecoderKind.Half;
-        }
-
-        if (type == typeof(Half?))
-        {
-            return TypedDecoderKind.NullableHalf;
-        }
-
-        if (type == typeof(BigInteger))
-        {
-            return TypedDecoderKind.BigInteger;
-        }
-
-        if (type == typeof(BigInteger?))
-        {
-            return TypedDecoderKind.NullableBigInteger;
-        }
-
-        if (type == typeof(Int128))
-        {
-            return TypedDecoderKind.Int128;
-        }
-
-        if (type == typeof(Int128?))
-        {
-            return TypedDecoderKind.NullableInt128;
-        }
-
-        if (type == typeof(UInt128))
-        {
-            return TypedDecoderKind.UInt128;
-        }
-
-        if (type == typeof(UInt128?))
-        {
-            return TypedDecoderKind.NullableUInt128;
-        }
-
-        if (type == typeof(TimeSpan))
-        {
-            return TypedDecoderKind.TimeSpan;
-        }
-
-        if (type == typeof(TimeSpan?))
-        {
-            return TypedDecoderKind.NullableTimeSpan;
-        }
-
-        if (type == typeof(char))
-        {
-            return TypedDecoderKind.Char;
-        }
-
-        if (type == typeof(char?))
-        {
-            return TypedDecoderKind.NullableChar;
-        }
-
-        if (type == typeof(char[]))
-        {
-            return TypedDecoderKind.Chars;
-        }
-
-        if (type == typeof(IPAddress))
-        {
-            return TypedDecoderKind.IPAddress;
-        }
-
-        if (type == typeof(PhysicalAddress))
-        {
-            return TypedDecoderKind.PhysicalAddress;
-        }
-
-        if (type == typeof(BitArray))
-        {
-            return TypedDecoderKind.BitArray;
-        }
-
-        return TypedDecoderKind.Unsupported;
-    }
-
-    private enum TypedDecoderKind : byte
-    {
-        Unsupported,
-        Boolean,
-        NullableBoolean,
-        Int16,
-        NullableInt16,
-        Int32,
-        NullableInt32,
-        Int64,
-        NullableInt64,
-        Float,
-        NullableFloat,
-        Double,
-        NullableDouble,
-        Decimal,
-        NullableDecimal,
-        String,
-        Bytes,
-        ReadOnlyMemory,
-        NullableReadOnlyMemory,
-        Guid,
-        NullableGuid,
-        DateOnly,
-        NullableDateOnly,
-        TimeOnly,
-        NullableTimeOnly,
-        DateTime,
-        NullableDateTime,
-        DateTimeOffset,
-        NullableDateTimeOffset,
-        JsonElement,
-        NullableJsonElement,
-        Object,
-        Byte,
-        NullableByte,
-        SByte,
-        NullableSByte,
-        Half,
-        NullableHalf,
-        BigInteger,
-        NullableBigInteger,
-        Int128,
-        NullableInt128,
-        UInt128,
-        NullableUInt128,
-        TimeSpan,
-        NullableTimeSpan,
-        Char,
-        NullableChar,
-        Chars,
-        IPAddress,
-        PhysicalAddress,
-        BitArray,
-    }
 
     private readonly record struct Field(
         ReadOnlyMemory<byte> Value,

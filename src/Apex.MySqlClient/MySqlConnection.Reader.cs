@@ -475,6 +475,12 @@ public sealed partial class MySqlConnection
             return _decoder!.DecodeDouble(_current.Memory, ordinal, _columns[ordinal]);
         }
 
+        public decimal GetDecimal(int ordinal)
+        {
+            EnsureCurrent();
+            return _decoder!.DecodeDecimal(_current.Memory, ordinal, _columns[ordinal]);
+        }
+
         public string GetString(int ordinal)
         {
             EnsureCurrent();

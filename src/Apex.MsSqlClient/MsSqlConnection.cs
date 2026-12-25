@@ -806,7 +806,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
           ? SqlClientDiagnostics.StartQuery(
             "sqlserver",
             _database,
@@ -858,14 +858,15 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   System.Diagnostics.Stopwatch.GetElapsedTime(started),
                   "sqlserver",
                   operation,
@@ -897,7 +898,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
             for (var i = 0; i < count; i++)
             {
                 ObjectDisposedException.ThrowIf(IsTransportClosed || _commandGate.WasAbortedOnClose, this);
-                using var activity = diagnosticsEnabled
+                var activity = diagnosticsEnabled
                   ? SqlClientDiagnostics.StartQuery(
                     "sqlserver",
                     _database,
@@ -927,7 +928,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 catch (Exception exception)
                 {
                     itemError = exception;
-                    activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+                    SqlClientDiagnostics.SetError(activity, exception.Message);
                     if (IsFatalConnectionError(exception))
                     {
                         MarkBroken();
@@ -946,7 +947,8 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 {
                     if (diagnosticsEnabled)
                     {
-                        SqlClientDiagnostics.RecordQuery(
+                        SqlClientDiagnostics.FinishQuery(
+                            activity,
                             System.Diagnostics.Stopwatch.GetElapsedTime(started),
                             "sqlserver",
                             operation,
@@ -1014,7 +1016,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? statement.Operation : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
           ? SqlClientDiagnostics.StartQuery(
             "sqlserver",
             _database,
@@ -1066,14 +1068,15 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   System.Diagnostics.Stopwatch.GetElapsedTime(started),
                   "sqlserver",
                   operation,
@@ -1640,7 +1643,22 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         return TdsPreLogin.Parse(response.Payload.Span);
     }
 
-    private static async ValueTask<Stream> UpgradeToTlsAsync(
+    private static ValueTask<Stream> UpgradeToTlsAsync(
+        Stream stream,
+        MsSqlConnectOptions options,
+        bool encapsulateHandshake,
+        CancellationToken cancellationToken)
+    {
+        if (!SqlClientFeatures.EnableTls)
+        {
+            throw new NotSupportedException(
+              "TLS support is disabled because the 'Apex.SqlClient.EnableTls' feature switch is set to false.");
+        }
+
+        return UpgradeToTlsCoreAsync(stream, options, encapsulateHandshake, cancellationToken);
+    }
+
+    private static async ValueTask<Stream> UpgradeToTlsCoreAsync(
         Stream stream,
         MsSqlConnectOptions options,
         bool encapsulateHandshake,
@@ -1655,9 +1673,16 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
           (options.TrustServerCertificate && options.EncryptionMode != MsSqlEncryptionMode.Strict
             ? static (_, _, _, _) => true
             : null);
-        var certificates = options.ClientCertificates.Count == 0
-          ? null
-          : new X509CertificateCollection(options.ClientCertificates.ToArray());
+        X509CertificateCollection? certificates = null;
+        if (options.ClientCertificates.Count > 0)
+        {
+            certificates = new X509CertificateCollection();
+            for (var i = 0; i < options.ClientCertificates.Count; i++)
+            {
+                _ = certificates.Add(options.ClientCertificates[i]);
+            }
+        }
+
         SslClientAuthenticationOptions authentication = new()
         {
             TargetHost = string.IsNullOrWhiteSpace(options.TlsHostName)
@@ -1676,6 +1701,12 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         if (options.UseExperimentalLowLevelTls)
         {
 #if NET11_0_OR_GREATER
+            if (!SqlClientFeatures.EnableExperimentalLowLevelTls)
+            {
+                throw new NotSupportedException(
+                  "Experimental low-level TLS is disabled because the 'Apex.SqlClient.EnableExperimentalLowLevelTls' feature switch is set to false.");
+            }
+
             LowLevelTlsStream tls = await LowLevelTlsStream.AuthenticateAsClientAsync(
                 transport,
                 authentication,
@@ -1952,7 +1983,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
           ? SqlClientDiagnostics.StartQuery(
             "sqlserver",
             _database,
@@ -1997,14 +2028,15 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   System.Diagnostics.Stopwatch.GetElapsedTime(started),
                   "sqlserver",
                   operation,
@@ -2022,7 +2054,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
           ? SqlClientDiagnostics.StartQuery(
             "sqlserver",
             _database,
@@ -2067,14 +2099,15 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   System.Diagnostics.Stopwatch.GetElapsedTime(started),
                   "sqlserver",
                   operation,
@@ -2120,7 +2153,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
           ? SqlClientDiagnostics.StartQuery(
             "sqlserver",
             _database,
@@ -2165,14 +2198,15 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   System.Diagnostics.Stopwatch.GetElapsedTime(started),
                   "sqlserver",
                   operation,
@@ -2190,7 +2224,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         var diagnosticsEnabled = SqlClientDiagnostics.IsEnabled;
         var operation = diagnosticsEnabled ? GetOperation(sql) : string.Empty;
-        using var activity = diagnosticsEnabled
+        var activity = diagnosticsEnabled
           ? SqlClientDiagnostics.StartQuery(
             "sqlserver",
             _database,
@@ -2235,14 +2269,15 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             error = exception;
-            activity?.SetStatus(System.Diagnostics.ActivityStatusCode.Error, exception.Message);
+            SqlClientDiagnostics.SetError(activity, exception.Message);
             throw;
         }
         finally
         {
             if (diagnosticsEnabled)
             {
-                SqlClientDiagnostics.RecordQuery(
+                SqlClientDiagnostics.FinishQuery(
+                  activity,
                   System.Diagnostics.Stopwatch.GetElapsedTime(started),
                   "sqlserver",
                   operation,
@@ -2509,17 +2544,20 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
             return;
         }
 
-        foreach (var handler in handlers.GetInvocationList().Cast<Action<T>>())
+        foreach (var entry in handlers.GetInvocationList())
         {
             try
             {
-                handler(value);
+                ((Action<T>)entry)(value);
             }
             catch (Exception exception)
             {
-                System.Diagnostics.Trace.TraceError(
-                  "Apex SQL client event handler failed: {0}",
-                  exception);
+                if (SqlClientFeatures.EnableDiagnostics)
+                {
+                    System.Diagnostics.Trace.TraceError(
+                      "Apex SQL client event handler failed: {0}",
+                      exception);
+                }
             }
         }
     }
@@ -2672,6 +2710,12 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         }
 
         ArgumentNullException.ThrowIfNull(options.ClientCertificates);
+        if (!SqlClientFeatures.EnableTls &&
+            options.EncryptionMode is MsSqlEncryptionMode.Require or MsSqlEncryptionMode.Strict)
+        {
+            throw new NotSupportedException(
+              "TLS support is disabled because the 'Apex.SqlClient.EnableTls' feature switch is set to false.");
+        }
     }
 
     internal sealed class AttentionState

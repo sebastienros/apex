@@ -19,5 +19,5 @@ internal static class ConnectionStringQueryParser
     }
 
     private static string Decode(string value) =>
-      Uri.UnescapeDataString(value.Replace("+", " ", StringComparison.Ordinal));
+      ConnectionUriParser.UnescapeDataString(value, plusAsSpace: true);
 }

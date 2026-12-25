@@ -173,4 +173,23 @@ public sealed class PgConnectOptionsTests
         Assert.ThrowsExactly<FormatException>(() => PgConnectOptions.Parse("host='unterminated"));
         Assert.ThrowsExactly<FormatException>(() => PgConnectOptions.Parse("host=value\\"));
     }
+
+    [TestMethod]
+    public async Task RejectsRequiredSslWhenTlsFeatureDisabled()
+    {
+        AppContext.SetSwitch("Apex.SqlClient.EnableTls", false);
+        try
+        {
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(async () =>
+              await PgClient.ConnectAsync(new PgConnectOptions { SslMode = PgSslMode.Require }));
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(async () =>
+              await PgClient.ConnectAsync(new PgConnectOptions { SslMode = PgSslMode.VerifyCa }));
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(async () =>
+              await PgClient.ConnectAsync(new PgConnectOptions { SslMode = PgSslMode.VerifyFull }));
+        }
+        finally
+        {
+            AppContext.SetSwitch("Apex.SqlClient.EnableTls", true);
+        }
+    }
 }
