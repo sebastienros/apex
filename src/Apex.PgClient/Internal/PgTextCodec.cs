@@ -92,8 +92,7 @@ internal static class PgTextCodec
         : throw new FormatException("Invalid PostgreSQL FLOAT8 value.");
 
     internal static decimal DecodeDecimal(ReadOnlySpan<byte> value) =>
-      Utf8Parser.TryParse(value, out decimal parsed, out var consumed) &&
-      consumed == value.Length
+      decimal.TryParse(value, FloatTextStyles, CultureInfo.InvariantCulture, out var parsed)
         ? parsed
         : throw new FormatException("Invalid PostgreSQL NUMERIC value.");
 
@@ -185,7 +184,7 @@ internal static class PgTextCodec
       DecodeInet(value).Address;
 
     internal static PhysicalAddress DecodePhysicalAddress(ReadOnlySpan<byte> value) =>
-      PhysicalAddress.Parse(DecodeString(value));
+      ParsePhysicalAddress(DecodeString(value));
 
     internal static BitArray DecodeBitArray(ReadOnlySpan<byte> value)
     {
@@ -294,7 +293,7 @@ internal static class PgTextCodec
           23 => ParseInt32(text),
           26 or 142 or 2278 =>
           throw new PgUnsupportedTypeException(typeId),
-          774 or 829 => PhysicalAddress.Parse(text),
+          774 or 829 => ParsePhysicalAddress(text),
           1560 or 1562 => DecodeBitArray(utf8.Span),
           700 => ParseFloat(text),
           701 => ParseDouble(text),
@@ -438,7 +437,7 @@ internal static class PgTextCodec
           718 => ConvertValue<TElement, PgCircle>(ParseCircle(text), elementType),
           869 => ConvertInet<TElement>(ParseInet(text), elementType),
           774 or 829 => ConvertReference<TElement, PhysicalAddress>(
-            PhysicalAddress.Parse(text), elementType),
+            ParsePhysicalAddress(text), elementType),
           1560 or 1562 => ConvertReference<TElement, BitArray>(
             DecodeBitArray(s_utf8.GetBytes(text)), elementType),
           114 or 3802 => ConvertValue<TElement, JsonElement>(ParseJson(text), elementType),
@@ -911,6 +910,64 @@ internal static class PgTextCodec
 
         return (networkAddress, prefix);
     }
+
+    private static PhysicalAddress ParsePhysicalAddress(string text)
+    {
+        var span = text.AsSpan();
+        var bytes = span.Length switch
+        {
+            12 => TryParsePhysicalAddressBytes(span, 6, 6, '\0'),
+            16 => TryParsePhysicalAddressBytes(span, 8, 8, '\0'),
+            17 when span[2] is ':' or '-' => TryParsePhysicalAddressBytes(span, 6, 1, span[2]),
+            17 when span[8] is ':' or '-' => TryParsePhysicalAddressBytes(span, 8, 4, span[8]),
+            23 when span[2] is ':' or '-' => TryParsePhysicalAddressBytes(span, 8, 1, span[2]),
+            14 when span[4] is '.' or ':' or '-' => TryParsePhysicalAddressBytes(span, 6, 2, span[4]),
+            19 when span[4] is '.' or ':' or '-' => TryParsePhysicalAddressBytes(span, 8, 2, span[4]),
+            13 when span[6] is ':' or '-' => TryParsePhysicalAddressBytes(span, 6, 3, span[6]),
+            _ => null,
+        };
+
+        return bytes is not null
+          ? new PhysicalAddress(bytes)
+          : throw new FormatException("Invalid PostgreSQL MACADDR value.");
+    }
+
+    private static byte[]? TryParsePhysicalAddressBytes(
+        ReadOnlySpan<char> text,
+        int byteCount,
+        int bytesPerGroup,
+        char separator)
+    {
+        var result = new byte[byteCount];
+        var position = 0;
+        for (var i = 0; i < byteCount; i++)
+        {
+            if (i > 0 && (i % bytesPerGroup) == 0 && text[position++] != separator)
+            {
+                return null;
+            }
+
+            var high = ParseHexNibble(text[position++]);
+            var low = ParseHexNibble(text[position++]);
+            if (high < 0 || low < 0)
+            {
+                return null;
+            }
+
+            result[i] = (byte)((high << 4) | low);
+        }
+
+        return position == text.Length ? result : null;
+    }
+
+    private static int ParseHexNibble(char c) =>
+      c switch
+      {
+          >= '0' and <= '9' => c - '0',
+          >= 'a' and <= 'f' => c - 'a' + 10,
+          >= 'A' and <= 'F' => c - 'A' + 10,
+          _ => -1,
+      };
 
     private static PgMoney ParseMoney(string text)
     {

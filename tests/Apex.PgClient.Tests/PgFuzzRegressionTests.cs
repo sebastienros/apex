@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Numerics;
 using System.Text;
@@ -395,6 +397,301 @@ public sealed class PgFuzzRegressionTests
                 reader.ReadAsync(CancellationToken.None).AsTask());
             Assert.IsLessThanOrEqualTo(262_144, reader.BufferLength);
             await reader.CompleteAsync();
+        }
+    }
+
+    // Fix 13: PgConnection.IsFatalConnectionError unwraps PgBatchException so FATAL errors
+    // inside ExecuteBatchAsync mark the connection unusable and never poison PgPool.
+    [TestMethod]
+    public void IsFatalConnectionErrorUnwrapsPgBatchException()
+    {
+        PgException fatalSeverity = new(new Dictionary<char, string>
+        {
+            ['S'] = "FATAL",
+            ['V'] = "FATAL",
+            ['C'] = "57P01",
+            ['M'] = "terminating connection due to administrator command",
+        });
+        PgException panicSeverity = new(new Dictionary<char, string>
+        {
+            ['S'] = "PANIC",
+            ['V'] = "PANIC",
+            ['C'] = "XX000",
+            ['M'] = "server panic",
+        });
+        PgException connectionFailureState = new(new Dictionary<char, string>
+        {
+            ['S'] = "ERROR",
+            ['V'] = "ERROR",
+            ['C'] = "08006",
+            ['M'] = "connection failure",
+        });
+        PgException recoverableError = new(new Dictionary<char, string>
+        {
+            ['S'] = "ERROR",
+            ['V'] = "ERROR",
+            ['C'] = "22012",
+            ['M'] = "division by zero",
+        });
+
+        Assert.IsTrue(PgConnection.IsFatalConnectionError(new PgBatchException(0, fatalSeverity)));
+        Assert.IsTrue(PgConnection.IsFatalConnectionError(new PgBatchException(1, panicSeverity)));
+        Assert.IsTrue(PgConnection.IsFatalConnectionError(new PgBatchException(0, connectionFailureState)));
+        Assert.IsFalse(PgConnection.IsFatalConnectionError(new PgBatchException(0, recoverableError)));
+    }
+
+    [TestMethod]
+    public async Task FatalErrorInsideExecuteBatchMarksConnectionUnusableAndNotReadyForPool()
+    {
+        await AssertBatchErrorPoolReadinessAsync(
+            severity: "FATAL",
+            sqlState: "57P01",
+            message: "terminating connection due to administrator command",
+            expectReusable: false);
+
+        await AssertBatchErrorPoolReadinessAsync(
+            severity: "ERROR",
+            sqlState: "22012",
+            message: "division by zero",
+            expectReusable: true);
+    }
+
+    // Fix 14: PgTextCodec.DecodeDecimal uses decimal.TryParse (Banker's rounding) to match
+    // PgBinaryCodec.DecodeDecimal and PgNumeric.ToDecimal().
+    [TestMethod]
+    public void TextDecimalDecoderMatchesBinaryAndPgNumericBankersRounding()
+    {
+        const string fuzzReproducer = "-712555355535076800000003.000005";
+        var expected = -712555355535076800000003.00000m;
+        var textDecoded = PgTextCodec.DecodeDecimal(Encoding.UTF8.GetBytes(fuzzReproducer));
+        var numericDecoded = PgNumeric.Parse(fuzzReproducer).ToDecimal();
+        byte[] binaryPayload =
+        [
+            .. Int16(8),      // ndigits
+            .. Int16(5),      // weight (10000^5 = 10^20)
+            .. UInt16(0x4000), // negative sign
+            .. UInt16(6),     // display scale
+            .. Int16(7125),
+            .. Int16(5535),
+            .. Int16(5535),
+            .. Int16(768),
+            .. Int16(0),
+            .. Int16(3),
+            .. Int16(0),
+            .. Int16(500),
+        ];
+        var binaryDecoded = PgBinaryCodec.DecodeDecimal(binaryPayload);
+
+        Assert.AreEqual(expected, textDecoded);
+        Assert.AreEqual(expected, numericDecoded);
+        Assert.AreEqual(expected, binaryDecoded);
+        Assert.AreEqual(5, textDecoded.Scale);
+        Assert.AreEqual(binaryDecoded.Scale, textDecoded.Scale);
+
+        // Positive half-to-even rounds down to even last digit; odd half-to-even rounds away from zero.
+        Assert.AreEqual(
+            712555355535076800000003.00000m,
+            PgTextCodec.DecodeDecimal("712555355535076800000003.000005"u8));
+        Assert.AreEqual(
+            -712555355535076800000003.00002m,
+            PgTextCodec.DecodeDecimal("-712555355535076800000003.000015"u8));
+
+        // Preserves scale and scientific notation, and rejects leading/trailing whitespace and non-finite inputs.
+        var negZero = PgTextCodec.DecodeDecimal("-0.000"u8);
+        Assert.AreEqual(0m, negZero);
+        Assert.AreEqual(3, negZero.Scale);
+        Assert.AreEqual(150m, PgTextCodec.DecodeDecimal("1.5e2"u8));
+        Assert.AreEqual(
+            decimal.Parse(fuzzReproducer, NumberStyles.Float, CultureInfo.InvariantCulture),
+            textDecoded);
+
+        Assert.ThrowsExactly<FormatException>(() => PgTextCodec.DecodeDecimal(" 1.5"u8));
+        Assert.ThrowsExactly<FormatException>(() => PgTextCodec.DecodeDecimal("1.5 "u8));
+        Assert.ThrowsExactly<FormatException>(() => PgTextCodec.DecodeDecimal(ReadOnlySpan<byte>.Empty));
+        Assert.ThrowsExactly<FormatException>(() => PgTextCodec.DecodeDecimal("NaN"u8));
+        Assert.ThrowsExactly<FormatException>(() => PgTextCodec.DecodeDecimal("Infinity"u8));
+        Assert.ThrowsExactly<FormatException>(() =>
+            PgTextCodec.DecodeDecimal("9999999999999999999999999999999999"u8));
+    }
+
+    // Fix 15: PgTextCodec supports both 6-byte macaddr and 8-byte macaddr8 text formats.
+    [TestMethod]
+    public void TextPhysicalAddressDecoderSupportsMacaddrAndMacaddr8Formats()
+    {
+        PhysicalAddress mac6 = new([0x08, 0x00, 0x2b, 0x01, 0x02, 0x03]);
+        PhysicalAddress mac8 = new([0x08, 0x00, 0x2b, 0xff, 0xfe, 0x01, 0x02, 0x03]);
+
+        // FormatParameter <-> DecodePhysicalAddress round-trip for both 6-byte and 8-byte addresses.
+        var formatted6 = PgTextCodec.FormatParameter(SqlValue.From(mac6));
+        var formatted8 = PgTextCodec.FormatParameter(SqlValue.From(mac8));
+        Assert.AreEqual("08:00:2b:01:02:03", formatted6);
+        Assert.AreEqual("08:00:2b:ff:fe:01:02:03", formatted8);
+        Assert.AreEqual(mac6, PgTextCodec.DecodePhysicalAddress(Encoding.UTF8.GetBytes(formatted6)));
+        Assert.AreEqual(mac8, PgTextCodec.DecodePhysicalAddress(Encoding.UTF8.GetBytes(formatted8)));
+
+        foreach (var variant6 in new[]
+        {
+            "08:00:2b:01:02:03",
+            "08-00-2B-01-02-03",
+            "0800.2b01.0203",
+            "0800:2b01:0203",
+            "0800-2b01-0203",
+            "08002b:010203",
+            "08002b-010203",
+            "08002b010203",
+        })
+        {
+            var utf8 = Encoding.UTF8.GetBytes(variant6);
+            Assert.AreEqual(mac6, PgTextCodec.DecodePhysicalAddress(utf8), variant6);
+            Assert.AreEqual(mac6, PgTextCodec.Decode(829, utf8), variant6);
+        }
+
+        foreach (var variant8 in new[]
+        {
+            "08:00:2b:ff:fe:01:02:03",
+            "08-00-2B-FF-FE-01-02-03",
+            "0800.2bff.fe01.0203",
+            "0800:2bff:fe01:0203",
+            "0800-2bff-fe01-0203",
+            "08002bff:fe010203",
+            "08002bff-fe010203",
+            "08002bfffe010203",
+        })
+        {
+            var utf8 = Encoding.UTF8.GetBytes(variant8);
+            Assert.AreEqual(mac8, PgTextCodec.DecodePhysicalAddress(utf8), variant8);
+            Assert.AreEqual(mac8, PgTextCodec.Decode(774, utf8), variant8);
+        }
+
+        // Array decoding for macaddr8[] (OID 775) and macaddr[] (OID 1040).
+        var decodedMac8Array = PgTextCodec.DecodeArray<PhysicalAddress?>(
+            775,
+            "{08:00:2b:ff:fe:01:02:03,NULL,0800.2bff.fe01.0203}"u8.ToArray());
+        Assert.HasCount(3, decodedMac8Array);
+        Assert.AreEqual(mac8, decodedMac8Array[0]);
+        Assert.IsNull(decodedMac8Array[1]);
+        Assert.AreEqual(mac8, decodedMac8Array[2]);
+
+        var decodedMac6Array = PgTextCodec.DecodeArray<PhysicalAddress?>(
+            1040,
+            "{08:00:2b:01:02:03,08002b010203}"u8.ToArray());
+        Assert.HasCount(2, decodedMac6Array);
+        Assert.AreEqual(mac6, decodedMac6Array[0]);
+        Assert.AreEqual(mac6, decodedMac6Array[1]);
+
+        foreach (var malformed in new[]
+        {
+            string.Empty,
+            "08:00-2b:01:02:03",
+            "08:00:2b:01:02",
+            "08:00:2b:01:02:03:04",
+            "08:00:2b:01:02:03:04:05:06",
+            "08:00:2g:01:02:03",
+            " 08:00:2b:01:02:03",
+            "08:00:2b:01:02:03 ",
+            ":08:00:2b:01:02:03",
+            "08:00:2b:01:02:03:",
+            "0800.2b01-0203",
+        })
+        {
+            Assert.ThrowsExactly<FormatException>(
+                () => PgTextCodec.DecodePhysicalAddress(Encoding.UTF8.GetBytes(malformed)),
+                malformed);
+        }
+    }
+
+    // Fix 16: Mixed-alias keys in libpq keyword and URI connection strings preserve last-writer-wins order.
+    [TestMethod]
+    public void ConnectionStringParserPreservesLastWriterWinsAcrossMixedAliases()
+    {
+        var libpqUserFirst = PgConnectOptions.Parse(
+            "host=db user=a username=b user=c dbname=x database=y dbname=z " +
+            "channel_binding=disable channelbinding=require channel_binding=prefer");
+        Assert.AreEqual("c", libpqUserFirst.Username);
+        Assert.AreEqual("z", libpqUserFirst.Database);
+        Assert.AreEqual(PgChannelBinding.Prefer, libpqUserFirst.ChannelBinding);
+
+        var libpqAliasFirst = PgConnectOptions.Parse(
+            "host=db username=a user=b username=c database=x dbname=y database=z " +
+            "channelbinding=require channel_binding=prefer channelbinding=disable");
+        Assert.AreEqual("c", libpqAliasFirst.Username);
+        Assert.AreEqual("z", libpqAliasFirst.Database);
+        Assert.AreEqual(PgChannelBinding.Disable, libpqAliasFirst.ChannelBinding);
+
+        var uri = PgConnectOptions.Parse(
+            "postgresql://localhost/init?user=a&username=b&user=c&dbname=x&database=y&dbname=z" +
+            "&channel_binding=disable&channelbinding=require&channel_binding=prefer");
+        Assert.AreEqual("c", uri.Username);
+        Assert.AreEqual("z", uri.Database);
+        Assert.AreEqual(PgChannelBinding.Prefer, uri.ChannelBinding);
+    }
+
+    private static async Task AssertBatchErrorPoolReadinessAsync(
+        string severity,
+        string sqlState,
+        string message,
+        bool expectReusable)
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptSocketAsync();
+            await using var stream = new NetworkStream(socket, ownsSocket: false);
+            await ReadStartupMessageAsync(stream);
+            await WritePgMessageAsync(stream, (byte)'R', [0, 0, 0, 0]);
+            await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+
+            await ReadUntilSyncAsync(stream);
+            var errorPayload = Encoding.UTF8.GetBytes(
+                $"S{severity}\0V{severity}\0C{sqlState}\0M{message}\0\0");
+            await WritePgMessageAsync(stream, (byte)'E', errorPayload);
+            await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            await clientDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        });
+
+        try
+        {
+            await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
+            PgBatch batch = new();
+            batch.Add("SELECT 1");
+
+            var exception = await Assert.ThrowsExactlyAsync<PgBatchException>(() =>
+                connection.ExecuteBatchAsync(batch).AsTask());
+            Assert.AreEqual(0, exception.CommandIndex);
+            Assert.AreEqual(severity, exception.ServerError.Severity);
+            Assert.AreEqual(sqlState, exception.ServerError.SqlState);
+            Assert.AreEqual(expectReusable, connection.IsUsable);
+            Assert.AreEqual(expectReusable, connection.IsReadyForPool);
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
+
+        await serverTask;
+    }
+
+    private static async Task ReadUntilSyncAsync(Stream stream)
+    {
+        var header = new byte[5];
+        while (true)
+        {
+            await stream.ReadExactlyAsync(header);
+            var type = header[0];
+            var length = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(1));
+            if (length > 4)
+            {
+                await stream.ReadExactlyAsync(new byte[length - 4]);
+            }
+
+            if (type == (byte)'S')
+            {
+                return;
+            }
         }
     }
 
