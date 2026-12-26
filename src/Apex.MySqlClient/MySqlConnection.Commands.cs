@@ -283,6 +283,11 @@ public sealed partial class MySqlConnection
                   .ConfigureAwait(false);
             }
         }
+        catch (Exception exception) when (IsFatalError(exception))
+        {
+            Invalidate(exception);
+            throw;
+        }
         finally
         {
             if (!statement.IsCached && IsUsable)
@@ -326,6 +331,11 @@ public sealed partial class MySqlConnection
                 return await ExecuteStatementDirectNonQueryAsync(statement, parameters, cancellationToken)
                   .ConfigureAwait(false);
             }
+        }
+        catch (Exception exception) when (IsFatalError(exception))
+        {
+            Invalidate(exception);
+            throw;
         }
         finally
         {

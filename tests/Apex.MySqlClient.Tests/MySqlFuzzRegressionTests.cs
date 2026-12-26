@@ -950,6 +950,75 @@ public sealed class MySqlFuzzRegressionTests
         await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
     }
 
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ParameterizedQueryFatalLocalInfileInvalidUtf8DoesNotSendStatementClose(bool isQuery)
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        byte[] trailingClientBytes = [];
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            await using var stream = socket.GetStream();
+            await CompleteServerHandshakeAsync(stream, allowLocalFiles: true).ConfigureAwait(false);
+
+            // 1. COM_STMT_PREPARE -> respond with STMT_PREPARE_OK (stmtId=1, cols=0, params=1) + 1 param col def
+            var prepareCmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+            Assert.AreEqual((byte)MySqlCommand.StatementPrepare, prepareCmd[0]);
+            var prepOk = new byte[12];
+            prepOk[0] = MySqlProtocol.OkHeader;
+            BinaryPrimitives.WriteUInt32LittleEndian(prepOk.AsSpan(1), 1u);
+            BinaryPrimitives.WriteUInt16LittleEndian(prepOk.AsSpan(5), 0);
+            BinaryPrimitives.WriteUInt16LittleEndian(prepOk.AsSpan(7), 1);
+            await WriteServerPacketAsync(stream, 1, prepOk).ConfigureAwait(false);
+            await WriteServerPacketAsync(stream, 2, BuildSimpleColumnDef("p0", MySqlType.Long))
+                .ConfigureAwait(false);
+
+            // 2. COM_STMT_EXECUTE -> respond with 0xFB + malformed UTF-8 filename bytes
+            var execCmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+            Assert.AreEqual((byte)MySqlCommand.StatementExecute, execCmd[0]);
+            await WriteServerPacketAsync(stream, 1, [MySqlProtocol.LocalInfileHeader, 0xFF, 0xFE])
+                .ConfigureAwait(false);
+
+            // Client must invalidate immediately and NEVER write COM_STMT_CLOSE (0x19) onto the stream.
+            trailingClientBytes = await ReadUntilDisconnectAsync(stream).ConfigureAwait(false);
+        });
+
+        var options = new MySqlConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            Username = "root",
+            Password = "pass",
+            SslMode = MySqlSslMode.Disabled,
+            AllowLoadLocalInfile = true,
+            CachePreparedStatements = false,
+        };
+
+        await using var client = await MySqlClient.ConnectAsync(options).ConfigureAwait(false);
+        if (isQuery)
+        {
+            await Assert.ThrowsExactlyAsync<DecoderFallbackException>(
+                () => client.QueryAsync("SELECT ?", SqlParameters.Create(1)).AsTask()).ConfigureAwait(false);
+        }
+        else
+        {
+            await Assert.ThrowsExactlyAsync<DecoderFallbackException>(
+                () => client.ExecuteAsync("UPDATE t SET a = ?", SqlParameters.Create(1)).AsTask()).ConfigureAwait(false);
+        }
+
+        Assert.IsFalse(client.IsUsable);
+        Assert.IsFalse(client.IsReadyForPool);
+
+        await client.DisposeAsync().ConfigureAwait(false);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        Assert.AreEqual(0, trailingClientBytes.Length, "Client must not emit COM_STMT_CLOSE after a fatal wire error.");
+    }
+
     private static async Task CompleteServerHandshakeAsync(Stream stream, bool allowLocalFiles = false)
     {
         var capabilities =
