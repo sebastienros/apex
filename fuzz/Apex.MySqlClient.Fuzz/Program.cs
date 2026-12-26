@@ -15,6 +15,8 @@ internal static class Program
         ("binary-codec", BinaryCodecTarget.Run),
         ("auth-handshake", AuthHandshakeTarget.Run),
         ("wire-session", WireSessionTarget.Run),
+        ("stateful-pool", StatefulPoolTarget.Run),
+        ("differential", DifferentialTarget.Run),
     ];
 
     internal static int Main(string[] args)

@@ -6,6 +6,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <PackageReference Include="MySqlConnector" />
     <PackageReference Include="SharpFuzz" />
   </ItemGroup>
 

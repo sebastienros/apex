@@ -12,6 +12,9 @@ namespace Apex.MySqlClient.Fuzz.Helpers;
 /// </summary>
 internal static class MySqlWireAccessors
 {
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_isConnected")]
+    internal static extern ref bool SocketIsConnected(Socket socket);
+
     [UnsafeAccessor(UnsafeAccessorKind.Constructor)]
     internal static extern MySqlConnection CreateConnection(
         MySqlConnectOptions options,

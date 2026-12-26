@@ -6,15 +6,17 @@ Coverage-guided fuzzing campaigns for all three Apex database wire drivers using
 
 | Driver | Project | Targets |
 | --- | --- | --- |
-| **PostgreSQL** (`pg`) | `fuzz/Apex.PgClient.Fuzz` | `connection-string`, `wire-reader`, `text-codec`, `binary-codec`, `array-parser`, `row-decoder`, `scram-auth`, `sql-text`, `wire-session` |
-| **MySQL / MariaDB** (`mysql`) | `fuzz/Apex.MySqlClient.Fuzz` | `connection-string`, `packet-reader`, `packets`, `text-codec`, `binary-codec`, `auth-handshake`, `wire-session` |
-| **Microsoft SQL Server** (`mssql`) | `fuzz/Apex.MsSqlClient.Fuzz` | `connection-string`, `packet-io`, `prelogin-fedauth`, `token-reader`, `streaming-token-reader`, `type-row-codec`, `query-parser`, `wire-session` |
+| **PostgreSQL** (`pg`) | `fuzz/Apex.PgClient.Fuzz` | `connection-string`, `wire-reader`, `text-codec`, `binary-codec`, `array-parser`, `row-decoder`, `scram-auth`, `sql-text`, `wire-session`, `stateful-pool`, `differential` |
+| **MySQL / MariaDB** (`mysql`) | `fuzz/Apex.MySqlClient.Fuzz` | `connection-string`, `packet-reader`, `packets`, `text-codec`, `binary-codec`, `auth-handshake`, `wire-session`, `stateful-pool`, `differential` |
+| **Microsoft SQL Server** (`mssql`) | `fuzz/Apex.MsSqlClient.Fuzz` | `connection-string`, `packet-io`, `prelogin-fedauth`, `token-reader`, `streaming-token-reader`, `type-row-codec`, `query-parser`, `wire-session`, `stateful-pool`, `differential` |
 
 Each project includes:
 - Programmatic seed generation (`--generate-seeds <dir>`) covering valid wire frames, edge cases, and boundary values
 - Protocol-specific libFuzzer dictionaries (`dicts/*.dict`)
 - Standalone crash/corpus replay (`--replay <target> <file-or-dir>`) with uninstrumented IL for clean stack traces
-- Security and round-trip invariants (including password redaction checks across `ToString()` and thrown exceptions, and differential codec checks)
+- Security invariants (password redaction checks across `ToString()` and thrown exceptions)
+- Stateful multi-command / cancellation / early-dispose / pool-reuse / protocol-sync sentinel targets (`stateful-pool`)
+- Differential targets (`differential`) comparing connection-string parsers, numeric/decimal codecs, and wire round-trips against `Npgsql`, `MySqlConnector`, and `Microsoft.Data.SqlClient`
 
 ## Prerequisites
 
@@ -37,8 +39,13 @@ Each project includes:
 ./fuzz/run-fuzz.sh mssql 60
 
 # Run a single target within a driver
-./fuzz/run-fuzz.sh mssql 120 streaming-token-reader
+./fuzz/run-fuzz.sh mssql 120 stateful-pool
+./fuzz/run-fuzz.sh pg 120 differential
 ```
+
+### CI / Scheduled Fuzzing
+
+`.github/workflows/fuzz.yml` runs a weekly scheduled campaign (Sunday 03:00 UTC, 60s/target across `pg`, `mysql`, and `mssql` in parallel) and supports manual `workflow_dispatch` runs with configurable driver, duration, and target filter. Logs, `summary.tsv`, and any crash/timeout artifacts are uploaded as workflow artifacts.
 
 ### Environment Variables
 
@@ -55,7 +62,7 @@ Each project includes:
 dotnet run --project fuzz/Apex.PgClient.Fuzz -c Release -- --list
 
 # Replay a crash/timeout artifact or directory
-dotnet run --project fuzz/Apex.PgClient.Fuzz -c Release -- --replay wire-session path/to/crash-file
+dotnet run --project fuzz/Apex.PgClient.Fuzz -c Release -- --replay stateful-pool path/to/crash-file
 ```
 
 ## Outputs (Git-Ignored)

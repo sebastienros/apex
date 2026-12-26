@@ -17,6 +17,8 @@ internal static class Program
         ("type-row-codec", TypeRowCodecTarget.Run),
         ("query-parser", QueryParserTarget.Run),
         ("wire-session", WireSessionTarget.Run),
+        ("stateful-pool", StatefulPoolTarget.Run),
+        ("differential", DifferentialTarget.Run),
     ];
 
     public static int Main(string[] args)

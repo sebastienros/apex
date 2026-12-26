@@ -416,9 +416,16 @@ internal static class WireSessionTarget
                 }
             }
 
-            var tx = conn.BeginTransactionAsync(CancellationToken.None)
-                .AsTask().GetAwaiter().GetResult();
-            tx.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            try
+            {
+                var tx = conn.BeginTransactionAsync(CancellationToken.None)
+                    .AsTask().GetAwaiter().GetResult();
+                tx.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+            catch (InvalidOperationException ex) when (ex.Message == "A transaction is already active.")
+            {
+                // Valid TDS behavior: the fuzzed StreamAsync response contained an ENVCHANGE BeginTransaction token.
+            }
         }
         finally
         {

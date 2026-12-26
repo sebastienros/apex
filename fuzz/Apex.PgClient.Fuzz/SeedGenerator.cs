@@ -17,6 +17,8 @@ internal static class SeedGenerator
         GenerateScramAuthSeeds(Path.Combine(rootDir, "scram-auth"));
         GenerateSqlTextSeeds(Path.Combine(rootDir, "sql-text"));
         GenerateWireSessionSeeds(Path.Combine(rootDir, "wire-session"));
+        GenerateStatefulPoolSeeds(Path.Combine(rootDir, "stateful-pool"));
+        GenerateDifferentialSeeds(Path.Combine(rootDir, "differential"));
     }
 
     private static void WriteSeeds(string dir, IReadOnlyList<byte[]> seeds)
@@ -455,6 +457,137 @@ internal static class SeedGenerator
             J([10, 0], notice, F((byte)'A', J(I32(42), FuzzHelpers.CString("chan"), FuzzHelpers.CString("msg")))),
             // Mode 11: BeginTransaction + Commit
             J([11, 0], F((byte)'C', FuzzHelpers.CString("BEGIN")), readyTx, F((byte)'C', FuzzHelpers.CString("COMMIT")), readyIdle),
+        ];
+
+        WriteSeeds(dir, seeds);
+    }
+
+    private static void GenerateStatefulPoolSeeds(string dir)
+    {
+        var J = FuzzHelpers.Join;
+
+        // Format: [mode (0..3), flags, opCountByte (4 + b%9), (opCode, opArg)*opCount, scriptBytes...]
+        List<byte[]> seeds =
+        [
+            // 0: Pool mode 0, startup + cached prepared + query/execute/early-reader dispose
+            J([0, 24, 2], [0, 1, 1, 0, 2, 0, 3, 0, 3, 1, 3, 2], [3, 4, 5, 34, 67, 1, 2]),
+            // 1: Pool mode 0, maxSize=2, 1-byte chunking, ExecuteResultReaderAsync + StreamAsync early break
+            J([0, 33, 2], [4, 0, 4, 5, 5, 0, 5, 2, 6, 6, 0, 0], [3, 18, 4, 35, 1, 2, 12]),
+            // 2: Pool mode 0, prepared statement LRU eviction (cacheSize=2, 4 SQLs) + 26000 retry
+            J([0, 14, 4], [1, 0, 1, 1, 1, 2, 1, 3, 1, 0, 1, 1, 1, 2, 1, 3], [0, 14, 1, 0, 14, 2, 0, 1, 0, 2, 0, 14, 1]),
+            // 3: Pool mode 0, lease child pinning (dispose lease before prepared statement / reader)
+            J([0, 32, 1], [6, 3, 6, 7, 6, 1, 6, 5, 0, 2], [3, 4, 5, 1, 2, 12]),
+            // 4: Pool mode 0, transactions: commit, rollback, uncommitted auto-rollback, tx error -> rollback
+            J([0, 16, 2], [7, 1, 7, 3, 7, 5, 7, 5, 7, 1, 0, 0], [0, 1, 0, 2, 0, 7, 0, 7, 0, 15, 0]),
+            // 5: Pool mode 0, raw BEGIN left open on lease -> pool MUST discard & never recycle 'T'
+            J([0, 0, 1], [8, 0, 0, 1, 8, 1, 0, 2, 8, 0], [0, 1, 0, 7, 1, 0]),
+            // 6: Pool mode 0, cancellations: pre-canceled, waiter-queue cancel & handoff, mid-read cancel
+            J([0, 32, 2], [9, 0, 9, 1, 9, 9, 9, 2, 0, 0, 9, 2], [3, 4, 5, 1, 2]),
+            // 7: Pool mode 1 (waitQueueLimit=0), concurrent pipelined bursts + FIFO tag verification
+            J([1, 192, 1], [10, 0, 10, 1, 10, 2, 9, 1, 0, 0], [1, 2, 3, 4, 34, 67, 129]),
+            // 8: Pool mode 0, virtual clock advance + CleanAsync (IdleTimeout & MaximumLifetime eviction)
+            J([0, 32, 2], [0, 0, 11, 0, 0, 1, 11, 1, 0, 2, 11, 2], [1, 1, 1, 1]),
+            // 9: Pool mode 0, recoverable errors & mid-stream errors + Notice/Notification/ParamStatus noise
+            J([0, 3, 2], [0, 0, 3, 2, 4, 6, 5, 1, 1, 1, 0, 0], [7 | 32, 8 | 64, 5 | 128, 7, 6 | 32, 1]),
+            // 10: Pool mode 0, fatal faults (FATAL disconnect, truncated EOF, corrupt frame) -> eviction + probe recovery
+            J([0, 34, 2], [0, 0, 3, 1, 4, 4, 1, 2, 5, 2, 0, 0], [9, 10, 6, 8, 11, 1, 2]),
+            // 11: Pool mode 1, 12-op marathon across all pool operations with pipeliningLimit=8
+            J([1, 253, 8], [0, 1, 1, 2, 2, 1, 3, 2, 4, 9, 5, 2, 6, 7, 7, 5, 8, 1, 9, 0, 10, 2, 11, 1], [3, 7, 34, 67, 8, 14, 1, 2, 4, 12]),
+            // 12: Direct mode 2, startup + cached prepared + simple/param/typed/prepared ops
+            J([2, 152, 2], [0, 1, 1, 0, 1, 1, 2, 0, 2, 1, 7, 1], [1, 2, 3, 4, 34, 67, 1]),
+            // 13: Direct mode 2, ExecuteBatchAsync normal + mid-batch recoverable error + follow-up query
+            J([2, 2, 1], [3, 0, 3, 1, 3, 2, 0, 0, 1, 0], [0, 1, 0, 6, 0, 1, 0, 7, 1, 2]),
+            // 14: Direct mode 2, ExecuteReaderAsync + ExecuteResultReaderAsync + StreamAsync early dispose
+            J([2, 6, 2], [4, 0, 4, 1, 4, 3, 5, 1, 5, 10, 6, 2], [3, 4, 5, 18, 4, 35, 2]),
+            // 15: Direct mode 2, BeginPgTransactionAsync + savepoints + error rollback-to-savepoint + auto-rollback
+            J([2, 0, 2], [8, 8, 8, 24, 8, 41, 8, 10, 8, 40, 0, 0], [0, 7, 0, 1, 0, 7, 0, 1, 0, 2]),
+            // 16: Direct mode 2, queued cancellation behind active reader + concurrent pipelined burst
+            J([2, 192, 1], [9, 0, 10, 2, 9, 1, 10, 1, 0, 0], [3, 1, 2, 3, 4, 5, 1]),
+            // 17: Direct mode 2, concurrent pipelined burst with mid-burst cancel hook
+            J([2, 128, 0], [10, 16, 0, 0, 1, 0, 4, 1], [1, 2, 3, 4]),
+            // 18: PipelinePool mode 3, round-robin concurrent queries, StreamAsync, pool-wide PrepareAsync
+            J([3, 144, 3], [0, 2, 4, 0, 5, 0, 5, 1, 1, 1, 3, 2, 2, 0], [1, 2, 3, 4, 5, 34, 67, 1]),
+            // 19: PipelinePool mode 3, fatal fault triggering background slot replacement + re-prepare recovery
+            J([3, 131, 3], [4, 0, 0, 1, 5, 0, 0, 2, 5, 1, 3, 1, 0, 0], [0, 9, 1, 2, 10, 3, 4, 1, 1]),
+        ];
+
+        WriteSeeds(dir, seeds);
+    }
+
+    private static void GenerateDifferentialSeeds(string dir)
+    {
+        var J = FuzzHelpers.Join;
+        var I16 = FuzzHelpers.Int16BE;
+        var I32 = FuzzHelpers.Int32BE;
+        var I64 = FuzzHelpers.Int64BE;
+
+        var numericPos = J(I16(3), I16(1), I16(0), I16(4), I16(1), I16(2345), I16(6700));
+        var numericNeg = J(I16(2), I16(2), I16(0x4000), I16(4), I16(42), I16(5000));
+        var numericTrunc = J(I16(3), I16(0), I16(0), I16(2), I16(99), I16(1234), I16(5678));
+        var numericNaN = J(I16(0), I16(0), I16(unchecked((short)0xC000)), I16(0));
+
+        List<byte[]> seeds =
+        [
+            // Mode 0: Raw connection string differential (ADO.NET, single-KV, URI)
+            J([0], Utf8("Host=localhost;Port=5432;Username=alice;Password=secret;Database=mydb;SslMode=Require")),
+            J([0], Utf8(" Host = db.local ; Port = 5433 ; Username = 'a''b' ; Password = \"x\"\"y;z\" ; Database = 'app db' ; SslMode = VerifyFull ")),
+            J([0], Utf8(";;Host=first;Host=second;Port=6432;Username=u;Password='';Database=d;")),
+            J([0], Utf8("Host=db.example")),
+            J([0], Utf8("postgresql://alice:s%40cret%20pw@db.example:5432/app%20db?sslmode=require")),
+            J([0], Utf8("postgres://user:pass@[::1]:5433/mydb?sslmode=prefer")),
+
+            // Mode 1: Structured KV + URI cross-format differential
+            [1, 0x05, 3, 0x15, 0x38, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38],
+            [1, 0x5B, 5, 0x19, 0x20, 15, 250, 251, 252, 253, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            [1, 0xA2, 4, 0x00, 0x50, 5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+
+            // Mode 2: Text numeric / decimal differential
+            J([2], Utf8("1234567890.0123456789")),
+            J([2], Utf8("-9.87654321e-12")),
+            J([2], Utf8("79228162514264337593543950335")),
+            J([2], Utf8("1.23456789012345678901234567895")),
+            J([2], Utf8("NaN")),
+            J([2], Utf8("-0.000")),
+
+            // Mode 3: Binary / text numeric 4-way differential
+            J([3], numericPos),
+            J([3], numericNeg),
+            J([3], numericTrunc),
+            J([3], numericNaN),
+
+            // Mode 4: Scalar parameter encode -> wire decode round-trip differential
+            J([4, 0], I16(-32768)),
+            J([4, 1], I32(int.MinValue)),
+            J([4, 2], I64(long.MaxValue)),
+            J([4, 3], I32(BitConverter.SingleToInt32Bits(float.NaN))),
+            J([4, 4], I64(BitConverter.DoubleToInt64Bits(-3.141592653589793))),
+            J([4, 5], I32(123456), I32(789), I32(12), [9]),
+            J([4, 6], [2, 8, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 6]),
+            J([4, 7], [1]),
+            J([4, 8], Guid.Parse("12345678-1234-5678-9012-123456789abc").ToByteArray()),
+            J([4, 9], I32(739_600)),
+            J([4, 10], I64(452_961_234_567L)),
+            J([4, 11], I64(820_000_000_000_000L)),
+            J([4, 12], I64(820_000_000_000_000L), I16(1200)),
+            J([4, 13], I16(102), [5], I16(510), [30], [70], [80], I32(1_500_000)),
+            J([4, 14], I64(432_001_234_560L), I32(100_000)),
+            J([4, 15], [1, 1, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 64]),
+            J([4, 16], [0, 192, 168, 10, 0, 24]),
+            J([4, 17], [40, 1, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1, 0]),
+            J([4, 18], Utf8("hello \"quoted\" \\ backslash é中Ω")),
+            J([4, 19], [0x00, 0x01, 0x7F, 0x80, 0xFE, 0xFF]),
+            J([4, 20], I64(123_456_789L), [1, 0x08, 0x00, 0x2b, 0xff, 0xfe, 0x01, 0x02, 0x03]),
+            J([4, 21], I64(BitConverter.DoubleToInt64Bits(1.5)), I64(BitConverter.DoubleToInt64Bits(-2.25)), I64(BitConverter.DoubleToInt64Bits(3.5)), I64(BitConverter.DoubleToInt64Bits(4.75)), I64(BitConverter.DoubleToInt64Bits(5.5))),
+
+            // Mode 5: Array parameter encode -> wire decode round-trip differential
+            [5, 0, 4, 0, 5, 1, 7],
+            J([5, 2, 4], [1], I32(-1), [0], [1], I32(42), [1], I32(int.MaxValue)),
+            J([5, 4, 3], [1], I32(BitConverter.SingleToInt32Bits(float.NaN)), [0], [1], I32(BitConverter.SingleToInt32Bits(-1.5f))),
+            J([5, 6, 3], [1], I32(100), I32(0), I32(0), [4], [0], [1], I32(999), I32(0), I32(0), [7]),
+            [5, 7, 7, 0, 1, 2, 3, 4, 5, 6],
+            [5, 8, 4, 0, 1, 5, 0xAA, 13, 1, 2, 3, 9, 0xDE, 0xAD],
+            J([5, 12, 3], [1], I64(820_000_000_000_000L), I64(820_000_000_000_000L), I16(900), [0], [1], I64(100_000_000_000_000L), I64(100_000_000_000_000L), I16(300)),
+            J([5, 13, 2], [1], I64(BitConverter.DoubleToInt64Bits(1)), I64(BitConverter.DoubleToInt64Bits(2)), I64(BitConverter.DoubleToInt64Bits(3)), I64(BitConverter.DoubleToInt64Bits(4)), [0]),
         ];
 
         WriteSeeds(dir, seeds);

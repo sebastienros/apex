@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Linq.Expressions;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Apex.PgClient.Internal;
 using Apex.SqlClient;
@@ -359,6 +360,30 @@ internal static class PgInternals
         byte[]? channelBindingData = null,
         SqlAuthenticationMethod authenticationMethod = SqlAuthenticationMethod.Password) =>
         CreateConnection(options, s_dummySocket, stream, secure, channelBindingData, authenticationMethod);
+
+    /// <summary>
+    /// Creates an in-memory PgConnection backed by a virtual Socket whose <see cref="Socket.Connected"/>
+    /// starts <see langword="true"/> and transitions cleanly to <see langword="false"/> upon
+    /// <see cref="Socket.Dispose()"/>, allocating zero OS file descriptors.
+    /// </summary>
+    internal static PgConnection CreateVirtualConnectedConnection(
+        PgConnectOptions options,
+        Stream stream,
+        bool secure = false,
+        byte[]? channelBindingData = null,
+        SqlAuthenticationMethod authenticationMethod = SqlAuthenticationMethod.Password) =>
+        CreateConnection(options, CreateVirtualConnectedSocket(), stream, secure, channelBindingData, authenticationMethod);
+
+    private static Socket CreateVirtualConnectedSocket()
+    {
+        var socket = (Socket)RuntimeHelpers.GetUninitializedObject(typeof(Socket));
+        GC.SuppressFinalize(socket);
+        SocketIsConnected(socket) = true;
+        return socket;
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_isConnected")]
+    private static extern ref bool SocketIsConnected(Socket socket);
 
     private static Socket CreateDisposedSocket()
     {

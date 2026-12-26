@@ -30,6 +30,8 @@ internal static class SeedGenerator
         GenerateBinaryCodecSeeds(Path.Combine(rootDir, "binary-codec"));
         GenerateAuthHandshakeSeeds(Path.Combine(rootDir, "auth-handshake"));
         GenerateWireSessionSeeds(Path.Combine(rootDir, "wire-session"));
+        GenerateStatefulPoolSeeds(Path.Combine(rootDir, "stateful-pool"));
+        GenerateDifferentialSeeds(Path.Combine(rootDir, "differential"));
     }
 
     private static void WriteSeed(string dir, string name, ReadOnlySpan<byte> data)
@@ -583,6 +585,200 @@ internal static class SeedGenerator
                 .. Frame(6, BuildOk(0, 0, MySqlServerStatus.AutoCommit, 0, "")),
                 .. Frame(1, BuildOk(0, 0, MySqlServerStatus.AutoCommit, 0, "")), // SET SESSION reply
                 .. Frame(1, BuildOk(0, 0, MySqlServerStatus.AutoCommit, 0, "")), // SELECT reply
+            ]);
+    }
+
+    private static void GenerateStatefulPoolSeeds(string dir)
+    {
+        // Format: [cfg0, cfg1, (opByte, respByte, argByte)*]
+        // 01: Basic text query & execute pool reuse (maxSize=1, DeprecateEof, sentinel every step)
+        WriteSeed(dir, "01_basic_text_reuse",
+            [0x04, 0x00, 0x00, 0x20, 0x01, 0x02, 0x04, 0x41, 0x00, 0x30, 0x02, 0x02, 0x04, 0x03]);
+
+        // 02: Classic EOF (DeprecateEof=false) with 1-byte fragmented reads
+        WriteSeed(dir, "02_classic_eof_chunk1",
+            [0x01, 0x10, 0x00, 0x30, 0x02, 0x04, 0x50, 0x01, 0x06, 0x40, 0x11, 0x0A, 0x04, 0x00]);
+
+        // 03: Early-dispose streaming readers & StreamAsync draining unread rows
+        WriteSeed(dir, "03_early_dispose_readers",
+            [0x06, 0x10, 0x04, 0x60, 0x00, 0x04, 0x60, 0x01, 0x05, 0x32, 0x51, 0x06, 0x50, 0x11]);
+
+        // 04: ExecuteResultReaderAsync with ADO.NET MySqlDbDataReader + multi-result sets
+        WriteSeed(dir, "04_ado_result_reader_multi",
+            [0x84, 0x18, 0x05, 0x32, 0x51, 0x05, 0x33, 0xC1, 0x05, 0x01, 0x90, 0x05, 0x27, 0x82]);
+
+        // 05: Prepared statement LRU cache (capacity 2) rotation + eviction COM_STMT_CLOSE
+        WriteSeed(dir, "05_prepared_cache_lru_evict",
+            [0x0C, 0x00, 0x01, 0x20, 0x00, 0x01, 0x20, 0x01, 0x01, 0x20, 0x02, 0x01, 0x20, 0x00, 0x03, 0x04, 0x01]);
+
+        // 06: Cached prepared statement re-prepare recovery on ERR 1243 and 1615
+        WriteSeed(dir, "06_prepared_reprepare_1243_1615",
+            [0x0C, 0x00, 0x01, 0x20, 0x00, 0x01, 0x08, 0x00, 0x01, 0x08, 0x01, 0x03, 0x08, 0x00, 0x01, 0x20, 0x00]);
+
+        // 07: Explicit PrepareAsync reuse, CollectAsync, pipelined ExecuteBatchAsync, lease-first dispose
+        WriteSeed(dir, "07_prepared_stmt_batch_pipelined",
+            [0x1C, 0x10, 0x07, 0x20, 0x00, 0x07, 0x04, 0x41, 0x07, 0x30, 0x02, 0x07, 0x04, 0x03, 0x07, 0x06, 0x47]);
+
+        // 08: OpenCursorAsync partial fetches (0, 1, all pages) & early dispose + lease-first dispose
+        WriteSeed(dir, "08_cursors_partial_dispose",
+            [0x07, 0x10, 0x08, 0x60, 0x00, 0x08, 0x60, 0x05, 0x08, 0x60, 0x45, 0x08, 0x40, 0x0F]);
+
+        // 09: Transactions: commit, rollback, uncommitted auto-rollback, dispose-lease-before-tx
+        WriteSeed(dir, "09_tx_commit_rollback_autorollback",
+            [0x04, 0x00, 0x09, 0x10, 0x00, 0x09, 0x10, 0x01, 0x09, 0x10, 0x02, 0x09, 0x10, 0x42]);
+
+        // 10: Raw SQL START TRANSACTION eviction, OkNoAutoCommit eviction, commit error, nested reader in tx
+        WriteSeed(dir, "10_tx_raw_leak_and_no_autocommit",
+            [0x04, 0x10, 0x09, 0x04, 0x23, 0x02, 0x05, 0x00, 0x09, 0x10, 0x10, 0x0E, 0x40, 0x03]);
+
+        // 11: PingAsync + ResetAsync with SessionVariables re-applied & prepared cache cleared
+        WriteSeed(dir, "11_ping_reset_session_vars",
+            [0x4C, 0x00, 0x01, 0x20, 0x00, 0x0A, 0x04, 0x00, 0x0B, 0x04, 0x00, 0x01, 0x20, 0x00]);
+
+        // 12: Mid-read cancellation with QueryCancellation=Disabled (drains cleanly & reuses)
+        WriteSeed(dir, "12_mid_read_cancel_disabled",
+            [0x05, 0x10, 0x00, 0x3D, 0x01, 0x04, 0x3D, 0x02, 0x06, 0x3D, 0x11, 0x85, 0x32, 0x51]);
+
+        // 13: Mid-read cancellation with QueryCancellation=CloseConnection (evicts & recovers)
+        WriteSeed(dir, "13_mid_read_cancel_close_conn",
+            [0x26, 0x10, 0x00, 0x3D, 0x05, 0x04, 0x3D, 0x02, 0x88, 0x50, 0x05, 0x00, 0x20, 0x01]);
+
+        // 14: Pre-canceled operations across all APIs (zero protocol desync)
+        WriteSeed(dir, "14_pre_canceled_ops",
+            [0x04, 0x10, 0x00, 0x0E, 0x00, 0x02, 0x0E, 0x00, 0x04, 0x0E, 0x01, 0x07, 0x0E, 0x00, 0x09, 0x0E, 0x00, 0x0A, 0x0E, 0x00]);
+
+        // 15: Fatal errors, header/row truncation, and corrupt packet recovery
+        WriteSeed(dir, "15_fatal_and_truncation_recovery",
+            [0x04, 0x10, 0x00, 0x09, 0x00, 0x00, 0x0A, 0x00, 0x04, 0x0B, 0x02, 0x01, 0x0C, 0x02, 0x00, 0x20, 0x01]);
+
+        // 16: Non-fatal SQL errors and mid-result-set errors (connection remains healthy & reusable)
+        WriteSeed(dir, "16_nonfatal_and_mid_result_errors",
+            [0x06, 0x00, 0x00, 0x06, 0x00, 0x00, 0x07, 0x01, 0x04, 0x07, 0x02, 0x06, 0x07, 0x11, 0x00, 0x20, 0x01]);
+
+        // 17: Pool slot contention, waiter cancel, healthy waiter handoff, broken-slot waiter handoff, wait queue limit
+        WriteSeed(dir, "17_pool_contention_waiters",
+            [0x04, 0x14, 0x0C, 0x00, 0x00, 0x0C, 0x00, 0x01, 0x0C, 0x00, 0x02, 0x0C, 0x00, 0x05]);
+
+        // 18: Pipelined bursts on a single lease (healthy, non-fatal error, fatal error, truncation)
+        WriteSeed(dir, "18_pipelined_burst_mixed",
+            [0x14, 0x10, 0x0D, 0x10, 0x02, 0x0D, 0x06, 0x06, 0x0D, 0x09, 0x06, 0x0D, 0x0B, 0x02]);
+
+        // 19: Rich typed rows (text + binary + stream) and pool CleanAsync
+        WriteSeed(dir, "19_rich_typed_rows_and_clean",
+            [0x0E, 0x11, 0x00, 0x2F, 0x03, 0x01, 0x2F, 0x04, 0x06, 0x2F, 0x22, 0x0F, 0x00, 0x00]);
+
+        // 20: 12-step chaos mix across every opcode with all features enabled
+        WriteSeed(dir, "20_chaos_all_ops_12steps",
+            [
+                0xFF, 0x5D,
+                0x00, 0x22, 0x01,
+                0x01, 0x20, 0x00,
+                0x04, 0x50, 0x01,
+                0x05, 0x33, 0xD1,
+                0x06, 0x40, 0x19,
+                0x07, 0x04, 0x43,
+                0x08, 0x60, 0x45,
+                0x09, 0x10, 0x42,
+                0x0B, 0x04, 0x00,
+                0x0C, 0x00, 0x05,
+                0x0D, 0x06, 0x07,
+                0x0E, 0x30, 0x01,
+            ]);
+    }
+
+    private static void GenerateDifferentialSeeds(string dir)
+    {
+        // Mode 0: Raw UTF-8 connection string differential (prefix 0x00)
+        WriteSeed(dir, "01_cs_raw_basic", [0x00, .. "Server=localhost;Port=3306;User ID=root;Password=secret;Database=test"u8]);
+        WriteSeed(dir, "02_cs_raw_quoted", [0x00, .. "Server='db.example';Port=3316;Uid='app''user';Pwd=\"p\"\"w;d=1\";Initial Catalog=appdb"u8]);
+        WriteSeed(dir, "03_cs_raw_ssl_timeout", [0x00, .. "Host=127.0.0.1;SslMode=VerifyFull;ConnectionTimeout=25;UseAffectedRows=true;AllowPublicKeyRetrieval=true"u8]);
+        WriteSeed(dir, "04_cs_raw_whitespace_semis", [0x00, .. "  Server = 10.0.0.1 ;; Port = 3307 ; ; Database = \" my db \" ; Pwd = ' a;b=c ' ; "u8]);
+        WriteSeed(dir, "05_cs_raw_uri", [0x00, .. "mysql://app%20user:s%40cret@db.example:3316/app%20db?sslmode=verifyca"u8]);
+        WriteSeed(dir, "06_cs_raw_invalid", [0x00, .. "Server='unterminated;Port=99999"u8]);
+
+        // Mode 1: Structured KV connection string differential (prefix 0x01)
+        WriteSeed(dir, "07_cs_struct_unquoted", [0x01, 0xFF, 0x00, 0, 5, 1, 2, 3, 4, 5, 0xEA, 0x0C, 1, 4, 6, 7, 8, 9, 2, 4, 10, 11, 12, 13, 0, 6, 14, 15, 16, 17, 18, 19, 2, 30, 0, 0x01]);
+        WriteSeed(dir, "08_cs_struct_single_quoted", [0x01, 0xFF, 0x55, 1, 8, 35, 36, 37, 38, 39, 40, 41, 42, 0x01, 0x00, 0, 6, 36, 37, 38, 39, 40, 41, 3, 5, 37, 38, 39, 40, 41, 1, 10, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 4, 10, 0, 0x10]);
+        WriteSeed(dir, "09_cs_struct_double_quoted", [0x01, 0xFF, 0xAA, 2, 7, 38, 39, 40, 41, 42, 43, 44, 0xFF, 0xFF, 1, 7, 38, 39, 40, 41, 42, 43, 44, 1, 6, 38, 39, 40, 41, 42, 43, 0, 8, 38, 39, 40, 41, 42, 43, 44, 45, 3, 60, 0, 0x21]);
+        WriteSeed(dir, "10_cs_struct_spaces_semis", [0x01, 0xFF, 0xE9, 3, 6, 40, 41, 42, 43, 44, 45, 0xEA, 0x0C, 0, 4, 41, 42, 43, 44, 0, 4, 41, 42, 43, 44, 1, 6, 37, 38, 39, 40, 41, 42, 1, 15, 0, 0x33]);
+        WriteSeed(dir, "11_cs_struct_minimal", [0x01, 0x11, 0x01, 0, 4, 1, 2, 3, 4, 1, 5, 36, 37, 38, 39, 40]);
+
+        // Mode 2: MySqlDecimal differential (prefix 0x02)
+        WriteSeed(dir, "12_dec_simple_neg", [0x02, .. "-12345.6789"u8]);
+        WriteSeed(dir, "13_dec_decimal_max", [0x02, .. "79228162514264337593543950335"u8]);
+        WriteSeed(dir, "14_dec_decimal_min", [0x02, .. "-79228162514264337593543950335"u8]);
+        WriteSeed(dir, "15_dec_u128_max", [0x02, .. "340282366920938463463374607431768211455"u8]);
+        WriteSeed(dir, "16_dec_u128_over", [0x02, .. "-340282366920938463463374607431768211456.000001"u8]);
+        WriteSeed(dir, "17_dec_high_scale", [0x02, .. "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000001"u8]);
+        WriteSeed(dir, "18_dec_neg_zero", [0x02, .. "-0.00"u8]);
+        WriteSeed(dir, "19_dec_leading_dot", [0x02, .. "+.500"u8]);
+
+        // Mode 3: Parameter encode -> binary wire decode round-trip differential (prefix 0x03)
+        // 20: 10 columns covering Null + all signed/unsigned integer types + bool
+        WriteSeed(dir, "20_rt_all_ints_nulls",
+            [
+                0x03, 9, // count = 10
+                0, // Null
+                1, 0x80, // sbyte -128
+                2, 0xFF, // byte 255
+                3, 0x00, 0x80, // short.MinValue
+                4, 0xFF, 0xFF, // ushort.MaxValue
+                5, 0x00, 0x00, 0x00, 0x80, // int.MinValue
+                6, 0xFF, 0xFF, 0xFF, 0xFF, // uint.MaxValue
+                7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, // long.MinValue
+                8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, // ulong.MaxValue
+                13, 1, // bool true
+            ]);
+
+        // 21: Floats (including -0.0, Inf, NaN), Doubles, Decimals, MySqlDecimals
+        WriteSeed(dir, "21_rt_floats_decimals",
+            [
+                0x03, 7, // count = 8
+                9, 0x00, 0x00, 0x00, 0x80, // -0.0f
+                9, 0x00, 0x00, 0xC0, 0x7F, // NaN float
+                10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF0, 0xFF, // -Infinity double
+                10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // smallest positive subnormal double
+                11, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x80, // -decimal.MaxValue
+                11, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 28, // 1e-28m
+                12, 0x09, // MySqlDecimal UInt128 boundary
+                12, 0x11, // MySqlDecimal high scale (>80)
+            ]);
+
+        // 22: Temporals (DateOnly, TimeOnly, DateTime 4/7/11-byte, TimeSpan 0/8/12-byte)
+        WriteSeed(dir, "22_rt_temporals",
+            [
+                0x03, 7, // count = 8
+                15, 0xE8, 0x07, 1, 28, // DateOnly
+                16, 0, 0, 0, 0, 0, 0, 0, 0, // TimeOnly 00:00:00
+                17, 0, 0xE8, 0x07, 2, 14, // DateTime midnight (4-byte)
+                17, 1, 0xE8, 0x07, 2, 14, 13, 45, 30, // DateTime hms (7-byte)
+                17, 2, 0xE8, 0x07, 2, 14, 13, 45, 30, 0x40, 0xE2, 0x01, 0x00, // DateTime micros (11-byte)
+                18, 0, // TimeSpan.Zero (0-byte)
+                18, 1, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, // Negative large TimeSpan (8-byte)
+                18, 2, 0xAB, 0xCD, 0xEF, 0x12, 0x34, 0x56, 0x78, 0x80, // Negative TimeSpan with micros (12-byte)
+            ]);
+
+        // 23: Strings (UTF-8, >250B), Bytes (empty, >250B), Guid, IPAddress, PhysicalAddress
+        WriteSeed(dir, "23_rt_strings_blobs_net",
+            [
+                0x03, 7, // count = 8
+                19, 0, // empty string
+                19, 3, // 260-char multi-byte UTF-8 string (>250 bytes lenenc!)
+                20, 0, // empty byte[]
+                20, 3, // 260-byte blob (>250 bytes lenenc!)
+                14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // Guid
+                21, 192, 0, 2, 1, // IPAddress
+                22, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, // PhysicalAddress
+                0, // Null
+            ]);
+
+        // 24: 16-column row crossing 2-byte null bitmap boundary with alternating NULLs and all types
+        WriteSeed(dir, "24_rt_16col_bitmap_boundary",
+            [
+                0x03, 15, // count = 16!
+                0, 1, 42, 0, 5, 1, 2, 3, 4, 0, 9, 0, 0, 0x80, 0x3F,
+                0, 13, 1, 0, 15, 0xE8, 0x07, 5, 10, 0, 18, 0, 0, 19, 4, 65, 66, 67, 68,
+                0, 20, 4, 1, 2, 3, 4, 14, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
             ]);
     }
 
