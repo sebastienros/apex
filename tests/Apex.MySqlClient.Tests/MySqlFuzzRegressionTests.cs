@@ -544,16 +544,496 @@ public sealed class MySqlFuzzRegressionTests
             MySqlValueCodec.ParseDecimal(Encoding.UTF8.GetBytes(text)));
     }
 
-    private static async Task CompleteServerHandshakeAsync(Stream stream)
+    // --- Bug 10: Pipelined LOCAL INFILE (0xFB) while AllowLoadLocalInfile is disabled ---
+
+    [TestMethod]
+    public async Task PipelinedLocalInfileWhileDisabledInvalidatesConnectionWithoutWritingToWire()
     {
-        const uint caps = (uint)(
+        var canaryPath = Path.Combine(Path.GetTempPath(), $"apex-infile-canary-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(canaryPath, "APEX_LOCAL_INFILE_CANARY_SECRET").ConfigureAwait(false);
+        try
+        {
+            var pingReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var allowPingReply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var extraClientBytes = Array.Empty<byte>();
+            var receivedQueries = new List<string>();
+
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+            var serverTask = Task.Run(async () =>
+            {
+                using var clientSocket = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+                await using var stream = clientSocket.GetStream();
+                await CompleteServerHandshakeAsync(stream).ConfigureAwait(false);
+
+                // Barrier COM_PING holds the pump while all 3 pipelined COM_QUERY commands enqueue.
+                var ping = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+                Assert.AreEqual((byte)MySqlCommand.Ping, ping[0]);
+                pingReceived.TrySetResult();
+                await allowPingReply.Task.ConfigureAwait(false);
+                await WriteServerPacketAsync(stream, 1, BuildOkPacket(MySqlServerStatus.AutoCommit))
+                    .ConfigureAwait(false);
+
+                // Read all 3 pipelined COM_QUERY packets before writing any reply to prove pipelining.
+                for (var i = 0; i < 3; i++)
+                {
+                    var cmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+                    Assert.AreEqual((byte)MySqlCommand.Query, cmd[0]);
+                    receivedQueries.Add(Encoding.UTF8.GetString(cmd, 1, cmd.Length - 1));
+                }
+
+                // Reply to query 1 with an unsolicited 0xFB LOCAL INFILE request AND pack a trailing
+                // OK packet into the same write to verify query 2 never reads buffered bytes after
+                // invalidation.
+                byte[] infileFrame = BuildServerFrame(1, [MySqlProtocol.LocalInfileHeader, .. Encoding.UTF8.GetBytes(canaryPath)]);
+                byte[] fakeSecondReply = BuildServerFrame(1, BuildOkPacket(MySqlServerStatus.AutoCommit));
+                byte[] combined = [.. infileFrame, .. fakeSecondReply];
+                await stream.WriteAsync(combined).ConfigureAwait(false);
+                await stream.FlushAsync().ConfigureAwait(false);
+
+                // Client must NOT write an empty terminator packet, canary bytes, or COM_QUIT.
+                extraClientBytes = await ReadUntilDisconnectAsync(stream).ConfigureAwait(false);
+            });
+
+            var options = new MySqlConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = port,
+                Username = "root",
+                Password = "pass",
+                SslMode = MySqlSslMode.Disabled,
+                AllowLoadLocalInfile = false,
+                PipeliningLimit = 4,
+            };
+
+            await using var client = await MySqlClient.ConnectAsync(options).ConfigureAwait(false);
+
+            var pingTask = client.PingAsync().AsTask();
+            await pingReceived.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+            var q1 = client.QueryAsync("SELECT 1").AsTask();
+            var q2 = client.QueryAsync("SELECT 2").AsTask();
+            var q3 = client.QueryAsync("SELECT 3").AsTask();
+
+            allowPingReply.TrySetResult();
+            await pingTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(() => q1).ConfigureAwait(false);
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(() => q2).ConfigureAwait(false);
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(() => q3).ConfigureAwait(false);
+
+            Assert.IsFalse(client.IsUsable);
+            Assert.IsFalse(client.IsReadyForPool);
+
+            await client.DisposeAsync().ConfigureAwait(false);
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+            CollectionAssert.AreEqual(new[] { "SELECT 1", "SELECT 2", "SELECT 3" }, receivedQueries);
+            Assert.IsEmpty(extraClientBytes, "Client must not write any bytes after unsolicited LOCAL INFILE.");
+        }
+        finally
+        {
+            if (File.Exists(canaryPath))
+            {
+                File.Delete(canaryPath);
+            }
+        }
+    }
+
+    [TestMethod]
+    public async Task PipelinedLocalInfileWhileDisabledEvictsConnectionFromPool()
+    {
+        var canaryPath = Path.Combine(Path.GetTempPath(), $"apex-pool-canary-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(canaryPath, "POOL_CANARY_SECRET").ConfigureAwait(false);
+        try
+        {
+            var barrierReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var allowBarrierReply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var extraClientBytes = Array.Empty<byte>();
+            var acceptedCount = 0;
+
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+            var serverTask = Task.Run(async () =>
+            {
+                // Connection 1: receives a pipelined burst, replies 0xFB to query 1.
+                using (var client1 = await listener.AcceptTcpClientAsync().ConfigureAwait(false))
+                {
+                    Interlocked.Increment(ref acceptedCount);
+                    await using var stream1 = client1.GetStream();
+                    await CompleteServerHandshakeAsync(stream1).ConfigureAwait(false);
+
+                    // Barrier command (cancellable QueryAsync) holds pump while pipelined burst queues.
+                    var barrierCmd = await ReadClientPacketAsync(stream1).ConfigureAwait(false);
+                    Assert.AreEqual((byte)MySqlCommand.Query, barrierCmd[0]);
+                    barrierReceived.TrySetResult();
+                    await allowBarrierReply.Task.ConfigureAwait(false);
+                    await WriteServerPacketAsync(stream1, 1, BuildOkPacket(MySqlServerStatus.AutoCommit))
+                        .ConfigureAwait(false);
+
+                    // Confirm all 3 pipelined queries arrived together on the wire.
+                    for (var i = 1; i <= 3; i++)
+                    {
+                        var cmd = await ReadClientPacketAsync(stream1).ConfigureAwait(false);
+                        Assert.AreEqual((byte)MySqlCommand.Query, cmd[0]);
+                        Assert.AreEqual($"SELECT {i}", Encoding.UTF8.GetString(cmd, 1, cmd.Length - 1));
+                    }
+
+                    byte[] infileFrame = BuildServerFrame(1, [MySqlProtocol.LocalInfileHeader, .. Encoding.UTF8.GetBytes(canaryPath)]);
+                    byte[] trailingOk = BuildServerFrame(1, BuildOkPacket(MySqlServerStatus.AutoCommit));
+                    await stream1.WriteAsync((byte[])[.. infileFrame, .. trailingOk]).ConfigureAwait(false);
+                    await stream1.FlushAsync().ConfigureAwait(false);
+
+                    extraClientBytes = await ReadUntilDisconnectAsync(stream1).ConfigureAwait(false);
+                }
+
+                // Connection 2: fresh connection opened after MySqlPool evicts connection 1.
+                using (var client2 = await listener.AcceptTcpClientAsync().ConfigureAwait(false))
+                {
+                    Interlocked.Increment(ref acceptedCount);
+                    await using var stream2 = client2.GetStream();
+                    await CompleteServerHandshakeAsync(stream2).ConfigureAwait(false);
+
+                    var cmd = await ReadClientPacketAsync(stream2).ConfigureAwait(false);
+                    Assert.AreEqual((byte)MySqlCommand.Query, cmd[0]);
+                    await WriteServerPacketAsync(stream2, 1, [1]).ConfigureAwait(false);
+                    await WriteServerPacketAsync(stream2, 2, BuildSimpleColumnDef("sentinel", MySqlType.Long))
+                        .ConfigureAwait(false);
+                    await WriteServerPacketAsync(stream2, 3, BuildSingleTextFieldRow("424242"u8.ToArray()))
+                        .ConfigureAwait(false);
+                    await WriteServerPacketAsync(stream2, 4, BuildFinalOk()).ConfigureAwait(false);
+
+                    _ = await ReadClientPacketAsync(stream2).ConfigureAwait(false); // COM_QUIT
+                }
+            });
+
+            var options = new MySqlConnectOptions
+            {
+                Host = "127.0.0.1",
+                Port = port,
+                Username = "root",
+                Password = "pass",
+                SslMode = MySqlSslMode.Disabled,
+                AllowLoadLocalInfile = false,
+                PipeliningLimit = 4,
+            };
+
+            await using var pool = MySqlPool.Create(options, new SqlPoolOptions { MaximumSize = 1 });
+
+            await using (var leased = await pool.GetConnectionAsync().ConfigureAwait(false))
+            {
+                using var barrierCts = new CancellationTokenSource();
+                var barrierTask = leased.QueryAsync("SELECT 0", barrierCts.Token).AsTask();
+                await barrierReceived.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+                var q1 = leased.QueryAsync("SELECT 1").AsTask();
+                var q2 = leased.QueryAsync("SELECT 2").AsTask();
+                var q3 = leased.QueryAsync("SELECT 3").AsTask();
+
+                allowBarrierReply.TrySetResult();
+                await barrierTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+
+                await Assert.ThrowsExactlyAsync<NotSupportedException>(() => q1).ConfigureAwait(false);
+                await Assert.ThrowsExactlyAsync<NotSupportedException>(() => q2).ConfigureAwait(false);
+                await Assert.ThrowsExactlyAsync<NotSupportedException>(() => q3).ConfigureAwait(false);
+            }
+
+            // Connection 1 must have been evicted so this query runs on a fresh connection 2.
+            var sentinel = await pool.QueryAsync("SELECT 424242").ConfigureAwait(false);
+            Assert.AreEqual(1, sentinel.Count);
+            Assert.AreEqual(424242, sentinel[0].GetInt32(0));
+            Assert.AreEqual(2, Volatile.Read(ref acceptedCount));
+
+            await pool.DisposeAsync().ConfigureAwait(false);
+            await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            Assert.IsEmpty(extraClientBytes, "Client must not write any bytes after unsolicited LOCAL INFILE.");
+        }
+        finally
+        {
+            if (File.Exists(canaryPath))
+            {
+                File.Delete(canaryPath);
+            }
+        }
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task DisabledLocalInfileOnReaderOrNonPipelinedCommandInvalidatesWithoutWritingToWire(bool useReader)
+    {
+        var extraClientBytes = Array.Empty<byte>();
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var clientSocket = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            await using var stream = clientSocket.GetStream();
+            await CompleteServerHandshakeAsync(stream).ConfigureAwait(false);
+
+            var cmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+            Assert.AreEqual((byte)MySqlCommand.Query, cmd[0]);
+
+            // Include an invalid UTF-8 byte in the filename payload to confirm the disabled path
+            // rejects 0xFB before decoding the untrusted path.
+            await WriteServerPacketAsync(stream, 1, [MySqlProtocol.LocalInfileHeader, 0xFF, (byte)'a'])
+                .ConfigureAwait(false);
+            extraClientBytes = await ReadUntilDisconnectAsync(stream).ConfigureAwait(false);
+        });
+
+        var options = new MySqlConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            Username = "root",
+            Password = "pass",
+            SslMode = MySqlSslMode.Disabled,
+            AllowLoadLocalInfile = false,
+            PipeliningLimit = 1,
+        };
+
+        await using var client = await MySqlClient.ConnectAsync(options).ConfigureAwait(false);
+        if (useReader)
+        {
+            var reader = await client.ExecuteReaderAsync("SELECT 1").ConfigureAwait(false);
+            try
+            {
+                await Assert.ThrowsExactlyAsync<NotSupportedException>(() => reader.ReadAsync().AsTask())
+                    .ConfigureAwait(false);
+            }
+            finally
+            {
+                try
+                {
+                    await reader.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (NotSupportedException)
+                {
+                }
+            }
+        }
+        else
+        {
+            await Assert.ThrowsExactlyAsync<NotSupportedException>(() => client.ExecuteAsync("SELECT 1").AsTask())
+                .ConfigureAwait(false);
+        }
+
+        Assert.IsFalse(client.IsUsable);
+        Assert.IsFalse(client.IsReadyForPool);
+
+        await client.DisposeAsync().ConfigureAwait(false);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        Assert.IsEmpty(extraClientBytes);
+    }
+
+    // --- Bug 11: ExecuteTransactionControlAsync unwrapping LocalInfileFileException ---
+
+    [TestMethod]
+    [DataRow("BEGIN")]
+    [DataRow("COMMIT")]
+    [DataRow("ROLLBACK")]
+    public async Task TransactionControlLocalInfileMissingFileThrowsFileNotFoundExceptionAndKeepsConnectionUsable(
+        string phase)
+    {
+        var missingPath = Path.Combine(Path.GetTempPath(), $"apex-tx-missing-{Guid.NewGuid():N}.csv");
+        Assert.IsFalse(File.Exists(missingPath));
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var clientSocket = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            await using var stream = clientSocket.GetStream();
+            await CompleteServerHandshakeAsync(stream, allowLocalFiles: true).ConfigureAwait(false);
+
+            if (phase == "BEGIN")
+            {
+                var beginCmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+                Assert.AreEqual("START TRANSACTION", Encoding.UTF8.GetString(beginCmd, 1, beginCmd.Length - 1));
+
+                await WriteServerPacketAsync(
+                    stream,
+                    1,
+                    [MySqlProtocol.LocalInfileHeader, .. Encoding.UTF8.GetBytes(missingPath)]).ConfigureAwait(false);
+                var (terminatorSeq, terminatorPayload) = await ReadClientPacketWithSequenceAsync(stream)
+                    .ConfigureAwait(false);
+                Assert.AreEqual((byte)2, terminatorSeq);
+                Assert.IsEmpty(terminatorPayload);
+                await WriteServerPacketAsync(stream, 3, BuildOkPacket(MySqlServerStatus.AutoCommit))
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                var beginCmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+                Assert.AreEqual("START TRANSACTION", Encoding.UTF8.GetString(beginCmd, 1, beginCmd.Length - 1));
+                await WriteServerPacketAsync(stream, 1, BuildOkPacket(MySqlServerStatus.InTransaction))
+                    .ConfigureAwait(false);
+
+                var expectedSql = phase == "COMMIT" ? "COMMIT" : "ROLLBACK";
+                var txCmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+                Assert.AreEqual(expectedSql, Encoding.UTF8.GetString(txCmd, 1, txCmd.Length - 1));
+
+                await WriteServerPacketAsync(
+                    stream,
+                    1,
+                    [MySqlProtocol.LocalInfileHeader, .. Encoding.UTF8.GetBytes(missingPath)]).ConfigureAwait(false);
+                var (terminatorSeq, terminatorPayload) = await ReadClientPacketWithSequenceAsync(stream)
+                    .ConfigureAwait(false);
+                Assert.AreEqual((byte)2, terminatorSeq);
+                Assert.IsEmpty(terminatorPayload);
+                await WriteServerPacketAsync(stream, 3, BuildOkPacket(MySqlServerStatus.InTransaction))
+                    .ConfigureAwait(false);
+
+                // Clean rollback sent by tx.DisposeAsync() since Commit/Rollback failed.
+                var cleanupRollback = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+                Assert.AreEqual("ROLLBACK", Encoding.UTF8.GetString(cleanupRollback, 1, cleanupRollback.Length - 1));
+                await WriteServerPacketAsync(stream, 1, BuildOkPacket(MySqlServerStatus.AutoCommit))
+                    .ConfigureAwait(false);
+            }
+
+            // Follow-up query proves connection stayed synchronized and usable.
+            var probeCmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+            Assert.AreEqual("SELECT 99", Encoding.UTF8.GetString(probeCmd, 1, probeCmd.Length - 1));
+            await WriteServerPacketAsync(stream, 1, [1]).ConfigureAwait(false);
+            await WriteServerPacketAsync(stream, 2, BuildSimpleColumnDef("v", MySqlType.Long))
+                .ConfigureAwait(false);
+            await WriteServerPacketAsync(stream, 3, BuildSingleTextFieldRow("99"u8.ToArray()))
+                .ConfigureAwait(false);
+            await WriteServerPacketAsync(stream, 4, BuildFinalOk()).ConfigureAwait(false);
+
+            var quit = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+            Assert.AreEqual((byte)MySqlCommand.Quit, quit[0]);
+        });
+
+        var options = new MySqlConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            Username = "root",
+            Password = "pass",
+            SslMode = MySqlSslMode.Disabled,
+            AllowLoadLocalInfile = true,
+        };
+
+        await using var client = await MySqlClient.ConnectAsync(options).ConfigureAwait(false);
+        if (phase == "BEGIN")
+        {
+            var ex = await Assert.ThrowsExactlyAsync<FileNotFoundException>(
+                () => client.BeginTransactionAsync().AsTask()).ConfigureAwait(false);
+            Assert.IsInstanceOfType<IOException>(ex);
+        }
+        else
+        {
+            await using var tx = await client.BeginTransactionAsync().ConfigureAwait(false);
+            var ex = phase == "COMMIT"
+                ? await Assert.ThrowsExactlyAsync<FileNotFoundException>(() => tx.CommitAsync().AsTask())
+                    .ConfigureAwait(false)
+                : await Assert.ThrowsExactlyAsync<FileNotFoundException>(() => tx.RollbackAsync().AsTask())
+                    .ConfigureAwait(false);
+            Assert.IsInstanceOfType<IOException>(ex);
+        }
+
+        Assert.IsTrue(client.IsUsable);
+        var rows = await client.QueryAsync("SELECT 99").ConfigureAwait(false);
+        Assert.AreEqual(1, rows.Count);
+        Assert.AreEqual(99, rows[0].GetInt32(0));
+
+        await client.DisposeAsync().ConfigureAwait(false);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ParameterizedQueryFatalLocalInfileInvalidUtf8DoesNotSendStatementClose(bool isQuery)
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        byte[] trailingClientBytes = [];
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            await using var stream = socket.GetStream();
+            await CompleteServerHandshakeAsync(stream, allowLocalFiles: true).ConfigureAwait(false);
+
+            // 1. COM_STMT_PREPARE -> respond with STMT_PREPARE_OK (stmtId=1, cols=0, params=1) + 1 param col def
+            var prepareCmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+            Assert.AreEqual((byte)MySqlCommand.StatementPrepare, prepareCmd[0]);
+            var prepOk = new byte[12];
+            prepOk[0] = MySqlProtocol.OkHeader;
+            BinaryPrimitives.WriteUInt32LittleEndian(prepOk.AsSpan(1), 1u);
+            BinaryPrimitives.WriteUInt16LittleEndian(prepOk.AsSpan(5), 0);
+            BinaryPrimitives.WriteUInt16LittleEndian(prepOk.AsSpan(7), 1);
+            await WriteServerPacketAsync(stream, 1, prepOk).ConfigureAwait(false);
+            await WriteServerPacketAsync(stream, 2, BuildSimpleColumnDef("p0", MySqlType.Long))
+                .ConfigureAwait(false);
+
+            // 2. COM_STMT_EXECUTE -> respond with 0xFB + malformed UTF-8 filename bytes
+            var execCmd = await ReadClientPacketAsync(stream).ConfigureAwait(false);
+            Assert.AreEqual((byte)MySqlCommand.StatementExecute, execCmd[0]);
+            await WriteServerPacketAsync(stream, 1, [MySqlProtocol.LocalInfileHeader, 0xFF, 0xFE])
+                .ConfigureAwait(false);
+
+            // Client must invalidate immediately and NEVER write COM_STMT_CLOSE (0x19) onto the stream.
+            trailingClientBytes = await ReadUntilDisconnectAsync(stream).ConfigureAwait(false);
+        });
+
+        var options = new MySqlConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            Username = "root",
+            Password = "pass",
+            SslMode = MySqlSslMode.Disabled,
+            AllowLoadLocalInfile = true,
+            CachePreparedStatements = false,
+        };
+
+        await using var client = await MySqlClient.ConnectAsync(options).ConfigureAwait(false);
+        if (isQuery)
+        {
+            await Assert.ThrowsExactlyAsync<DecoderFallbackException>(
+                () => client.QueryAsync("SELECT ?", SqlParameters.Create(1)).AsTask()).ConfigureAwait(false);
+        }
+        else
+        {
+            await Assert.ThrowsExactlyAsync<DecoderFallbackException>(
+                () => client.ExecuteAsync("UPDATE t SET a = ?", SqlParameters.Create(1)).AsTask()).ConfigureAwait(false);
+        }
+
+        Assert.IsFalse(client.IsUsable);
+        Assert.IsFalse(client.IsReadyForPool);
+
+        await client.DisposeAsync().ConfigureAwait(false);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        Assert.AreEqual(0, trailingClientBytes.Length, "Client must not emit COM_STMT_CLOSE after a fatal wire error.");
+    }
+
+    private static async Task CompleteServerHandshakeAsync(Stream stream, bool allowLocalFiles = false)
+    {
+        var capabilities =
             MySqlCapabilities.LongPassword | MySqlCapabilities.LongFlag | MySqlCapabilities.Protocol41 |
             MySqlCapabilities.Transactions | MySqlCapabilities.SecureConnection |
             MySqlCapabilities.PluginAuth | MySqlCapabilities.PluginAuthLengthEncodedClientData |
             MySqlCapabilities.MultiResults | MySqlCapabilities.PreparedStatementMultiResults |
             MySqlCapabilities.DeprecateEof | MySqlCapabilities.ConnectWithDatabase |
-            MySqlCapabilities.FoundRows);
+            MySqlCapabilities.FoundRows;
+        if (allowLocalFiles)
+        {
+            capabilities |= MySqlCapabilities.LocalFiles;
+        }
 
+        var caps = (uint)capabilities;
         var w = new MySqlPayloadWriter();
         byte[] greeting;
         try
@@ -586,6 +1066,12 @@ public sealed class MySqlFuzzRegressionTests
 
     private static async Task<byte[]> ReadClientPacketAsync(Stream stream)
     {
+        var (_, payload) = await ReadClientPacketWithSequenceAsync(stream).ConfigureAwait(false);
+        return payload;
+    }
+
+    private static async Task<(byte Sequence, byte[] Payload)> ReadClientPacketWithSequenceAsync(Stream stream)
+    {
         var header = new byte[MySqlProtocol.PacketHeaderLength];
         await stream.ReadExactlyAsync(header).ConfigureAwait(false);
         var length = header[0] | (header[1] << 8) | (header[2] << 16);
@@ -595,14 +1081,53 @@ public sealed class MySqlFuzzRegressionTests
             await stream.ReadExactlyAsync(payload).ConfigureAwait(false);
         }
 
-        return payload;
+        return (header[3], payload);
     }
 
-    private static async Task WriteServerPacketAsync(Stream stream, byte sequence, byte[] payload)
+    private static async Task<byte[]> ReadUntilDisconnectAsync(Stream stream)
+    {
+        using MemoryStream received = new();
+        var buffer = new byte[256];
+        try
+        {
+            while (true)
+            {
+                var read = await stream.ReadAsync(buffer).ConfigureAwait(false);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                received.Write(buffer, 0, read);
+            }
+        }
+        catch (IOException)
+        {
+        }
+        catch (SocketException)
+        {
+        }
+
+        return received.ToArray();
+    }
+
+    private static byte[] BuildServerFrame(byte sequence, byte[] payload)
     {
         var frame = new byte[MySqlProtocol.PacketHeaderLength + payload.Length];
         BinaryPrimitives.WriteUInt32LittleEndian(frame, (uint)payload.Length | ((uint)sequence << 24));
         payload.CopyTo(frame.AsSpan(MySqlProtocol.PacketHeaderLength));
+        return frame;
+    }
+
+    private static byte[] BuildOkPacket(MySqlServerStatus status)
+    {
+        var value = (ushort)status;
+        return [0x00, 0x00, 0x00, (byte)(value & 0xFF), (byte)(value >> 8), 0x00, 0x00];
+    }
+
+    private static async Task WriteServerPacketAsync(Stream stream, byte sequence, byte[] payload)
+    {
+        var frame = BuildServerFrame(sequence, payload);
         await stream.WriteAsync(frame).ConfigureAwait(false);
         await stream.FlushAsync().ConfigureAwait(false);
     }

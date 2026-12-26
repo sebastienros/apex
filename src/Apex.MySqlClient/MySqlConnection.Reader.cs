@@ -668,9 +668,8 @@ public sealed partial class MySqlConnection
                     var result = _connection.ReadResultHeader(header.Span);
                     if (result.IsLocalInfile)
                     {
-                        var fileName = s_utf8.GetString(header.Span[1..]);
-                        await _connection.HandleLocalInfileAsync(
-                            fileName,
+                        await _connection.HandleLocalInfilePacketAsync(
+                            header.Span,
                             header.Sequence,
                             CancellationToken.None)
                           .ConfigureAwait(false);

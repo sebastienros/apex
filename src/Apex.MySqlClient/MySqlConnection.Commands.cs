@@ -283,6 +283,11 @@ public sealed partial class MySqlConnection
                   .ConfigureAwait(false);
             }
         }
+        catch (Exception exception) when (IsFatalError(exception))
+        {
+            Invalidate(exception);
+            throw;
+        }
         finally
         {
             if (!statement.IsCached && IsUsable)
@@ -326,6 +331,11 @@ public sealed partial class MySqlConnection
                 return await ExecuteStatementDirectNonQueryAsync(statement, parameters, cancellationToken)
                   .ConfigureAwait(false);
             }
+        }
+        catch (Exception exception) when (IsFatalError(exception))
+        {
+            Invalidate(exception);
+            throw;
         }
         finally
         {
@@ -588,12 +598,20 @@ public sealed partial class MySqlConnection
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        _ = await _scheduler.ExecuteAsync(
-          (Connection: this, Sql: sql),
-          s_sendTxControl,
-          s_receiveTxControl,
-          barrier: true,
-          cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _ = await _scheduler.ExecuteAsync(
+              (Connection: this, Sql: sql),
+              s_sendTxControl,
+              s_receiveTxControl,
+              barrier: true,
+              cancellationToken).ConfigureAwait(false);
+        }
+        catch (LocalInfileFileException wrapper)
+        {
+            ExceptionDispatchInfo.Capture(wrapper.InnerException!).Throw();
+            throw;
+        }
     }
 
     private async ValueTask<bool> ReceiveTransactionControlAsync()
@@ -627,7 +645,7 @@ public sealed partial class MySqlConnection
               s_receiveCloseStmt,
               barrier: true).ConfigureAwait(false);
         }
-        catch (Exception exception) when (IsFatalConnectionError(exception) ||
+        catch (Exception exception) when (IsFatalError(exception) ||
                                           exception is ObjectDisposedException)
         {
         }
@@ -969,6 +987,10 @@ public sealed partial class MySqlConnection
         }
         catch (MySqlException exception) when (exception.ErrorNumber == 1317)
         {
+        }
+        catch (LocalInfileFileException wrapper)
+        {
+            Invalidate(wrapper.InnerException!);
         }
         catch (Exception exception)
         {
