@@ -142,95 +142,122 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        CancellationTokenSource linkedCancellation;
+        lock (_disposeGate)
         {
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                _disposeCancellation.Token);
+        }
 
-            // A dead slot gets a hole instead of failing the whole prepare, and so does a slot
-            // whose connection dies while it prepares. The replacement for that slot runs under
-            // _lifecycle too, so it starts after this statement is registered and fills the hole
-            // when it swaps the new connection in. When every slot is dead, prepare on all of
-            // them anyway so the caller sees the real error.
-            var connections = new ISqlConnection[_connections.Length];
-            var usable = new bool[connections.Length];
-            var anyUsable = false;
-            for (var i = 0; i < connections.Length; i++)
+        using (linkedCancellation)
+        {
+            var linkedToken = linkedCancellation.Token;
+            try
             {
-                connections[i] = Volatile.Read(ref _connections[i]);
-                usable[i] = _isUsable(connections[i]);
-                anyUsable |= usable[i];
+                await _lifecycle.WaitAsync(linkedToken).ConfigureAwait(false);
             }
-
-            for (var i = 0; i < connections.Length; i++)
+            catch (OperationCanceledException) when (
+                Volatile.Read(ref _disposed) != 0 && !cancellationToken.IsCancellationRequested)
             {
-                if (!usable[i])
-                {
-                    ScheduleReplacement(i, connections[i]);
-                }
-            }
-
-            Exception? lostConnectionError = null;
-            var statements = await CreateAllAsync<ISqlPreparedStatement?>(
-                connections.Length,
-                async (index, token) =>
-                {
-                    var connection = connections[index];
-                    if (anyUsable && !usable[index])
-                    {
-                        return null;
-                    }
-
-                    try
-                    {
-                        return await connection.PrepareAsync(sql, token).ConfigureAwait(false);
-                    }
-                    catch (Exception exception) when (
-                        anyUsable && !token.IsCancellationRequested && !_isUsable(connection))
-                    {
-                        Interlocked.CompareExchange(ref lostConnectionError, exception, null);
-                        ScheduleReplacement(index, connection);
-                        return null;
-                    }
-                },
-                static statement => statement?.DisposeAsync() ?? ValueTask.CompletedTask,
-                cancellationToken).ConfigureAwait(false);
-            if (lostConnectionError is not null && Array.TrueForAll(statements, static s => s is null))
-            {
-                ExceptionDispatchInfo.Capture(lostConnectionError).Throw();
-            }
-
-            var result = new PipelinePreparedStatement(
-                this,
-                sql,
-                statements);
-            var disposeResult = false;
-            lock (_disposeGate)
-            {
-                if (_disposed != 0)
-                {
-                    disposeResult = true;
-                }
-                else
-                {
-                    lock (_statementsGate)
-                    {
-                        _statements.Add(result);
-                    }
-                }
-            }
-
-            if (disposeResult)
-            {
-                await result.DisposeAsync().ConfigureAwait(false);
                 throw new ObjectDisposedException(GetType().Name);
             }
 
-            return result;
-        }
-        finally
-        {
-            _lifecycle.Release();
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed != 0, this);
+
+                // A dead slot gets a hole instead of failing the whole prepare, and so does a slot
+                // whose connection dies while it prepares. The replacement for that slot runs under
+                // _lifecycle too, so it starts after this statement is registered and fills the hole
+                // when it swaps the new connection in. When every slot is dead, prepare on all of
+                // them anyway so the caller sees the real error.
+                var connections = new ISqlConnection[_connections.Length];
+                var usable = new bool[connections.Length];
+                var anyUsable = false;
+                for (var i = 0; i < connections.Length; i++)
+                {
+                    connections[i] = Volatile.Read(ref _connections[i]);
+                    usable[i] = _isUsable(connections[i]);
+                    anyUsable |= usable[i];
+                }
+
+                for (var i = 0; i < connections.Length; i++)
+                {
+                    if (!usable[i])
+                    {
+                        ScheduleReplacement(i, connections[i]);
+                    }
+                }
+
+                Exception? lostConnectionError = null;
+                var statements = await CreateAllAsync<ISqlPreparedStatement?>(
+                    connections.Length,
+                    async (index, token) =>
+                    {
+                        var connection = connections[index];
+                        if (anyUsable && !usable[index])
+                        {
+                            return null;
+                        }
+
+                        try
+                        {
+                            return await connection.PrepareAsync(sql, token).ConfigureAwait(false);
+                        }
+                        catch (Exception exception) when (
+                            anyUsable && !token.IsCancellationRequested && !_isUsable(connection))
+                        {
+                            Interlocked.CompareExchange(ref lostConnectionError, exception, null);
+                            ScheduleReplacement(index, connection);
+                            return null;
+                        }
+                    },
+                    static statement => statement?.DisposeAsync() ?? ValueTask.CompletedTask,
+                    linkedToken).ConfigureAwait(false);
+                if (lostConnectionError is not null && Array.TrueForAll(statements, static s => s is null))
+                {
+                    ExceptionDispatchInfo.Capture(lostConnectionError).Throw();
+                }
+
+                var result = new PipelinePreparedStatement(
+                    this,
+                    sql,
+                    statements);
+                var disposeResult = false;
+                lock (_disposeGate)
+                {
+                    if (_disposed != 0)
+                    {
+                        disposeResult = true;
+                    }
+                    else
+                    {
+                        lock (_statementsGate)
+                        {
+                            _statements.Add(result);
+                        }
+                    }
+                }
+
+                if (disposeResult)
+                {
+                    await result.DisposeAsync().ConfigureAwait(false);
+                    throw new ObjectDisposedException(GetType().Name);
+                }
+
+                return result;
+            }
+            catch (OperationCanceledException) when (
+                Volatile.Read(ref _disposed) != 0 && !cancellationToken.IsCancellationRequested)
+            {
+                throw new ObjectDisposedException(GetType().Name);
+            }
+            finally
+            {
+                _lifecycle.Release();
+            }
         }
     }
 
@@ -315,7 +342,10 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
         finally
         {
             _lifecycle.Release();
-            _disposeCancellation.Dispose();
+            lock (_disposeGate)
+            {
+                _disposeCancellation.Dispose();
+            }
         }
 
         if (errors is not null)
@@ -439,16 +469,30 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
         CancellationToken cancellationToken)
     {
         var delay = _initialReconnectDelay;
+        var replacingReleased = false;
         try
         {
             while (true)
             {
                 var replacement = await TryConnectAsync(cancellationToken).ConfigureAwait(false);
-                if (replacement is not null &&
-                    await TryInstallAsync(index, unusable, replacement, cancellationToken)
-                        .ConfigureAwait(false))
+                if (replacement is not null)
                 {
-                    return;
+                    var (installed, stale) = await TryInstallAsync(index, replacement, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (installed)
+                    {
+                        replacingReleased = true;
+                        if (stale is not null)
+                        {
+                            foreach (var statement in stale)
+                            {
+                                await DisposeQuietlyAsync(statement).ConfigureAwait(false);
+                            }
+                        }
+
+                        await DisposeQuietlyAsync(unusable).ConfigureAwait(false);
+                        return;
+                    }
                 }
 
                 await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
@@ -461,12 +505,22 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
         }
         finally
         {
-            Volatile.Write(ref _replacing[index], 0);
+            if (!replacingReleased)
+            {
+                Volatile.Write(ref _replacing[index], 0);
+            }
         }
     }
 
-    private TimeSpan Grow(TimeSpan delay) =>
-      TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, _maximumReconnectDelay.Ticks));
+    private TimeSpan Grow(TimeSpan delay) => GrowDelay(delay, _maximumReconnectDelay);
+
+    internal static TimeSpan GrowDelay(TimeSpan delay, TimeSpan maximum)
+    {
+        var maxTicks = maximum.Ticks;
+        return delay.Ticks > maxTicks / 2
+            ? maximum
+            : TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, maxTicks));
+    }
 
     private async ValueTask<ISqlConnection?> TryConnectAsync(CancellationToken cancellationToken)
     {
@@ -484,9 +538,8 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
         }
     }
 
-    private async ValueTask<bool> TryInstallAsync(
+    private async ValueTask<(bool Installed, List<ISqlPreparedStatement>? Stale)> TryInstallAsync(
         int index,
-        ISqlConnection unusable,
         ISqlConnection replacement,
         CancellationToken cancellationToken)
     {
@@ -499,7 +552,7 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
             {
                 if (_disposed != 0 || !_isUsable(replacement))
                 {
-                    return false;
+                    return (false, null);
                 }
 
                 PipelinePreparedStatement[] statements;
@@ -550,7 +603,7 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
                     }
 
                     Volatile.Write(ref _lastReconnectError, exception);
-                    return false;
+                    return (false, null);
                 }
 
                 // Publish each statement before the connection. GetStatement reads the connection
@@ -566,6 +619,11 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
 
                 Volatile.Write(ref _connections[index], replacement);
                 Volatile.Write(ref _lastReconnectError, null);
+
+                // Release the slot's replacement lock now that replacement is live, before slow
+                // disposal of stale statements and the old connection, so an immediate failure of
+                // replacement can schedule reconnection without stalling.
+                Volatile.Write(ref _replacing[index], 0);
                 installed = true;
             }
             finally
@@ -581,16 +639,7 @@ internal sealed class SqlPipelinePool : ISqlPipelinePool
             }
         }
 
-        if (stale is not null)
-        {
-            foreach (var statement in stale)
-            {
-                await DisposeQuietlyAsync(statement).ConfigureAwait(false);
-            }
-        }
-
-        await DisposeQuietlyAsync(unusable).ConfigureAwait(false);
-        return true;
+        return (true, stale);
     }
 
     private async Task RepairAsync(

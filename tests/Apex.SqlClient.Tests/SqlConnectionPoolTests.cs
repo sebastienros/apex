@@ -611,6 +611,453 @@ public sealed class SqlConnectionPoolTests
         Assert.AreEqual(0, pool.Size);
     }
 
+    [TestMethod]
+    public async Task SizeNeverExceedsMaximumSizeWhileCleanAsyncDisposesExpiredConnections()
+    {
+        ManualTimeProvider timeProvider = new();
+        List<FakeConnection> created = [];
+        await using var pool = CreatePool(
+            created,
+            new SqlPoolOptions
+            {
+                MaximumSize = 2,
+                IdleTimeout = TimeSpan.FromMinutes(1),
+                CleanerPeriod = TimeSpan.Zero,
+            },
+            timeProvider);
+
+        var first = await pool.GetConnectionAsync();
+        var second = await pool.GetConnectionAsync();
+        await first.DisposeAsync();
+        await second.DisposeAsync();
+        Assert.AreEqual(2, pool.Size);
+
+        var disposeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        created[0].DisposeGate = disposeGate.Task;
+        created[1].DisposeGate = disposeGate.Task;
+
+        timeProvider.Advance(TimeSpan.FromMinutes(1));
+        var cleaning = pool.CleanAsync();
+        Assert.IsFalse(cleaning.IsCompleted);
+        Assert.AreEqual(0, pool.Size);
+
+        var third = await pool.GetConnectionAsync();
+        var fourth = await pool.GetConnectionAsync();
+        Assert.AreEqual(2, pool.Size);
+        Assert.HasCount(4, created);
+
+        disposeGate.SetResult();
+        await cleaning.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(2, pool.Size);
+        Assert.AreEqual(1, created[0].DisposeCount);
+        Assert.AreEqual(1, created[1].DisposeCount);
+
+        await third.DisposeAsync();
+        await fourth.DisposeAsync();
+        Assert.AreEqual(2, pool.Size);
+    }
+
+    [TestMethod]
+    public async Task PoolSizeRemainsWithinBoundsUnderConcurrentRentCleanAndCancellation()
+    {
+        const int maxSize = 3;
+        var createdCount = 0;
+        var violation = 0;
+        var maxObserved = 0;
+        var pool = new SqlConnectionPool<FakeConnection>(
+            new SqlPoolOptions
+            {
+                MaximumSize = maxSize,
+                MaximumWaitQueueSize = 8,
+                AcquisitionTimeout = TimeSpan.FromMilliseconds(50),
+                IdleTimeout = TimeSpan.FromMilliseconds(5),
+                CleanerPeriod = TimeSpan.FromMilliseconds(2),
+            },
+            async cancellationToken =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await Task.Yield();
+                Interlocked.Increment(ref createdCount);
+                return new FakeConnection
+                {
+                    DisposeGate = Task.Delay(1),
+                };
+            },
+            static connection => connection.IsReusable);
+
+        void ObserveSize()
+        {
+            var size = pool.Size;
+            if (size < 0 || size > maxSize)
+            {
+                Interlocked.Exchange(ref violation, size);
+            }
+
+            var current = Volatile.Read(ref maxObserved);
+            while (size > current && Interlocked.CompareExchange(ref maxObserved, size, current) != current)
+            {
+                current = Volatile.Read(ref maxObserved);
+            }
+        }
+
+        using CancellationTokenSource stop = new(TimeSpan.FromMilliseconds(350));
+        var workers = Enumerable.Range(0, 8).Select(workerId => Task.Run(async () =>
+        {
+            var random = new Random(workerId + 1);
+            while (!stop.IsCancellationRequested)
+            {
+                ObserveSize();
+                using CancellationTokenSource callCts = new();
+                if (random.Next(4) == 0)
+                {
+                    callCts.CancelAfter(TimeSpan.FromMilliseconds(random.Next(1, 5)));
+                }
+
+                try
+                {
+                    await using var lease = await pool.GetConnectionAsync(callCts.Token);
+                    ObserveSize();
+                    await Task.Yield();
+                }
+                catch (Exception ex) when (
+                    ex is OperationCanceledException or TimeoutException or SqlClientException or ObjectDisposedException)
+                {
+                }
+            }
+        })).ToArray();
+
+        await Task.WhenAll(workers);
+        await Task.WhenAll(pool.DisposeAsync().AsTask(), pool.DisposeAsync().AsTask());
+
+        Assert.AreEqual(0, Volatile.Read(ref violation), $"Pool.Size invariant violated: observed {Volatile.Read(ref violation)} (maxSize={maxSize}).");
+        Assert.IsLessThanOrEqualTo(maxSize, Volatile.Read(ref maxObserved));
+        Assert.AreEqual(0, pool.Size);
+        Assert.IsGreaterThan(0, Volatile.Read(ref createdCount));
+    }
+
+    [TestMethod]
+    public async Task DisposeAsyncAwaitsInFlightCleanAsyncAndConcurrentDisposeCallersWait()
+    {
+        ManualTimeProvider timeProvider = new();
+        List<FakeConnection> created = [];
+        var pool = CreatePool(
+            created,
+            new SqlPoolOptions
+            {
+                MaximumSize = 2,
+                IdleTimeout = TimeSpan.FromMinutes(1),
+                CleanerPeriod = TimeSpan.Zero,
+            },
+            timeProvider);
+
+        var first = await pool.GetConnectionAsync();
+        var second = await pool.GetConnectionAsync();
+        await first.DisposeAsync();
+        await second.DisposeAsync();
+
+        var cleanGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disposeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        created[0].IsReusable = false;
+        created[0].DisposeGate = cleanGate.Task;
+        created[1].DisposeGate = disposeGate.Task;
+
+        var cleaning = pool.CleanAsync();
+        Assert.IsFalse(cleaning.IsCompleted);
+        Assert.AreEqual(1, pool.Size);
+
+        var dispose1 = pool.DisposeAsync().AsTask();
+        var dispose2 = pool.DisposeAsync().AsTask();
+        Assert.IsFalse(dispose1.IsCompleted);
+        Assert.IsFalse(dispose2.IsCompleted);
+        Assert.AreEqual(0, pool.Size);
+
+        // Idle connection finishes, but in-flight CleanAsync is still disposing created[0].
+        disposeGate.SetResult();
+        await Task.Delay(25);
+        Assert.IsFalse(dispose1.IsCompleted);
+        Assert.IsFalse(dispose2.IsCompleted);
+
+        cleanGate.SetResult();
+        await Task.WhenAll(dispose1, dispose2, cleaning).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, pool.Size);
+        Assert.AreEqual(1, created[0].DisposeCount);
+        Assert.AreEqual(1, created[1].DisposeCount);
+    }
+
+    [TestMethod]
+    public async Task PeriodicCleanerSkipsOverlappingTicksAndDisposeAwaitsScheduledClean()
+    {
+        ManualTimeProvider timeProvider = new();
+        List<FakeConnection> created = [];
+        var predicateCalls = 0;
+        var pool = new SqlConnectionPool<FakeConnection>(
+            new SqlPoolOptions
+            {
+                MaximumSize = 2,
+                IdleTimeout = TimeSpan.FromMinutes(1),
+                CleanerPeriod = TimeSpan.FromSeconds(5),
+            },
+            _ =>
+            {
+                FakeConnection connection = new();
+                created.Add(connection);
+                return ValueTask.FromResult(connection);
+            },
+            connection =>
+            {
+                Interlocked.Increment(ref predicateCalls);
+                return connection.IsReusable;
+            },
+            timeProvider);
+
+        var first = await pool.GetConnectionAsync();
+        var second = await pool.GetConnectionAsync();
+        await first.DisposeAsync();
+        await second.DisposeAsync();
+
+        var cleanGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        created[0].IsReusable = false;
+        created[0].DisposeGate = cleanGate.Task;
+
+        var callsBeforeTick = Volatile.Read(ref predicateCalls);
+        timeProvider.FireCleanerTimer();
+        var callsAfterFirstTick = Volatile.Read(ref predicateCalls);
+        Assert.IsGreaterThan(callsBeforeTick, callsAfterFirstTick);
+        Assert.AreEqual(1, pool.Size);
+
+        // Second timer tick while first clean is still disposing must not overlap.
+        timeProvider.FireCleanerTimer();
+        Assert.AreEqual(callsAfterFirstTick, Volatile.Read(ref predicateCalls));
+
+        var dispose = pool.DisposeAsync().AsTask();
+        await Task.Delay(25);
+        Assert.IsFalse(dispose.IsCompleted);
+
+        cleanGate.SetResult();
+        await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.AreEqual(0, pool.Size);
+        Assert.AreEqual(1, created[0].DisposeCount);
+        Assert.AreEqual(1, created[1].DisposeCount);
+    }
+
+    [TestMethod]
+    public async Task RentAfterStaleEvictionRacingWithDisposeThrowsPoolObjectDisposedNotCts()
+    {
+        List<FakeConnection> created = [];
+        var pool = CreatePool(
+            created,
+            new SqlPoolOptions
+            {
+                MaximumSize = 1,
+                AcquisitionTimeout = TimeSpan.FromSeconds(5),
+                CleanerPeriod = TimeSpan.Zero,
+            });
+
+        var first = await pool.GetConnectionAsync();
+        await first.DisposeAsync();
+
+        var staleDisposeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        created[0].IsReusable = false;
+        created[0].DisposeGate = staleDisposeGate.Task;
+
+        var rent = pool.GetConnectionAsync().AsTask();
+        Assert.IsFalse(rent.IsCompleted);
+
+        // Dispose completes while RentAfterSlotAsync is suspended disposing staleCandidate.
+        await pool.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        staleDisposeGate.SetResult();
+
+        var exception = await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => rent);
+        Assert.DoesNotContain("CancellationTokenSource", exception.ObjectName ?? string.Empty);
+        Assert.AreEqual(0, pool.Size);
+    }
+
+    [TestMethod]
+    public async Task WaitQueueDoesNotLeakLiveWaitersUnderCancellationBursts()
+    {
+        List<FakeConnection> created = [];
+        await using var pool = CreatePool(
+            created,
+            new SqlPoolOptions
+            {
+                MaximumSize = 1,
+                MaximumWaitQueueSize = 2,
+                AcquisitionTimeout = TimeSpan.FromSeconds(10),
+                CleanerPeriod = TimeSpan.Zero,
+            });
+
+        var lease = await pool.GetConnectionAsync();
+
+        // Keep one live waiter at the head of the queue while repeatedly enqueueing and canceling
+        // behind it to verify both middle-removal and exact _liveWaiters accounting.
+        var headWaiter = pool.GetConnectionAsync().AsTask();
+        Assert.IsFalse(headWaiter.IsCompleted);
+
+        for (var i = 0; i < 500; i++)
+        {
+            using CancellationTokenSource cts = new();
+            var raced = Task.Run(() => cts.Cancel());
+            ValueTask<ISqlConnection> pending;
+            try
+            {
+                pending = pool.GetConnectionAsync(cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                await raced;
+                continue;
+            }
+
+            await raced;
+            await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => pending.AsTask());
+        }
+
+        // Queue capacity of 2 must still allow a second waiter alongside headWaiter.
+        using CancellationTokenSource tailCts = new();
+        var secondWaiter = pool.GetConnectionAsync(tailCts.Token).AsTask();
+        Assert.IsFalse(secondWaiter.IsCompleted);
+        await Assert.ThrowsExactlyAsync<SqlClientException>(() => pool.GetConnectionAsync().AsTask());
+
+        tailCts.Cancel();
+        await Assert.ThrowsExactlyAsync<OperationCanceledException>(() => secondWaiter);
+
+        // After cancelling secondWaiter, a replacement waiter must fit immediately.
+        var replacementWaiter = pool.GetConnectionAsync().AsTask();
+        Assert.IsFalse(replacementWaiter.IsCompleted);
+
+        await lease.DisposeAsync();
+        await using (var grantedHead = await headWaiter.WaitAsync(TimeSpan.FromSeconds(5)))
+        {
+            Assert.IsFalse(replacementWaiter.IsCompleted);
+        }
+
+        await using var grantedReplacement = await replacementWaiter.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.HasCount(1, created);
+    }
+
+    [TestMethod]
+    [DataRow("Query")]
+    [DataRow("Collect")]
+    [DataRow("Execute")]
+    [DataRow("ExecuteBatch")]
+    public async Task LeasePreparedStatementOperationsPinLeaseAgainstConcurrentStatementDisposal(
+        string operation)
+    {
+        List<FakeConnection> created = [];
+        await using var pool = CreatePool(created);
+        var lease = await pool.GetConnectionAsync();
+        var statement = await lease.PrepareAsync("SELECT 1");
+        var inner = created[0].PreparedStatement!;
+        inner.BlockOperation();
+
+        await lease.DisposeAsync();
+
+        Task inFlight = operation switch
+        {
+            "Query" => statement.QueryAsync().AsTask(),
+            "Collect" => statement.CollectAsync(0, static (_, _) => { }).AsTask(),
+            "Execute" => statement.ExecuteAsync().AsTask(),
+            "ExecuteBatch" => statement.ExecuteBatchAsync([default]).AsTask(),
+            _ => throw new ArgumentOutOfRangeException(nameof(operation)),
+        };
+
+        await inner.OperationStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Disposing the prepared statement while an operation is still in flight must not return
+        // the physical connection to the pool until the operation finishes.
+        await statement.DisposeAsync();
+        var queued = pool.GetConnectionAsync().AsTask();
+        Assert.IsFalse(queued.IsCompleted);
+
+        inner.ReleaseOperation();
+        await inFlight.WaitAsync(TimeSpan.FromSeconds(5));
+        await using var next = await queued.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.HasCount(1, created);
+
+        // Subsequent calls on the disposed prepared statement throw ObjectDisposedException.
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => statement.QueryAsync().AsTask());
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => statement.CollectAsync(0, static (_, _) => { }).AsTask());
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => statement.ExecuteAsync().AsTask());
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => statement.ExecuteBatchAsync([default]).AsTask());
+    }
+
+    [TestMethod]
+    public async Task ReusePredicateExceptionsDisposeConnectionsAndPreservePoolSizeAcrossAllPaths()
+    {
+        List<FakeConnection> created = [];
+        FakeConnection? failingConnection = null;
+        await using var pool = new SqlConnectionPool<FakeConnection>(
+            new SqlPoolOptions
+            {
+                MaximumSize = 3,
+                AcquisitionTimeout = TimeSpan.FromSeconds(5),
+                CleanerPeriod = TimeSpan.Zero,
+            },
+            _ =>
+            {
+                FakeConnection connection = new();
+                created.Add(connection);
+                return ValueTask.FromResult(connection);
+            },
+            connection =>
+            {
+                if (ReferenceEquals(connection, failingConnection))
+                {
+                    throw new InvalidOperationException("predicate boom");
+                }
+
+                return connection.IsReusable;
+            });
+
+        // 1. ReturnFastOrAsync path
+        var lease1 = await pool.GetConnectionAsync();
+        failingConnection = created[0];
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => lease1.DisposeAsync().AsTask());
+        Assert.AreEqual(1, created[0].DisposeCount);
+        Assert.AreEqual(0, pool.Size);
+        failingConnection = null;
+
+        // 2. RentAsync fast-path idle candidate
+        var lease2 = await pool.GetConnectionAsync();
+        await lease2.DisposeAsync();
+        Assert.AreEqual(1, pool.Size);
+        failingConnection = created[1];
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => pool.GetConnectionAsync().AsTask());
+        Assert.AreEqual(1, created[1].DisposeCount);
+        Assert.AreEqual(0, pool.Size);
+        failingConnection = null;
+
+        // 3. RentAfterSlotAsync loop (first popped is non-reusable, second throws in predicate)
+        var lease3a = await pool.GetConnectionAsync();
+        var lease3b = await pool.GetConnectionAsync();
+        await lease3a.DisposeAsync();
+        await lease3b.DisposeAsync();
+        Assert.AreEqual(2, pool.Size);
+        created[3].IsReusable = false; // top of LIFO stack
+        failingConnection = created[2]; // second in LIFO stack
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => pool.GetConnectionAsync().AsTask());
+        Assert.AreEqual(1, created[3].DisposeCount);
+        Assert.AreEqual(1, created[2].DisposeCount);
+        Assert.AreEqual(0, pool.Size);
+        failingConnection = null;
+
+        // 4. CleanAsync path (3 idle: top reusable, middle throws, bottom unpopped)
+        var lease4a = await pool.GetConnectionAsync();
+        var lease4b = await pool.GetConnectionAsync();
+        var lease4c = await pool.GetConnectionAsync();
+        await lease4a.DisposeAsync(); // bottom (created[4])
+        await lease4b.DisposeAsync(); // middle (created[5])
+        await lease4c.DisposeAsync(); // top (created[6])
+        Assert.AreEqual(3, pool.Size);
+        failingConnection = created[5];
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => pool.CleanAsync());
+        Assert.AreEqual(1, created[5].DisposeCount);
+        Assert.AreEqual(0, created[4].DisposeCount);
+        Assert.AreEqual(0, created[6].DisposeCount);
+        Assert.AreEqual(2, pool.Size);
+        failingConnection = null;
+    }
+
     private static SqlConnectionPool<FakeConnection> CreatePool(
         List<FakeConnection> created,
         SqlPoolOptions? options = null,
@@ -643,10 +1090,43 @@ public sealed class SqlConnectionPoolTests
     private sealed class ManualTimeProvider : TimeProvider
     {
         private DateTimeOffset _now = DateTimeOffset.UnixEpoch;
+        private readonly List<ManualTimer> _timers = [];
 
         public override DateTimeOffset GetUtcNow() => _now;
 
+        public override ITimer CreateTimer(
+            TimerCallback callback,
+            object? state,
+            TimeSpan dueTime,
+            TimeSpan period)
+        {
+            var timer = new ManualTimer(callback, state, period);
+            _timers.Add(timer);
+            return timer;
+        }
+
         internal void Advance(TimeSpan amount) => _now += amount;
+
+        internal void FireCleanerTimer()
+        {
+            var cleaner = _timers.Last(static t => t.Period > TimeSpan.Zero);
+            cleaner.Fire();
+        }
+
+        private sealed class ManualTimer(TimerCallback callback, object? state, TimeSpan period) : ITimer
+        {
+            internal TimeSpan Period { get; } = period;
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) => true;
+
+            public void Dispose()
+            {
+            }
+
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+
+            internal void Fire() => callback(state);
+        }
     }
 
     private sealed class FakeConnection : ISqlConnection, ISqlResultReaderConnection
@@ -788,6 +1268,8 @@ public sealed class SqlConnectionPoolTests
 
     private sealed class FakePreparedStatement(string sql) : ISqlPreparedStatement, ISqlResultPreparedStatement
     {
+        private TaskCompletionSource? _operationRelease;
+
         internal int CollectCount { get; private set; }
 
         internal int QueryCount { get; private set; }
@@ -796,35 +1278,71 @@ public sealed class SqlConnectionPoolTests
 
         internal int StreamCount { get; private set; }
 
+        internal TaskCompletionSource OperationStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public string Sql { get; } = sql;
 
-        public ValueTask<SqlRowSet> QueryAsync(
+        internal void BlockOperation() =>
+            _operationRelease = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal void ReleaseOperation() => _operationRelease!.TrySetResult();
+
+        public async ValueTask<SqlRowSet> QueryAsync(
             SqlParameters parameters = default,
             CancellationToken cancellationToken = default)
         {
             QueryCount++;
-            return ValueTask.FromResult(SqlRowSet.Empty);
+            OperationStarted.TrySetResult();
+            if (_operationRelease is not null)
+            {
+                await _operationRelease.Task.WaitAsync(cancellationToken);
+            }
+
+            return SqlRowSet.Empty;
         }
 
-        public ValueTask<TState> CollectAsync<TState>(
+        public async ValueTask<TState> CollectAsync<TState>(
             TState state,
             Action<TState, SqlRow> collector,
             SqlParameters parameters = default,
             CancellationToken cancellationToken = default)
         {
             CollectCount++;
-            return ValueTask.FromResult(state);
+            OperationStarted.TrySetResult();
+            if (_operationRelease is not null)
+            {
+                await _operationRelease.Task.WaitAsync(cancellationToken);
+            }
+
+            return state;
         }
 
-        public ValueTask<SqlCommandResult> ExecuteAsync(
+        public async ValueTask<SqlCommandResult> ExecuteAsync(
             SqlParameters parameters = default,
-            CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult(new SqlCommandResult(0, string.Empty));
+            CancellationToken cancellationToken = default)
+        {
+            OperationStarted.TrySetResult();
+            if (_operationRelease is not null)
+            {
+                await _operationRelease.Task.WaitAsync(cancellationToken);
+            }
 
-        public ValueTask<IReadOnlyList<SqlCommandResult>> ExecuteBatchAsync(
+            return new SqlCommandResult(0, string.Empty);
+        }
+
+        public async ValueTask<IReadOnlyList<SqlCommandResult>> ExecuteBatchAsync(
             IReadOnlyList<SqlParameters> batch,
-            CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<IReadOnlyList<SqlCommandResult>>([]);
+            CancellationToken cancellationToken = default)
+        {
+            OperationStarted.TrySetResult();
+            if (_operationRelease is not null)
+            {
+                await _operationRelease.Task.WaitAsync(cancellationToken);
+            }
+
+            return [];
+        }
 
         public ValueTask<ISqlCursor> OpenCursorAsync(
             SqlParameters parameters = default,

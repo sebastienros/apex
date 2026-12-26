@@ -1,4 +1,5 @@
 #if NET11_0_OR_GREATER
+#pragma warning disable SYSLIB5007
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
@@ -255,6 +256,216 @@ public sealed class LowLevelTlsStreamTests
 
         client.Close();
         await server.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [TestMethod]
+    public async Task WriteStatusHonorsHadPendingOutputAndGrowsCipherOutputOnDestinationTooSmall()
+    {
+        using var certificate = CreateCertificate();
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using CancellationTokenSource serverStop = new(TimeSpan.FromSeconds(30));
+        var server = RunServerAsync(listener, certificate, serverStop.Token);
+
+        using TcpClient client = new();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        await using var tls = await LowLevelTlsStream.AuthenticateAsClientAsync(
+            client.GetStream(),
+            new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+            },
+            CancellationToken.None);
+
+        // Progress made by draining pending output must not throw a false no-progress IOException.
+        tls.HandleWriteStatusForTest(
+            TlsOperationStatus.Complete,
+            consumed: 0,
+            written: 0,
+            hadPendingOutput: true);
+
+        // Genuine zero progress with Complete must throw IOException.
+        Assert.ThrowsExactly<IOException>(() => tls.HandleWriteStatusForTest(
+            TlsOperationStatus.Complete,
+            consumed: 0,
+            written: 0,
+            hadPendingOutput: false));
+
+        // DestinationTooSmall with pending output already drained must not throw or grow needlessly.
+        var initialCapacity = tls.CipherOutputCapacityForTest;
+        tls.HandleWriteStatusForTest(
+            TlsOperationStatus.DestinationTooSmall,
+            consumed: 0,
+            written: 0,
+            hadPendingOutput: true);
+        Assert.AreEqual(initialCapacity, tls.CipherOutputCapacityForTest);
+
+        // Genuine DestinationTooSmall with no progress must grow the cipher output buffer.
+        tls.HandleWriteStatusForTest(
+            TlsOperationStatus.DestinationTooSmall,
+            consumed: 0,
+            written: 0,
+            hadPendingOutput: false);
+        Assert.IsGreaterThan(initialCapacity, tls.CipherOutputCapacityForTest);
+
+        client.Close();
+        await server.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [TestMethod]
+    public async Task BufferedReadStatusHandlesCertificateRequestedAndSavedPlaintextIsRecovered()
+    {
+        using var certificate = CreateCertificate();
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using CancellationTokenSource serverStop = new(TimeSpan.FromSeconds(30));
+        var server = RunServerAsync(listener, certificate, serverStop.Token);
+
+        var selectionCalls = 0;
+        using TcpClient client = new();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        await using var tls = await LowLevelTlsStream.AuthenticateAsClientAsync(
+            client.GetStream(),
+            new SslClientAuthenticationOptions
+            {
+                TargetHost = "localhost",
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                LocalCertificateSelectionCallback = (_, _, _, _, _) =>
+                {
+                    selectionCalls++;
+                    return null!;
+                },
+            },
+            CancellationToken.None);
+
+        tls.HandleBufferedReadStatusForTest(TlsOperationStatus.CertificateRequested, written: 0);
+        Assert.AreEqual(1, selectionCalls);
+
+        // Saving decrypted plaintext exceeding the initial 32 KiB buffer grows cleanly and is
+        // returned verbatim on subsequent reads without silent data loss.
+        var payload = new byte[40_000];
+        for (var i = 0; i < payload.Length; i++)
+        {
+            payload[i] = (byte)(i * 31 + 7);
+        }
+
+        tls.SavePlaintextForTest(payload);
+        var received = new byte[payload.Length];
+        var offset = 0;
+        while (offset < received.Length)
+        {
+            var read = await tls.ReadAsync(received.AsMemory(offset, Math.Min(16_384, received.Length - offset)));
+            Assert.IsGreaterThan(0, read);
+            offset += read;
+        }
+
+        CollectionAssert.AreEqual(payload, received);
+
+        client.Close();
+        await server.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [TestMethod]
+    public async Task ClientCertificateSelectionWorksAndDisposesTransientLoadedCertificate()
+    {
+        using var serverCert = CreateCertificate();
+        using var clientCert = CreateCertificate();
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        using CancellationTokenSource serverStop = new(TimeSpan.FromSeconds(30));
+
+        // 1. Valid client certificate with private key succeeds and remote cert is provided to callback.
+        X509Certificate? seenRemote = null;
+        var server1 = RunMutualTlsServerAsync(listener, serverCert, serverStop.Token);
+        using (TcpClient client = new())
+        {
+            await client.ConnectAsync(IPAddress.Loopback, port);
+            await using var tls = await LowLevelTlsStream.AuthenticateAsClientAsync(
+                client.GetStream(),
+                new SslClientAuthenticationOptions
+                {
+                    TargetHost = "localhost",
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                    RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                    LocalCertificateSelectionCallback = (_, _, _, remote, _) =>
+                    {
+                        seenRemote = remote;
+                        return clientCert;
+                    },
+                },
+                CancellationToken.None);
+            await tls.WriteAsync("hello"u8.ToArray());
+            var response = new byte[5];
+            var read = await tls.ReadAsync(response);
+            Assert.AreEqual(5, read);
+            CollectionAssert.AreEqual("hello"u8.ToArray(), response);
+        }
+
+        await server1.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsNotNull(seenRemote);
+        Assert.AreEqual(IntPtr.Zero, seenRemote.Handle);
+
+        // 2. Public-only X509Certificate (non-X509Certificate2) loads, rejects cleanly with
+        // AuthenticationException, and disposes the temporary loaded certificate without leaking.
+        using X509Certificate publicOnly = new(clientCert);
+        var server2 = RunMutualTlsServerAsync(listener, serverCert, serverStop.Token);
+        using (TcpClient client = new())
+        {
+            await client.ConnectAsync(IPAddress.Loopback, port);
+            await Assert.ThrowsExactlyAsync<AuthenticationException>(() =>
+                LowLevelTlsStream.AuthenticateAsClientAsync(
+                    client.GetStream(),
+                    new SslClientAuthenticationOptions
+                    {
+                        TargetHost = "localhost",
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        RemoteCertificateValidationCallback = static (_, _, _, _) => true,
+                        LocalCertificateSelectionCallback = (_, _, _, _, _) => publicOnly,
+                    },
+                    CancellationToken.None).AsTask());
+        }
+
+        await server2.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    private static async Task RunMutualTlsServerAsync(
+        TcpListener listener,
+        X509Certificate2 certificate,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var accepted = await listener.AcceptTcpClientAsync(cancellationToken);
+            await using SslStream tls = new(
+                accepted.GetStream(),
+                leaveInnerStreamOpen: false,
+                userCertificateValidationCallback: static (_, _, _, _) => true);
+            await tls.AuthenticateAsServerAsync(
+                new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = certificate,
+                    ClientCertificateRequired = true,
+                    EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                },
+                cancellationToken);
+            var buffer = new byte[256];
+            var read = await tls.ReadAsync(buffer, cancellationToken);
+            if (read > 0)
+            {
+                await tls.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+                await tls.FlushAsync(cancellationToken);
+            }
+        }
+        catch (Exception exception) when (
+            exception is IOException or OperationCanceledException or AuthenticationException)
+        {
+        }
     }
 
     // Accepts one TLS client and reads until it goes away. The client side of each test

@@ -9,17 +9,20 @@ internal sealed class SqlColumnOrdinalMap
     internal static readonly SqlColumnOrdinalMap Empty = new(Array.Empty<SqlColumn>());
 
     private readonly Dictionary<string, int> _ordinals;
-    private readonly string[] _names;
+    private readonly string?[] _names;
 
     internal SqlColumnOrdinalMap(SqlColumn[] columns)
     {
         _ordinals = new Dictionary<string, int>(columns.Length, StringComparer.Ordinal);
-        _names = columns.Length == 0 ? [] : new string[columns.Length];
+        _names = columns.Length == 0 ? [] : new string?[columns.Length];
         for (var i = 0; i < columns.Length; i++)
         {
             var name = columns[i].Name;
             _names[i] = name;
-            _ordinals.TryAdd(name, i);
+            if (name is not null)
+            {
+                _ordinals.TryAdd(name, i);
+            }
         }
     }
 
@@ -27,12 +30,15 @@ internal sealed class SqlColumnOrdinalMap
     {
         var count = columns.Count;
         _ordinals = new Dictionary<string, int>(count, StringComparer.Ordinal);
-        _names = count == 0 ? [] : new string[count];
+        _names = count == 0 ? [] : new string?[count];
         for (var i = 0; i < count; i++)
         {
             var name = columns[i].Name;
             _names[i] = name;
-            _ordinals.TryAdd(name, i);
+            if (name is not null)
+            {
+                _ordinals.TryAdd(name, i);
+            }
         }
     }
 
@@ -79,8 +85,16 @@ internal sealed class SqlColumnOrdinalMap
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool TryGetValue(string name, out int ordinal) =>
-      _ordinals.TryGetValue(name, out ordinal);
+    internal bool TryGetValue(string? name, out int ordinal)
+    {
+        if (name is null)
+        {
+            ordinal = 0;
+            return false;
+        }
+
+        return _ordinals.TryGetValue(name, out ordinal);
+    }
 }
 
 internal static class SqlColumnOrdinalMapCache

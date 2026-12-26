@@ -494,6 +494,72 @@ public sealed class SqlPipelinePoolRecoveryTests
         Assert.IsTrue(factory.ObservedFlow.All(static value => value is null));
     }
 
+    [TestMethod]
+    public async Task DisposeCancelsAStalledPrepareAsync()
+    {
+        ConnectionFactory factory = new(initialConnections: 2);
+        var pool = await factory.CreatePoolAsync();
+        var first = factory.Created[0];
+        var prepareGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.PrepareGate = prepareGate.Task;
+
+        var prepare = pool.PrepareAsync("SELECT stalled").AsTask();
+        await first.PrepareStarted.Task.WaitAsync(Timeout);
+
+        // DisposeAsync must cancel PrepareAsync via _disposeCancellation and not deadlock on _lifecycle.
+        await pool.DisposeAsync().AsTask().WaitAsync(Timeout);
+        await Assert.ThrowsExactlyAsync<ObjectDisposedException>(() => prepare.WaitAsync(Timeout));
+        Assert.IsTrue(factory.Created.All(static c => c.DisposeCount == 1));
+    }
+
+    [TestMethod]
+    public async Task ImmediateReplacementFailureReconnectsWithoutWaitingForSlowOldConnectionDisposal()
+    {
+        ConnectionFactory factory = new(initialConnections: 2);
+        await using var pool = await factory.CreatePoolAsync();
+        var first = factory.Created[0];
+        var slowDispose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        first.DisposeGate = slowDispose.Task;
+
+        first.Kill();
+        await pool.QueryAsync("SELECT 1");
+        await first.Disposed.Task.WaitAsync(Timeout);
+
+        // first is still blocked in DisposeAsync(), while replacement1 is already live in slot 0.
+        var replacement1 = factory.Created[2];
+        Assert.IsTrue(replacement1.IsAlive);
+
+        // Immediately kill replacement1 while first's slow disposal is still blocked.
+        replacement1.Kill();
+        await pool.QueryAsync("SELECT 1");
+        await pool.QueryAsync("SELECT 1");
+        await replacement1.Disposed.Task.WaitAsync(Timeout);
+
+        // replacement2 must already be created and installed without waiting on slowDispose!
+        Assert.HasCount(4, factory.Created);
+        Assert.IsTrue(factory.Created[3].IsAlive);
+        Assert.IsFalse(slowDispose.Task.IsCompleted);
+
+        slowDispose.SetResult();
+    }
+
+    [TestMethod]
+    public void GrowDelayCapsAtMaximumWithoutSignedLongOverflow()
+    {
+        Assert.AreEqual(
+            TimeSpan.MaxValue,
+            SqlPipelinePool.GrowDelay(TimeSpan.FromTicks((long.MaxValue / 2) + 1), TimeSpan.MaxValue));
+        Assert.AreEqual(
+            TimeSpan.MaxValue,
+            SqlPipelinePool.GrowDelay(TimeSpan.MaxValue, TimeSpan.MaxValue));
+        Assert.AreEqual(
+            TimeSpan.FromTicks(4),
+            SqlPipelinePool.GrowDelay(TimeSpan.FromTicks(2), TimeSpan.FromTicks(5)));
+        Assert.AreEqual(
+            TimeSpan.FromTicks(5),
+            SqlPipelinePool.GrowDelay(TimeSpan.FromTicks(3), TimeSpan.FromTicks(5)));
+    }
+
     private sealed class ConnectionFactory(int initialConnections)
     {
         private readonly object _gate = new();
@@ -740,11 +806,22 @@ public sealed class SqlPipelinePoolRecoveryTests
             CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 
-        public ValueTask<ISqlPreparedStatement> PrepareAsync(
+        internal Task? PrepareGate { get; set; }
+
+        internal TaskCompletionSource PrepareStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<ISqlPreparedStatement> PrepareAsync(
             string sql,
             CancellationToken cancellationToken = default)
         {
             ThrowIfDead();
+            if (PrepareGate is { } gate)
+            {
+                PrepareStarted.TrySetResult();
+                await gate.WaitAsync(cancellationToken);
+            }
+
             if (factory.TakeDieDuringPrepare())
             {
                 Kill();
@@ -762,7 +839,7 @@ public sealed class SqlPipelinePoolRecoveryTests
                 _statements.Add(statement);
             }
 
-            return ValueTask.FromResult<ISqlPreparedStatement>(statement);
+            return statement;
         }
 
         public ValueTask<ISqlRowReader> ExecuteReaderAsync(

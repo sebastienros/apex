@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading.Channels;
 using System.Threading.Tasks.Sources;
 
@@ -70,6 +71,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
     private Exception? _terminalError;
     private int _disposed;
     private int _shutdownDisposed;
+    private int _transportAborted;
 
     public BoundedOrderedCommandScheduler(
         int inFlightLimit,
@@ -207,6 +209,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        ExceptionDispatchInfo? cancelError = null;
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             // Cancel before completing the writer: the pump waits for commands without a token,
@@ -219,6 +222,10 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
             {
                 _shutdown.Cancel();
             }
+            catch (Exception exception)
+            {
+                cancelError = ExceptionDispatchInfo.Capture(exception);
+            }
             finally
             {
                 // Even if a cancellation callback throws, the pump must still be woken.
@@ -226,24 +233,52 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
             }
         }
 
-        if (_abortTransport is not null && !_pump.IsCompleted)
+        try
         {
-            try
+            if (_abortTransport is not null && !_pump.IsCompleted)
             {
-                await _pump.WaitAsync(_abortGracePeriod).ConfigureAwait(false);
+                try
+                {
+                    await _pump.WaitAsync(_abortGracePeriod).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    // The pump is stuck in I/O that ignores shutdown. Aborting the transport makes
+                    // that I/O fail, so the pump unwinds and fails what is left.
+                    AbortTransportOnce();
+                }
             }
-            catch (TimeoutException)
+
+            await _pump.ConfigureAwait(false);
+        }
+        finally
+        {
+            if (_pump.IsCompleted && Interlocked.Exchange(ref _shutdownDisposed, 1) == 0)
             {
-                // The pump is stuck in I/O that ignores shutdown. Aborting the transport makes
-                // that I/O fail, so the pump unwinds and fails what is left.
-                _abortTransport();
+                _shutdown.Dispose();
             }
         }
 
-        await _pump.ConfigureAwait(false);
-        if (Interlocked.Exchange(ref _shutdownDisposed, 1) == 0)
+        cancelError?.Throw();
+    }
+
+    private void AbortTransportOnce()
+    {
+        if (Interlocked.Exchange(ref _transportAborted, 1) == 0)
         {
-            _shutdown.Dispose();
+            _abortTransport?.Invoke();
+        }
+    }
+
+    private void CancelShutdownQuietly()
+    {
+        try
+        {
+            _shutdown.Cancel();
+        }
+        catch (Exception)
+        {
+            // Callback failures must not prevent the pump from unwinding on a fatal error.
         }
     }
 
@@ -399,6 +434,26 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         Volatile.Write(ref _readyCount, 0);
         var receive = ReceiveBatchAsync(batch, pipelined: true);
         var batchSent = await SendBatchAsync(batch, pipelined: true).ConfigureAwait(false);
+        if (!batchSent && !receive.IsCompleted)
+        {
+            CancelShutdownQuietly();
+            if (_abortTransport is not null)
+            {
+                var receiveTask = receive.AsTask();
+                try
+                {
+                    await receiveTask.WaitAsync(_abortGracePeriod).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    AbortTransportOnce();
+                }
+
+                _ = await receiveTask.ConfigureAwait(false);
+                return false;
+            }
+        }
+
         var received = await receive.ConfigureAwait(false);
         return batchSent && received;
     }
@@ -448,6 +503,11 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
                 if (IsFatal(exception))
                 {
                     Stop(exception);
+                    if (pipelined)
+                    {
+                        CancelShutdownQuietly();
+                    }
+
                     ClearUnsignaledSentFlags(batch);
                     SignalRemaining(batch, 0, pipelined);
                     return false;
@@ -465,12 +525,17 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
             try
             {
                 var flush = _flushBatchAsync(_shutdown.Token);
-                SignalRemaining(batch, 0, pipelined);
+                if (!flush.IsCompleted || flush.IsCompletedSuccessfully)
+                {
+                    SignalRemaining(batch, 0, pipelined);
+                }
+
                 await flush.ConfigureAwait(false);
             }
             catch (Exception exception)
             {
                 Stop(exception);
+                CancelShutdownQuietly();
                 ClearUnsignaledSentFlags(batch);
                 SignalRemaining(batch, 0, pipelined);
                 return false;
@@ -1069,7 +1134,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
             if (!source.TryReset())
             {
                 CancellationTokenSource next = new();
-                Volatile.Write(ref _source, next);
+                _ = Interlocked.Exchange(ref _source, next);
 
                 // Pairs with Cancel: either shutdown sees the new source, or this sees shutdown.
                 if (shutdown.IsCancellationRequested)

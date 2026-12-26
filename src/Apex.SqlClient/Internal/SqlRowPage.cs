@@ -74,9 +74,12 @@ internal sealed class SqlRowPageBuilder
         int rowCapacity = 16,
         int byteCapacity = 1024)
     {
+        ArgumentNullException.ThrowIfNull(decoder);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rowCapacity);
+        ArgumentOutOfRangeException.ThrowIfNegative(byteCapacity);
         _decoder = decoder;
         _rows = new RowRange[rowCapacity];
-        _buffer = new byte[byteCapacity];
+        _buffer = byteCapacity == 0 ? [] : new byte[byteCapacity];
     }
 
     internal int Count => _count;
@@ -89,7 +92,7 @@ internal sealed class SqlRowPageBuilder
         row.CopyTo(_buffer.AsSpan(_length));
         if (_count == _rows.Length)
         {
-            Array.Resize(ref _rows, checked(_rows.Length * 2));
+            Array.Resize(ref _rows, ComputeNextCapacity(_rows.Length, checked(_count + 1)));
         }
 
         _rows[_count++] = new RowRange(_length, row.Length);
@@ -138,8 +141,19 @@ internal sealed class SqlRowPageBuilder
             return;
         }
 
-        var capacity = Math.Max(required, checked(_buffer.Length * 2));
-        Array.Resize(ref _buffer, capacity);
+        Array.Resize(ref _buffer, ComputeNextCapacity(_buffer.Length, required));
+    }
+
+    internal static int ComputeNextCapacity(int currentLength, int required)
+    {
+        if (required > Array.MaxLength)
+        {
+            throw new InvalidOperationException(
+                $"Row page capacity {required} exceeds the maximum supported array length ({Array.MaxLength}).");
+        }
+
+        var doubled = Math.Min((long)currentLength * 2, Array.MaxLength);
+        return (int)Math.Max(required, doubled);
     }
 
     internal readonly record struct RowRange(int Offset, int Length);
@@ -218,6 +232,13 @@ internal sealed class SqlRowPageCollectionBuilder
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal Span<byte> GetScratchSpan(int minimumLength)
     {
+        if (_built is not null || _builtRowSet)
+        {
+            ThrowAlreadyBuilt();
+        }
+
+        ArgumentOutOfRangeException.ThrowIfNegative(minimumLength);
+
         if (minimumLength < DedicatedPageBytes)
         {
             var pageCount = _count - _pageStart;
@@ -384,6 +405,12 @@ internal sealed class SqlRowPageCollectionBuilder
     {
         _firstPage = default;
         _additionalPages?.Clear();
+        _built = null;
+        _builtRowSet = false;
+        _allPriorPagesUniform = true;
+        _count = 0;
+        _pageStart = 0;
+        _pageLength = 0;
         ReturnScratch();
     }
 

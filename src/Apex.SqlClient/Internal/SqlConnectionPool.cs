@@ -22,8 +22,8 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
     private static readonly TimeSpan MaximumTimerDuration =
         TimeSpan.FromMilliseconds(uint.MaxValue - 1);
     private readonly object _idleGate = new();
+    private readonly object _disposeGate = new();
     private readonly Stack<PooledConnection> _idle = new();
-    private readonly Queue<PoolWaiter> _waiters = new();
     private readonly CancellationTokenSource _disposeCancellation = new();
     private readonly SqlPoolOptions _options;
     private readonly SqlConnectionFactory<TConnection> _connectionFactory;
@@ -34,8 +34,14 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
     private readonly bool _tracksExpiration;
     private readonly bool _hasAcquisitionTimeout;
     private readonly long _acquisitionTimeoutTicks;
+    private PoolWaiter? _waiterHead;
+    private PoolWaiter? _waiterTail;
+    private Task? _disposeTask;
+    private TaskCompletionSource? _cleanDrain;
     private int _activeSlots;
     private int _liveWaiters;
+    private int _inFlightCleans;
+    private int _scheduledCleanRunning;
     private bool _waiterTimerArmed;
     private int _size;
     private int _disposed;
@@ -117,6 +123,7 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             }
             else
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 if (_options.MaximumWaitQueueSize >= 0 &&
                     _liveWaiters >= _options.MaximumWaitQueueSize)
                 {
@@ -128,9 +135,9 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                     ? _timeProvider.GetTimestamp() + _acquisitionTimeoutTicks
                     : 0L;
                 waiter = PoolWaiter.Rent(this, deadline, cancellationToken);
-                _waiters.Enqueue(waiter);
-                _liveWaiters++;
-                if (_hasAcquisitionTimeout && !_waiterTimerArmed)
+                EnqueueWaiterLocked(waiter);
+                waiter.ArmCancellation();
+                if (_hasAcquisitionTimeout && !_waiterTimerArmed && waiter.InQueue)
                 {
                     _waiterTimerArmed = true;
                     needArmTimer = true;
@@ -138,9 +145,16 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             }
         }
 
-        if (needArmTimer)
+        if (needArmTimer && Volatile.Read(ref _disposed) == 0)
         {
-            _waiterTimer!.Change(_options.AcquisitionTimeout, Timeout.InfiniteTimeSpan);
+            try
+            {
+                _waiterTimer!.Change(_options.AcquisitionTimeout, Timeout.InfiniteTimeSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Pool was disposed concurrently.
+            }
         }
 
         if (slotAcquired)
@@ -152,10 +166,11 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 {
                     reusable = IsReusable(candidate, GetExpirationNow());
                 }
-                catch
+                catch (Exception exception)
                 {
-                    ReleaseSlotWithoutConnection();
-                    throw;
+                    return DisposeCandidateAfterPredicateErrorAsync(
+                        candidate,
+                        ExceptionDispatchInfo.Capture(exception));
                 }
 
                 if (reusable)
@@ -170,6 +185,24 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         }
 
         return waiter!.Task;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<PooledConnection> DisposeCandidateAfterPredicateErrorAsync(
+        PooledConnection candidate,
+        ExceptionDispatchInfo error)
+    {
+        try
+        {
+            await DisposeConnectionQuietlyAsync(candidate.Connection).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseSlotWithoutConnection();
+        }
+
+        error.Throw();
+        throw null!;
     }
 
     // Runs when a waiter was granted a slot without a physical connection (after a failed/evicted
@@ -206,7 +239,18 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             while (TryTakeIdle(out var candidate))
             {
                 var pooled = candidate!;
-                if (IsReusable(pooled, GetExpirationNow()))
+                bool reusable;
+                try
+                {
+                    reusable = IsReusable(pooled, GetExpirationNow());
+                }
+                catch
+                {
+                    await DisposeConnectionQuietlyAsync(pooled.Connection).ConfigureAwait(false);
+                    throw;
+                }
+
+                if (reusable)
                 {
                     return pooled;
                 }
@@ -214,14 +258,19 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 await DisposeConnectionQuietlyAsync(pooled.Connection).ConfigureAwait(false);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             using CancellationTokenSource factoryCancellation =
-              CancellationTokenSource.CreateLinkedTokenSource(
-                cancellationToken,
-                _disposeCancellation.Token);
+                CreateFactoryCancellation(cancellationToken);
             var connection =
                 await _connectionFactory(factoryCancellation.Token).ConfigureAwait(false);
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                await connection.DisposeAsync().ConfigureAwait(false);
+                throw new ObjectDisposedException(GetType().Name);
+            }
+
             Interlocked.Increment(ref _size);
-            if (_disposed != 0)
+            if (Volatile.Read(ref _disposed) != 0)
             {
                 await DisposeConnectionAsync(connection).ConfigureAwait(false);
                 throw new ObjectDisposedException(GetType().Name);
@@ -233,6 +282,17 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         {
             ReleaseSlotWithoutConnection();
             throw;
+        }
+    }
+
+    private CancellationTokenSource CreateFactoryCancellation(CancellationToken cancellationToken)
+    {
+        lock (_idleGate)
+        {
+            ThrowIfDisposed();
+            return CancellationTokenSource.CreateLinkedTokenSource(
+                cancellationToken,
+                _disposeCancellation.Token);
         }
     }
 
@@ -593,13 +653,50 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        Task? disposeTask = Volatile.Read(ref _disposeTask);
+        if (disposeTask is not null)
         {
-            return;
+            return new ValueTask(disposeTask);
         }
 
+        TaskCompletionSource? owner = null;
+        lock (_disposeGate)
+        {
+            if (_disposeTask is null)
+            {
+                Volatile.Write(ref _disposed, 1);
+                owner = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref _disposeTask, owner.Task);
+            }
+
+            disposeTask = _disposeTask;
+        }
+
+        if (owner is not null)
+        {
+            _ = CompleteDisposeAsync(owner);
+        }
+
+        return new ValueTask(disposeTask);
+    }
+
+    private async Task CompleteDisposeAsync(TaskCompletionSource owner)
+    {
+        try
+        {
+            await DisposeCoreAsync().ConfigureAwait(false);
+            owner.TrySetResult();
+        }
+        catch (Exception exception)
+        {
+            owner.TrySetException(exception);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
         await _disposeCancellation.CancelAsync().ConfigureAwait(false);
         if (_cleaner is not null)
         {
@@ -613,19 +710,29 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
         List<PooledConnection> idle;
         List<PoolWaiter>? waitersToFail = null;
+        Task? cleanDrain = null;
         lock (_idleGate)
         {
             idle = [.. _idle];
             _idle.Clear();
-            if (_waiters.Count > 0)
+            if (idle.Count > 0)
             {
-                waitersToFail = new List<PoolWaiter>(_waiters.Count);
-                while (_waiters.TryDequeue(out var waiter))
-                {
-                    waitersToFail.Add(waiter);
-                }
+                Interlocked.Add(ref _size, -idle.Count);
+            }
 
-                _liveWaiters = 0;
+            if (_liveWaiters > 0)
+            {
+                waitersToFail = new List<PoolWaiter>(_liveWaiters);
+                while (TryDequeueWaiterLocked(out var waiter))
+                {
+                    waitersToFail.Add(waiter!);
+                }
+            }
+
+            if (_inFlightCleans > 0)
+            {
+                cleanDrain = (_cleanDrain ??= new TaskCompletionSource(
+                    TaskCreationOptions.RunContinuationsAsynchronously)).Task;
             }
         }
 
@@ -640,40 +747,61 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
         try
         {
-            await DisposeConnectionsAsync(idle).ConfigureAwait(false);
+            await DisposeDetachedConnectionsAsync(idle).ConfigureAwait(false);
         }
         finally
         {
-            _disposeCancellation.Dispose();
+            try
+            {
+                if (cleanDrain is not null)
+                {
+                    await cleanDrain.ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                lock (_idleGate)
+                {
+                    _disposeCancellation.Dispose();
+                }
+            }
         }
     }
 
-    internal async Task CleanAsync()
+    internal Task CleanAsync()
     {
-        List<PooledConnection> expired = [];
+        List<PooledConnection>? expired = null;
+        ExceptionDispatchInfo? predicateError = null;
         lock (_idleGate)
         {
-            if (_disposed != 0)
+            if (_disposed != 0 || _idle.Count == 0)
             {
-                return;
-            }
-
-            if (_idle.Count == 0)
-            {
-                return;
+                return Task.CompletedTask;
             }
 
             List<PooledConnection> reusable = new(_idle.Count);
             var now = GetExpirationNow();
             while (_idle.TryPop(out var pooled))
             {
-                if (IsReusable(pooled, now))
+                bool isReusable;
+                try
+                {
+                    isReusable = IsReusable(pooled, now);
+                }
+                catch (Exception exception)
+                {
+                    (expired ??= []).Add(pooled);
+                    predicateError = ExceptionDispatchInfo.Capture(exception);
+                    break;
+                }
+
+                if (isReusable)
                 {
                     reusable.Add(pooled);
                 }
                 else
                 {
-                    expired.Add(pooled);
+                    (expired ??= []).Add(pooled);
                 }
             }
 
@@ -683,19 +811,67 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             {
                 _idle.Push(reusable[i]);
             }
+
+            if (expired is null)
+            {
+                return Task.CompletedTask;
+            }
+
+            // Remove expired connections from pool size ownership immediately before releasing
+            // _idleGate so concurrent RentAsync calls never observe Size > MaximumSize.
+            Interlocked.Add(ref _size, -expired.Count);
+            _inFlightCleans++;
         }
 
-        await DisposeConnectionsAsync(expired).ConfigureAwait(false);
+        return DisposeCleanedConnectionsAsync(expired, predicateError);
     }
 
-    private async ValueTask DisposeConnectionsAsync(List<PooledConnection> connections)
+    private async Task DisposeCleanedConnectionsAsync(
+        List<PooledConnection> expired,
+        ExceptionDispatchInfo? predicateError)
+    {
+        try
+        {
+            if (predicateError is not null)
+            {
+                try
+                {
+                    await DisposeDetachedConnectionsAsync(expired).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Preserve the original reuse predicate exception after disposing detached connections.
+                }
+
+                predicateError.Throw();
+            }
+
+            await DisposeDetachedConnectionsAsync(expired).ConfigureAwait(false);
+        }
+        finally
+        {
+            TaskCompletionSource? drain = null;
+            lock (_idleGate)
+            {
+                if (--_inFlightCleans == 0)
+                {
+                    drain = _cleanDrain;
+                    _cleanDrain = null;
+                }
+            }
+
+            drain?.TrySetResult();
+        }
+    }
+
+    private static async ValueTask DisposeDetachedConnectionsAsync(List<PooledConnection> connections)
     {
         List<Exception>? errors = null;
         if (connections.Count == 1)
         {
             try
             {
-                await DisposeConnectionAsync(connections[0].Connection).ConfigureAwait(false);
+                await connections[0].Connection.DisposeAsync().ConfigureAwait(false);
             }
             catch (Exception exception)
             {
@@ -704,14 +880,30 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         }
         else if (connections.Count > 1)
         {
-            var disposals = new Task[connections.Count];
+            var disposals = new Task?[connections.Count];
             for (var index = 0; index < disposals.Length; index++)
             {
-                disposals[index] = DisposeConnectionAsync(connections[index].Connection).AsTask();
+                try
+                {
+                    var valueTask = connections[index].Connection.DisposeAsync();
+                    if (!valueTask.IsCompletedSuccessfully)
+                    {
+                        disposals[index] = valueTask.AsTask();
+                    }
+                }
+                catch (Exception exception)
+                {
+                    (errors ??= []).Add(exception);
+                }
             }
 
             foreach (var disposal in disposals)
             {
+                if (disposal is null)
+                {
+                    continue;
+                }
+
                 try
                 {
                     await disposal.ConfigureAwait(false);
@@ -727,11 +919,75 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         {
             if (errors.Count == 1)
             {
-                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(errors[0]).Throw();
+                ExceptionDispatchInfo.Capture(errors[0]).Throw();
             }
 
             throw new AggregateException(errors);
         }
+    }
+
+    private void EnqueueWaiterLocked(PoolWaiter waiter)
+    {
+        waiter.Previous = _waiterTail;
+        waiter.Next = null;
+        waiter.InQueue = true;
+        if (_waiterTail is not null)
+        {
+            _waiterTail.Next = waiter;
+        }
+        else
+        {
+            _waiterHead = waiter;
+        }
+
+        _waiterTail = waiter;
+        _liveWaiters++;
+    }
+
+    private bool TryDequeueWaiterLocked(out PoolWaiter? waiter)
+    {
+        waiter = _waiterHead;
+        if (waiter is null)
+        {
+            return false;
+        }
+
+        RemoveWaiterLocked(waiter);
+        return true;
+    }
+
+    private bool RemoveWaiterLocked(PoolWaiter waiter)
+    {
+        if (!waiter.InQueue)
+        {
+            return false;
+        }
+
+        waiter.InQueue = false;
+        var previous = waiter.Previous;
+        var next = waiter.Next;
+        if (previous is not null)
+        {
+            previous.Next = next;
+        }
+        else
+        {
+            _waiterHead = next;
+        }
+
+        if (next is not null)
+        {
+            next.Previous = previous;
+        }
+        else
+        {
+            _waiterTail = previous;
+        }
+
+        waiter.Previous = null;
+        waiter.Next = null;
+        _liveWaiters--;
+        return true;
     }
 
     private void OnWaiterTimeout()
@@ -747,21 +1003,20 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 return;
             }
 
-            while (_waiters.TryPeek(out var head))
+            while (_waiterHead is { } head)
             {
                 if (head.IsCompleted)
                 {
-                    _ = _waiters.Dequeue();
+                    RemoveWaiterLocked(head);
                     head.ReleaseQueue();
                     continue;
                 }
 
                 if (head.DeadlineTicks <= now)
                 {
-                    _ = _waiters.Dequeue();
+                    RemoveWaiterLocked(head);
                     if (head.TryFailForTimeout())
                     {
-                        _liveWaiters--;
                         (expired ??= []).Add(head);
                     }
                     else
@@ -792,9 +1047,16 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             }
         }
 
-        if (nextDelay != Timeout.InfiniteTimeSpan && _disposed == 0)
+        if (nextDelay != Timeout.InfiniteTimeSpan && Volatile.Read(ref _disposed) == 0)
         {
-            _waiterTimer!.Change(nextDelay, Timeout.InfiniteTimeSpan);
+            try
+            {
+                _waiterTimer!.Change(nextDelay, Timeout.InfiniteTimeSpan);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Pool was disposed concurrently.
+            }
         }
 
         if (expired is not null)
@@ -808,14 +1070,17 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         }
     }
 
-    private void OnWaiterCanceled()
+    private void OnWaiterCanceled(PoolWaiter waiter)
     {
+        bool removed;
         lock (_idleGate)
         {
-            if (_liveWaiters > 0)
-            {
-                _liveWaiters--;
-            }
+            removed = RemoveWaiterLocked(waiter);
+        }
+
+        if (removed)
+        {
+            waiter.ReleaseQueue();
         }
     }
 
@@ -826,11 +1091,10 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         {
             if (_disposed == 0)
             {
-                while (_waiters.TryDequeue(out var candidate))
+                while (TryDequeueWaiterLocked(out var candidate))
                 {
-                    if (candidate.TryGrant(null))
+                    if (candidate!.TryGrant(null))
                     {
-                        _liveWaiters--;
                         handedTo = candidate;
                         break;
                     }
@@ -868,12 +1132,11 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         bool reusable;
         try
         {
-            reusable = _disposed == 0 && IsReusable(pooled, now);
+            reusable = Volatile.Read(ref _disposed) == 0 && IsReusable(pooled, now);
         }
-        catch
+        catch (Exception exception)
         {
-            ReleaseSlotWithoutConnection();
-            throw;
+            return ReturnAfterPredicateErrorAsync(pooled, ExceptionDispatchInfo.Capture(exception));
         }
 
         if (reusable)
@@ -884,11 +1147,10 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             {
                 if (_disposed == 0)
                 {
-                    while (_waiters.TryDequeue(out var candidate))
+                    while (TryDequeueWaiterLocked(out var candidate))
                     {
-                        if (candidate.TryGrant(pooled))
+                        if (candidate!.TryGrant(pooled))
                         {
-                            _liveWaiters--;
                             handedTo = candidate;
                             returned = true;
                             break;
@@ -921,6 +1183,23 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         return ReturnSlowAsync(pooled);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask ReturnAfterPredicateErrorAsync(
+        PooledConnection pooled,
+        ExceptionDispatchInfo error)
+    {
+        try
+        {
+            await DisposeConnectionQuietlyAsync(pooled.Connection).ConfigureAwait(false);
+        }
+        finally
+        {
+            ReleaseSlotWithoutConnection();
+        }
+
+        error.Throw();
+    }
+
     private async ValueTask ReturnSlowAsync(PooledConnection pooled)
     {
         try
@@ -946,23 +1225,18 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
          (!HasElapsed(_options.IdleTimeout, pooled.LastUsed, now) &&
           !HasElapsed(_options.MaximumLifetime, pooled.Created, now)));
 
-    private async ValueTask DisposeConnectionAsync(TConnection connection)
+    private ValueTask DisposeConnectionAsync(TConnection connection)
     {
-        try
-        {
-            await connection.DisposeAsync().ConfigureAwait(false);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _size);
-        }
+        Interlocked.Decrement(ref _size);
+        return connection.DisposeAsync();
     }
 
     private async ValueTask DisposeConnectionQuietlyAsync(TConnection connection)
     {
+        Interlocked.Decrement(ref _size);
         try
         {
-            await DisposeConnectionAsync(connection).ConfigureAwait(false);
+            await connection.DisposeAsync().ConfigureAwait(false);
         }
         catch
         {
@@ -972,14 +1246,38 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
     private void ScheduleClean()
     {
-        var cleaning = CleanAsync();
-        if (!cleaning.IsCompletedSuccessfully)
+        if (Volatile.Read(ref _disposed) != 0 ||
+            Interlocked.CompareExchange(ref _scheduledCleanRunning, 1, 0) != 0)
         {
-            _ = ObserveCleaningAsync(cleaning);
+            return;
         }
+
+        Task cleaning;
+        try
+        {
+            cleaning = CleanAsync();
+        }
+        catch
+        {
+            Volatile.Write(ref _scheduledCleanRunning, 0);
+            return;
+        }
+
+        if (cleaning.IsCompleted)
+        {
+            Volatile.Write(ref _scheduledCleanRunning, 0);
+            if (cleaning.IsFaulted)
+            {
+                _ = cleaning.Exception;
+            }
+
+            return;
+        }
+
+        _ = ObserveCleaningAsync(cleaning);
     }
 
-    private static async Task ObserveCleaningAsync(Task cleaning)
+    private async Task ObserveCleaningAsync(Task cleaning)
     {
         try
         {
@@ -988,6 +1286,10 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         catch (Exception)
         {
             // Periodic cleanup cannot report failures to a caller.
+        }
+        finally
+        {
+            Volatile.Write(ref _scheduledCleanRunning, 0);
         }
     }
 
@@ -1091,6 +1393,12 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             _core.RunContinuationsAsynchronously = true;
         }
 
+        internal PoolWaiter? Previous;
+
+        internal PoolWaiter? Next;
+
+        internal bool InQueue;
+
         internal long DeadlineTicks => _deadlineTicks;
 
         internal CancellationToken CancellationToken => _cancellationToken;
@@ -1127,11 +1435,22 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             _granted = null;
             _deadlineTicks = deadlineTicks;
             _cancellationToken = cancellationToken;
+            _registration = default;
+            Previous = null;
+            Next = null;
+            InQueue = false;
             Volatile.Write(ref _status, 0);
             Volatile.Write(ref _owners, CallerOwner | QueueOwner);
-            if (cancellationToken.CanBeCanceled)
+        }
+
+        // Must be called under _idleGate after the waiter is enqueued so an inline cancellation
+        // callback always observes the enqueued waiter and removes it symmetrically.
+        internal void ArmCancellation()
+        {
+            var token = _cancellationToken;
+            if (token.CanBeCanceled)
             {
-                _registration = cancellationToken.UnsafeRegister(s_cancel, this);
+                _registration = token.UnsafeRegister(s_cancel, this);
             }
         }
 
@@ -1145,6 +1464,11 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             _granted = connection;
             _registration.Dispose();
             _registration = default;
+            if (connection is not null)
+            {
+                _cancellationToken = default;
+            }
+
             return true;
         }
 
@@ -1177,6 +1501,7 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
             _registration.Dispose();
             _registration = default;
+            _cancellationToken = default;
             return true;
         }
 
@@ -1192,6 +1517,7 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             {
                 _registration.Dispose();
                 _registration = default;
+                _cancellationToken = default;
                 _core.SetException(exception);
             }
 
@@ -1207,8 +1533,12 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 return;
             }
 
-            _pool?.OnWaiterCanceled();
-            _core.SetException(new OperationCanceledException(_cancellationToken));
+            var token = _cancellationToken;
+            _cancellationToken = default;
+            _pool?.OnWaiterCanceled(this);
+            _registration.Dispose();
+            _registration = default;
+            _core.SetException(new OperationCanceledException(token));
         }
 
         public PooledConnection GetResult(short token)
@@ -1244,6 +1574,10 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             _pool = null;
             _granted = null;
             _cancellationToken = default;
+            _registration = default;
+            Previous = null;
+            Next = null;
+            InQueue = false;
             if (Interlocked.Increment(ref s_poolCount) <= MaxPoolSize)
             {
                 s_pool.Enqueue(this);
@@ -1826,36 +2160,110 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
             public string Sql => _inner.Sql;
 
-            public ValueTask<SqlRowSet> QueryAsync(
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+            public async ValueTask<SqlRowSet> QueryAsync(
                 SqlParameters parameters = default,
-                CancellationToken cancellationToken = default) =>
-              _inner.QueryAsync(parameters, cancellationToken);
+                CancellationToken cancellationToken = default)
+            {
+                ThrowIfDisposed();
+                _lease.PinChild();
+                try
+                {
+                    ThrowIfDisposed();
+                    return await _inner.QueryAsync(parameters, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    var ending = _lease.EndChildFastOrAsync();
+                    if (!ending.IsCompletedSuccessfully)
+                    {
+                        await ending.ConfigureAwait(false);
+                    }
+                }
+            }
 
-            public ValueTask<TState> CollectAsync<TState>(
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+            public async ValueTask<TState> CollectAsync<TState>(
                 TState state,
                 Action<TState, SqlRow> collector,
                 SqlParameters parameters = default,
-                CancellationToken cancellationToken = default) =>
-              _inner.CollectAsync(state, collector, parameters, cancellationToken);
+                CancellationToken cancellationToken = default)
+            {
+                ThrowIfDisposed();
+                _lease.PinChild();
+                try
+                {
+                    ThrowIfDisposed();
+                    return await _inner.CollectAsync(state, collector, parameters, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    var ending = _lease.EndChildFastOrAsync();
+                    if (!ending.IsCompletedSuccessfully)
+                    {
+                        await ending.ConfigureAwait(false);
+                    }
+                }
+            }
 
-            public ValueTask<SqlCommandResult> ExecuteAsync(
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+            public async ValueTask<SqlCommandResult> ExecuteAsync(
                 SqlParameters parameters = default,
-                CancellationToken cancellationToken = default) =>
-              _inner.ExecuteAsync(parameters, cancellationToken);
+                CancellationToken cancellationToken = default)
+            {
+                ThrowIfDisposed();
+                _lease.PinChild();
+                try
+                {
+                    ThrowIfDisposed();
+                    return await _inner.ExecuteAsync(parameters, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    var ending = _lease.EndChildFastOrAsync();
+                    if (!ending.IsCompletedSuccessfully)
+                    {
+                        await ending.ConfigureAwait(false);
+                    }
+                }
+            }
 
-            public ValueTask<IReadOnlyList<SqlCommandResult>> ExecuteBatchAsync(
+            [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+            public async ValueTask<IReadOnlyList<SqlCommandResult>> ExecuteBatchAsync(
                 IReadOnlyList<SqlParameters> batch,
-                CancellationToken cancellationToken = default) =>
-              _inner.ExecuteBatchAsync(batch, cancellationToken);
+                CancellationToken cancellationToken = default)
+            {
+                ThrowIfDisposed();
+                _lease.PinChild();
+                try
+                {
+                    ThrowIfDisposed();
+                    return await _inner.ExecuteBatchAsync(batch, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                finally
+                {
+                    var ending = _lease.EndChildFastOrAsync();
+                    if (!ending.IsCompletedSuccessfully)
+                    {
+                        await ending.ConfigureAwait(false);
+                    }
+                }
+            }
 
             public async ValueTask<ISqlCursor> OpenCursorAsync(
                 SqlParameters parameters = default,
                 int fetchSize = 50,
                 CancellationToken cancellationToken = default)
             {
+                ThrowIfDisposed();
                 _lease.PinChild();
                 try
                 {
+                    ThrowIfDisposed();
                     var cursor = await _inner.OpenCursorAsync(
                       parameters,
                       fetchSize,
@@ -1873,9 +2281,11 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 SqlParameters parameters = default,
                 CancellationToken cancellationToken = default)
             {
+                ThrowIfDisposed();
                 _lease.PinChild();
                 try
                 {
+                    ThrowIfDisposed();
                     var reader = await _inner.ExecuteReaderAsync(
                       parameters,
                       cancellationToken).ConfigureAwait(false);
@@ -1904,9 +2314,11 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 string[]? parameterNames,
                 CancellationToken cancellationToken)
             {
+                ThrowIfDisposed();
                 _lease.PinChild();
                 try
                 {
+                    ThrowIfDisposed();
                     if (_inner is not ISqlResultPreparedStatement resultStatement)
                     {
                         throw new NotSupportedException("The pooled provider statement does not support result boundaries.");
@@ -1933,9 +2345,11 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 int fetchSize = 50,
                 [EnumeratorCancellation] CancellationToken cancellationToken = default)
             {
+                ThrowIfDisposed();
                 _lease.PinChild();
                 try
                 {
+                    ThrowIfDisposed();
                     await foreach (var row in _inner.StreamAsync(
                                      parameters,
                                      fetchSize,
@@ -1953,6 +2367,9 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                     }
                 }
             }
+
+            private void ThrowIfDisposed() =>
+                ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
             public ValueTask DisposeAsync()
             {
