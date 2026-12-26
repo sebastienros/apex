@@ -22,6 +22,8 @@ internal static class SeedGenerator
         GenerateAdoNetSeeds(Path.Combine(rootDir, "adonet"));
         GenerateSubmachinesSeeds(Path.Combine(rootDir, "submachines"));
         GeneratePoolChaosSeeds(Path.Combine(rootDir, "pool-chaos"));
+        GenerateTlsFramingWriterSeeds(Path.Combine(rootDir, "tls-framing-writer"));
+        GeneratePipelinePoolAzureSeeds(Path.Combine(rootDir, "pipeline-pool-azure"));
     }
 
     private static void WriteSeed(string dir, string name, ReadOnlySpan<byte> content)
@@ -668,6 +670,130 @@ internal static class SeedGenerator
                 0, 9, 0, 2, 6, 0, 5, 11, 8,
                 1, 12, 0, 6, 8, 3, 7, 11, 1,
             ]);
+    }
+
+    private static void GenerateTlsFramingWriterSeeds(string dir)
+    {
+        // Mode 0 (bit 0 == 0): TdsTlsHandshakeStream
+        // subMode 0/1: Happy-path round-trip (empty & mid-buffer SwitchToRaw, multi-packet, sync/async, leaveInnerOpen, dispose sync/async)
+        WriteSeed(dir, "m0_rt_sync_empty_switch.bin",
+            [0x00, 0x00, 0x00, 0x01, 0x02, 0x06, 0x02, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46]);
+        WriteSeed(dir, "m0_rt_async_midbuf_multipkt.bin",
+            [0xF8, 0x04, 0x05, 0x00, 0x01, 0x17, 0x03, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        WriteSeed(dir, "m0_rt_max_pkt32767_async_dispose.bin",
+            [0x70, 0x08, 0x08, 0x07, 0x07, 0x08, 0x01, 0xDE, 0xAD, 0xBE, 0xEF]);
+        WriteSeed(dir, "m0_rt_arbitrary_pktsize_1byte_chunks.bin",
+            [0xCE, 0x80, 0x35, 0x02, 0x80, 0x01, 0x02, 0x00, 0x00, 0x07, 0x02, 0xAA, 0xBB, 0xCC]);
+
+        // subMode 2 (control = 0x04 | flags): Fault-injection (EOF, IO, Cancel, BadType, BadLen, TooManyEmpty)
+        WriteSeed(dir, "m0_fault_eof_midpayload_sync.bin",
+            [0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x20, 0x05, 0xAA, 0xBB, 0xCC]);
+        WriteSeed(dir, "m0_fault_eof_midheader_async.bin",
+            [0x5C, 0x04, 0x01, 0x00, 0x01, 0x01, 0x10, 0x20, 0x03, 0x11, 0x22, 0x33]);
+        WriteSeed(dir, "m0_fault_io_midpayload_async.bin",
+            [0x4C, 0x02, 0x02, 0x01, 0x00, 0x01, 0x20, 0x30, 0x07, 0x99, 0x88, 0x77]);
+        WriteSeed(dir, "m0_fault_cancel_midpayload.bin",
+            [0x54, 0x03, 0x00, 0x02, 0x00, 0x01, 0x18, 0x28, 0x04, 0x55, 0x66]);
+        WriteSeed(dir, "m0_fault_bad_type_and_len.bin",
+            [0x14, 0x00, 0x07, 0x03, 0x00, 0x00, 0x10, 0x10, 0x03]);
+        WriteSeed(dir, "m0_fault_len_32768.bin",
+            [0x44, 0x00, 0x03, 0x04, 0x00, 0x00, 0x10, 0x10, 0x03]);
+        WriteSeed(dir, "m0_fault_too_many_empty.bin",
+            [0x5C, 0x00, 0x07, 0x05, 0x00, 0x01, 0x10, 0x10, 0x00]);
+
+        // subMode 3 (control = 0x06 | flags): Adversarial raw wire + packetSize 32768
+        var preLoginWire = TdsPacketFramer.Frame("hello-tls-raw-wire"u8, TdsMessageType.PreLogin, 16);
+        WriteSeed(dir, "m0_raw_wire_scripted_ops.bin",
+            [0x06, 0x0F, 0x01, 0x01, 0x06, 0, 12, 2, 8, 4, 16, 6, 16, 7, 0, 8, 0, 9, 1, 0, 4, .. preLoginWire]);
+        WriteSeed(dir, "m0_raw_wire_leaveopen_async.bin",
+            [0x1E, 0x00, 0x00, 0x00, 0x05, 1, 5, 3, 7, 8, 0, 5, 4, 9, 0, .. preLoginWire]);
+
+        // Mode 1 (bit 0 == 1): TdsPacketWriter IValueTaskSource & TdsRequestWriter
+        // subMode 0 (control = 0x01 | flags): TdsPacketWriter IValueTaskSource contract + contention
+        WriteSeed(dir, "m1_writer_sync_vts_flush.bin",
+            [0x11, 0x00, 0x05, 0x00, 0x00, 0x10, 0x08, 0x01, 0x85, 0x10, 0x02, 0x00, 0x01, 0x03, 0x20, 0x18, 0x04, 0x02, 0x41, 0x42]);
+        WriteSeed(dir, "m1_writer_sync_vts_skipflush.bin",
+            [0x19, 0x04, 0x04, 0x01, 0x00, 0x40, 0x09, 0x00, 0x80, 0x12, 0x03, 0x00, 0x02, 0x04, 0x10, 0xDE, 0xAD]);
+
+        // subMode 1..3 (control = 0x03 | flags): TdsRequestWriter adversarial encoding
+        // 1) Named parameters via ExtractParameterNames (Unicode, missing @, duplicates) + JsonDocument/JsonElement + extremes
+        WriteSeed(dir, "m1_req_named_json_extremes.bin",
+            [
+                0xA3, 0xFF, 0x0A, 0x01, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x0B,
+                .. "SELECT @dup"u8,
+                9, 0, 9, 1, 10, 1, 11, 1, 16, 1, 17, 1, 18, 2, 18, 3, 21, 1, 22, 3, 0, 0,
+            ]);
+        // 2) > 64 parameters (up to 128!) unnamed + ArrayPool definitions + stackalloc @P65..@P128
+        WriteSeed(dir, "m1_req_over64_params_unnamed.bin",
+            [0x0B, 0x60, 0x20, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, .. "SELECT 1"u8, 5, 1, 9, 4, 10, 0, 18, 2, 21, 0, 22, 2]);
+        // 3) > 64 parameters with direct weird Unicode & duplicate names + PLP strings/bytes
+        WriteSeed(dir, "m1_req_over64_weird_unicode_plp.bin",
+            [0x0F, 0xE5, 0x3F, 0x02, 0x00, 0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, 0x0A, .. "SELECT @P1"u8, 10, 0x0F, 11, 0x01, 12, 0x01, 21, 0x01, 22, 0x01]);
+        // 4) Extra-length parameterNames + mismatched definitions + 0 parameters
+        WriteSeed(dir, "m1_req_zero_params_mismatch.bin",
+            [0x13, 0xA2, 0x00, 0x04, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, .. "SELECT 1"u8]);
+        WriteSeed(dir, "m1_req_extra_names_varbinary_nulls.bin",
+            [0x05, 0x23, 0x05, 0x04, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, .. "SELECT 1"u8, 0, 0, 0, 1, 0, 2, 9, 5, 19, 1, 20, 1]);
+    }
+
+    private static void GeneratePipelinePoolAzureSeeds(string dir)
+    {
+        // Mode 0 (bit 0 == 0): Synthetic SqlPipelinePool adversarial chaos
+        // scenario = (control >> 1) & 0x07
+        // 0: Partial startup failure + leak verification (with & without ignoreCancel / throwOnDispose)
+        WriteSeed(dir, "m0_s0_startup_fail_basic.bin",
+            [0x00, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF, 0x7F, 0x00, 0x00, 0x02, 0x01, 0x01]);
+        WriteSeed(dir, "m0_s0_startup_fail_ignorecancel_throw.bin",
+            [0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x03, 0x02, 0x00]);
+
+        // 1: Stalled PrepareAsync + concurrent pool.DisposeAsync()
+        WriteSeed(dir, "m0_s1_stalled_prepare_dispose.bin",
+            [0xE2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x01, 0x01]);
+        WriteSeed(dir, "m0_s1_stalled_prepare_all_slots.bin",
+            [0x72, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x03, 0x00, 0x00]);
+
+        // 2: Slow unusable.DisposeAsync() while newly installed replacement immediately dies
+        WriteSeed(dir, "m0_s2_slow_dispose_replacement_dies.bin",
+            [0x74, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        WriteSeed(dir, "m0_s2_slow_dispose_single_slot_hole.bin",
+            [0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+
+        // 3+: Full concurrent chaos storm (all 14 ops, prepared holes/repair, kills, mid-storm dispose)
+        WriteSeed(dir, "m0_s3_chaos_storm_full_ops.bin",
+            [
+                0x66,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x02, 0x02, 0x03, // 3 conns, 4 workers, 6 ops/worker
+                3, 2, 0, 0, 1, 1, 2, 2, 4, 0, 5, 1,
+                3, 0, 6, 1, 7, 2, 8, 2, 9, 2, 10, 2,
+                11, 0, 12, 4, 12, 1, 6, 0, 11, 1, 13, 0,
+                0, 0xC0, 3, 2, 12, 2, 11, 2, 8, 1, 13, 1,
+            ]);
+        WriteSeed(dir, "m0_s4_chaos_midstorm_dispose_throws.bin",
+            [
+                0xF8,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0x01, 0x03, 0x02, // 2 conns, 5 workers, 5 ops/worker
+                3, 0, 11, 0, 4, 0, 8, 1, 13, 0,
+                3, 2, 12, 1, 6, 2, 9, 1, 10, 1,
+                0, 1, 1, 2, 2, 2, 11, 1, 7, 0,
+                12, 2, 3, 1, 5, 1, 8, 2, 13, 0,
+                11, 0, 12, 0, 6, 0, 4, 1, 2, 1,
+            ]);
+
+        // Mode 1 (bit 0 == 1): AzureTokenAuthenticationProvider (MsSql / Pg / MySql)
+        // 1) All 3 drivers, default(AccessToken) & whitespace tokens
+        WriteSeed(dir, "m1_az_default_empty_tokens.bin", [0x97, 0x00, 0x00, 0x01, 0x00, 0x02]);
+        // 2) Pg + MySql whitespace claims & percent-encoded %20 xms_mirid fallback to management token
+        WriteSeed(dir, "m1_az_whitespace_xms_fallback.bin", [0xDF, 0x00, 0x04, 0x06, 0x00, 0x01, 0x01, 0x0C, .. "ok@contoso.com"u8]);
+        // 3) > 1024 byte JSON payload + concurrent callers + async yield + management token
+        WriteSeed(dir, "m1_az_large_jwt_over1024_concurrent.bin", [0x9B, 0x00, 0x05, 0x03, 0x00, 0x40, 0x04]);
+        // 4) Malformed JWT '.' splits & invalid Base64Url & deep JSON nesting
+        WriteSeed(dir, "m1_az_malformed_jwt_deep_nesting.bin", [0x1F, 0x00, 0x02, 0x03, 0x00, 0x0A, 0x03]);
+        // 5) Throwing GetTokenAsync + cancellation + explicit whitespace Username validation
+        WriteSeed(dir, "m1_az_throwing_cancel_explicit_user.bin", [0xFF, 0x01, 0x06, 0x04, 0x03, 0x00, 0x05, .. "user@contoso.com"u8]);
+        // 6) Raw fuzz JWT token string
+        WriteSeed(dir, "m1_az_raw_fuzz_token.bin", [0x8B, 0x00, 0x02, 0x02, 0x00, 0x80, 0x18, .. "a.eyJ1cG4iOiJ4In0.b"u8]);
     }
 
     // --- Wire payload builders ---
