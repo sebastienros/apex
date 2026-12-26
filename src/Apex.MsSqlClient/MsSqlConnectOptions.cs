@@ -47,7 +47,7 @@ public sealed record MsSqlConnectOptions : SqlConnectOptions
         ArgumentException.ThrowIfNullOrWhiteSpace(connectionString);
         return connectionString.StartsWith("sqlserver://", StringComparison.OrdinalIgnoreCase)
           ? ParseUri(connectionString)
-          : Apply(new MsSqlConnectOptions(), MsSqlConnectionStringParser.Parse(connectionString));
+          : Apply(new MsSqlConnectOptions(), MsSqlConnectionStringParser.ParseEntries(connectionString));
     }
 
     private static MsSqlConnectOptions ParseUri(string connectionString)
@@ -77,13 +77,14 @@ public sealed record MsSqlConnectOptions : SqlConnectOptions
             };
         }
 
-        return Apply(options, MsSqlConnectionStringParser.ParseQuery(uri.Query));
+        return Apply(options, MsSqlConnectionStringParser.ParseQueryEntries(uri.Query));
     }
 
     private static MsSqlConnectOptions Apply(
         MsSqlConnectOptions options,
-        IReadOnlyDictionary<string, string> values)
+        IReadOnlyList<KeyValuePair<string, string>> values)
     {
+        var portFromServer = false;
         foreach ((var key, var value) in values)
         {
             var normalized = NormalizeKey(key);
@@ -95,14 +96,29 @@ public sealed record MsSqlConnectOptions : SqlConnectOptions
                 case "addr":
                 case "networkaddress":
                     (var host, var port) = ParseServer(value);
-                    options = options with
+                    if (port is int serverPort)
                     {
-                        Host = host,
-                        Port = port ?? options.Port,
-                    };
+                        options = options with
+                        {
+                            Host = host,
+                            Port = serverPort,
+                        };
+                        portFromServer = true;
+                    }
+                    else
+                    {
+                        options = options with
+                        {
+                            Host = host,
+                            Port = portFromServer ? 1433 : options.Port,
+                        };
+                        portFromServer = false;
+                    }
+
                     break;
                 case "port":
                     options = options with { Port = ParsePort(value) };
+                    portFromServer = false;
                     break;
                 case "userid":
                 case "uid":

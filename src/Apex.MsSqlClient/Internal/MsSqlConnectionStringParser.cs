@@ -6,7 +6,19 @@ internal static class MsSqlConnectionStringParser
 {
     internal static IReadOnlyDictionary<string, string> Parse(string connectionString)
     {
-        Dictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
+        var entries = ParseEntries(connectionString);
+        Dictionary<string, string> values = new(entries.Count, StringComparer.OrdinalIgnoreCase);
+        foreach ((var key, var value) in entries)
+        {
+            values[key] = value;
+        }
+
+        return values;
+    }
+
+    internal static List<KeyValuePair<string, string>> ParseEntries(string connectionString)
+    {
+        List<KeyValuePair<string, string>> entries = [];
         var position = 0;
         while (position < connectionString.Length)
         {
@@ -32,14 +44,32 @@ internal static class MsSqlConnectionStringParser
 
             position = equals + 1;
             var value = ReadValue(connectionString, ref position);
-            values[key] = value;
+            entries.Add(new KeyValuePair<string, string>(key, value));
         }
 
-        return values;
+        return entries;
     }
 
     internal static IReadOnlyDictionary<string, string> ParseQuery(string query) =>
       ConnectionStringQueryParser.Parse(query);
+
+    internal static List<KeyValuePair<string, string>> ParseQueryEntries(string query)
+    {
+        List<KeyValuePair<string, string>> entries = [];
+        foreach (var part in query.TrimStart('?').Split(
+                   '&',
+                   StringSplitOptions.RemoveEmptyEntries))
+        {
+            var separator = part.IndexOf('=');
+            var key = separator < 0 ? part : part[..separator];
+            var value = separator < 0 ? string.Empty : part[(separator + 1)..];
+            entries.Add(new KeyValuePair<string, string>(
+                ConnectionUriParser.UnescapeDataString(key, plusAsSpace: true),
+                ConnectionUriParser.UnescapeDataString(value, plusAsSpace: true)));
+        }
+
+        return entries;
+    }
 
     private static string ReadValue(string text, ref int position)
     {

@@ -603,6 +603,327 @@ public sealed class MsSqlFuzzRegressionTests
         await server.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [TestMethod]
+    public async Task ExecuteReaderAsyncFatalSeverityErrorMarksConnectionBrokenAndEvictsFromPool()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var acceptedConnections = 0;
+
+        var server = Task.Run(async () =>
+        {
+            // Connection 1: returns a non-fatal Severity 16 error followed by a fatal Severity 20 error,
+            // then closes the socket (real SQL Server behavior).
+            using (var client1 = await listener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref acceptedConnections);
+                await using var stream = client1.GetStream();
+                await CompleteLoginAsync(stream);
+
+                TdsPacketReader reader = new(stream);
+                using TdsPacketWriter writer = new(stream, 4096);
+                _ = await reader.ReadMessageAsync(CancellationToken.None);
+
+                ArrayBufferWriter<byte> fatal = new();
+                WriteError(fatal, 50000, 16, "Non-fatal preceding error.");
+                WriteError(fatal, 20, 20, "Fatal connection-terminating error.");
+                WriteDone(fatal, (ushort)TdsDoneStatus.Error);
+                await writer.WriteMessageAsync(TdsMessageType.TabularResult, fatal.WrittenMemory, CancellationToken.None);
+            }
+
+            // Connection 2: must be opened fresh by the pool and answer the next query cleanly.
+            using (var client2 = await listener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref acceptedConnections);
+                await using var stream = client2.GetStream();
+                await CompleteLoginAsync(stream);
+
+                TdsPacketReader reader = new(stream);
+                using TdsPacketWriter writer = new(stream, 4096);
+                _ = await reader.ReadMessageAsync(CancellationToken.None);
+
+                ArrayBufferWriter<byte> ok = new();
+                WriteSingleIntColumnAndRow(ok, "value", 42);
+                WriteDone(ok, (ushort)TdsDoneStatus.Count, 0xC1, 1);
+                await writer.WriteMessageAsync(TdsMessageType.TabularResult, ok.WrittenMemory, CancellationToken.None);
+            }
+        });
+
+        await using var pool = MsSqlPool.Create(
+            CreateTestOptions(port),
+            new SqlPoolOptions { MaximumSize = 1 });
+
+        MsSqlException? caught = null;
+        try
+        {
+            await using var reader = await pool.ExecuteReaderAsync("SELECT 1");
+            _ = await reader.ReadAsync();
+        }
+        catch (MsSqlException ex)
+        {
+            caught = ex;
+        }
+
+        Assert.IsNotNull(caught);
+        Assert.HasCount(2, caught.Errors);
+        Assert.AreEqual(20, caught.Errors[1].Severity);
+
+        // Pool must have evicted the broken connection and opened connection #2.
+        var rows = await pool.QueryAsync("SELECT 42");
+        Assert.AreEqual(42, rows[0].GetInt32(0));
+        Assert.AreEqual(2, Volatile.Read(ref acceptedConnections));
+
+        await server.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task ExecuteResultReaderAsyncFatalSeverityErrorMarksConnectionBrokenAndEvictsFromPool()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var acceptedConnections = 0;
+
+        var server = Task.Run(async () =>
+        {
+            // Connection 1: returns 1 row, then Severity 20 error on early reader disposal drain, then closes socket.
+            using (var client1 = await listener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref acceptedConnections);
+                await using var stream = client1.GetStream();
+                await CompleteLoginAsync(stream);
+
+                TdsPacketReader reader = new(stream);
+                using TdsPacketWriter writer = new(stream, 4096);
+                _ = await reader.ReadMessageAsync(CancellationToken.None);
+
+                ArrayBufferWriter<byte> response = new();
+                WriteSingleIntColumnAndRow(response, "value", 1);
+                WriteError(response, 20, 20, "Fatal error after first row.");
+                WriteDone(response, (ushort)TdsDoneStatus.Error);
+                await writer.WriteMessageAsync(TdsMessageType.TabularResult, response.WrittenMemory, CancellationToken.None);
+            }
+
+            // Connection 2: fresh connection opened after pool eviction.
+            using (var client2 = await listener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref acceptedConnections);
+                await using var stream = client2.GetStream();
+                await CompleteLoginAsync(stream);
+
+                TdsPacketReader reader = new(stream);
+                using TdsPacketWriter writer = new(stream, 4096);
+                _ = await reader.ReadMessageAsync(CancellationToken.None);
+
+                ArrayBufferWriter<byte> ok = new();
+                WriteSingleIntColumnAndRow(ok, "value", 77);
+                WriteDone(ok, (ushort)TdsDoneStatus.Count, 0xC1, 1);
+                await writer.WriteMessageAsync(TdsMessageType.TabularResult, ok.WrittenMemory, CancellationToken.None);
+            }
+        });
+
+        await using var pool = MsSqlPool.Create(
+            CreateTestOptions(port),
+            new SqlPoolOptions { MaximumSize = 1 });
+
+        MsSqlException? caught = null;
+        try
+        {
+            await using var reader = await ((ISqlResultReaderConnection)pool).ExecuteResultReaderAsync(
+                "SELECT 1",
+                default,
+                CancellationToken.None);
+            var results = (ISqlResultBoundaryReader)reader;
+            Assert.IsTrue(await results.InitializeAsync());
+            Assert.AreEqual(1, reader.GetInt32(0));
+            // Dispose early without calling ReadAsync again: DisposeSlowAsync drains remaining tokens,
+            // sees Severity 20, and must mark the connection broken before returning it to the pool.
+        }
+        catch (MsSqlException ex)
+        {
+            caught = ex;
+        }
+
+        Assert.IsNotNull(caught);
+        Assert.AreEqual(20, caught.Severity);
+
+        var next = await pool.QueryAsync("SELECT 77");
+        Assert.AreEqual(77, next[0].GetInt32(0));
+        Assert.AreEqual(2, Volatile.Read(ref acceptedConnections));
+
+        await server.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task StreamAsyncFatalSeverityErrorMarksConnectionBrokenAndEvictsFromPool()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var acceptedConnections = 0;
+
+        var server = Task.Run(async () =>
+        {
+            // Connection 1: returns 1 row then fatal Severity 20 error and closes socket.
+            using (var client1 = await listener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref acceptedConnections);
+                await using var stream = client1.GetStream();
+                await CompleteLoginAsync(stream);
+
+                TdsPacketReader reader = new(stream);
+                using TdsPacketWriter writer = new(stream, 4096);
+                _ = await reader.ReadMessageAsync(CancellationToken.None);
+
+                ArrayBufferWriter<byte> response = new();
+                WriteSingleIntColumnAndRow(response, "value", 9);
+                WriteError(response, 20, 20, "Fatal streaming error.");
+                WriteDone(response, (ushort)TdsDoneStatus.Error);
+                await writer.WriteMessageAsync(TdsMessageType.TabularResult, response.WrittenMemory, CancellationToken.None);
+            }
+
+            // Connection 2: fresh pooled connection for subsequent query.
+            using (var client2 = await listener.AcceptTcpClientAsync())
+            {
+                Interlocked.Increment(ref acceptedConnections);
+                await using var stream = client2.GetStream();
+                await CompleteLoginAsync(stream);
+
+                TdsPacketReader reader = new(stream);
+                using TdsPacketWriter writer = new(stream, 4096);
+                _ = await reader.ReadMessageAsync(CancellationToken.None);
+
+                ArrayBufferWriter<byte> ok = new();
+                WriteSingleIntColumnAndRow(ok, "value", 99);
+                WriteDone(ok, (ushort)TdsDoneStatus.Count, 0xC1, 1);
+                await writer.WriteMessageAsync(TdsMessageType.TabularResult, ok.WrittenMemory, CancellationToken.None);
+            }
+        });
+
+        await using var pool = MsSqlPool.Create(
+            CreateTestOptions(port),
+            new SqlPoolOptions { MaximumSize = 1 });
+
+        List<int> seen = [];
+        MsSqlException? caught = null;
+        try
+        {
+            await foreach (var row in pool.StreamAsync("SELECT 9", fetchSize: 1))
+            {
+                seen.Add(row.GetInt32(0));
+            }
+        }
+        catch (MsSqlException ex)
+        {
+            caught = ex;
+        }
+
+        Assert.IsNotNull(caught);
+        Assert.AreEqual(20, caught.Severity);
+        CollectionAssert.AreEqual(new[] { 9 }, seen);
+
+        var next = await pool.QueryAsync("SELECT 99");
+        Assert.AreEqual(99, next[0].GetInt32(0));
+        Assert.AreEqual(2, Volatile.Read(ref acceptedConnections));
+
+        await server.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public async Task DirectConnectionMarksNotReadyForPoolOnReaderSeverity20Only()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var server = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            await using var stream = client.GetStream();
+            await CompleteLoginAsync(stream);
+
+            TdsPacketReader reader = new(stream);
+            using TdsPacketWriter writer = new(stream, 4096);
+
+            // Query 1: non-fatal Severity 16 error keeps connection usable and ready for pool.
+            _ = await reader.ReadMessageAsync(CancellationToken.None);
+            ArrayBufferWriter<byte> sev16 = new();
+            WriteError(sev16, 50000, 16, "Non-fatal error.");
+            WriteDone(sev16, (ushort)TdsDoneStatus.Error);
+            await writer.WriteMessageAsync(TdsMessageType.TabularResult, sev16.WrittenMemory, CancellationToken.None);
+
+            // Query 2: fatal Severity 20 error must mark connection broken even before EOF.
+            _ = await reader.ReadMessageAsync(CancellationToken.None);
+            ArrayBufferWriter<byte> sev20 = new();
+            WriteError(sev20, 20, 20, "Fatal error.");
+            WriteDone(sev20, (ushort)TdsDoneStatus.Error);
+            await writer.WriteMessageAsync(TdsMessageType.TabularResult, sev20.WrittenMemory, CancellationToken.None);
+
+            // Keep socket open briefly to prove client marks broken on Severity 20 itself, not TCP FIN.
+            await Task.Delay(50);
+        });
+
+        await using var connection = await MsSqlClient.ConnectAsync(CreateTestOptions(port));
+
+        await Assert.ThrowsExactlyAsync<MsSqlException>(async () =>
+        {
+            await using var reader1 = await connection.ExecuteReaderAsync("SELECT 1");
+            _ = await reader1.ReadAsync();
+        });
+        Assert.IsTrue(connection.IsUsable);
+        Assert.IsTrue(connection.IsReadyForPool);
+
+        var fatalEx = await Assert.ThrowsExactlyAsync<MsSqlException>(async () =>
+        {
+            await using var reader2 = await connection.ExecuteReaderAsync("SELECT 2");
+            _ = await reader2.ReadAsync();
+        });
+        Assert.AreEqual(20, fatalEx.Severity);
+        Assert.IsFalse(connection.IsUsable);
+        Assert.IsFalse(connection.IsReadyForPool);
+
+        await server.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [TestMethod]
+    public void ConnectOptionsParsePreservesLastWriterWinsAcrossMixedAliases()
+    {
+        var pwdMixed = MsSqlConnectOptions.Parse("PWD=first;Password=second;PWD=third");
+        Assert.AreEqual("third", pwdMixed.Password);
+
+        var passwordMixed = MsSqlConnectOptions.Parse("Password=first;PWD=second;Password=third");
+        Assert.AreEqual("third", passwordMixed.Password);
+
+        var serverMixed = MsSqlConnectOptions.Parse("Server=first;Data Source=second;Server=third");
+        Assert.AreEqual("third", serverMixed.Host);
+        Assert.AreEqual(1433, serverMixed.Port);
+
+        var serverPortReset = MsSqlConnectOptions.Parse(
+            "Server=first,1444;Data Source=second,1445;Address=third,1446;Server=fourth");
+        Assert.AreEqual("fourth", serverPortReset.Host);
+        Assert.AreEqual(1433, serverPortReset.Port);
+
+        var explicitPortKept = MsSqlConnectOptions.Parse("Port=1444;Server=first;Data Source=second");
+        Assert.AreEqual("second", explicitPortKept.Host);
+        Assert.AreEqual(1444, explicitPortKept.Port);
+
+        var allAliases = MsSqlConnectOptions.Parse(
+            "Database=db1;Initial Catalog=db2;Database=db3;" +
+            "UID=u1;User ID=u2;UID=u3;" +
+            "App=a1;Application Name=a2;App=a3;" +
+            "Encrypt=false;EncryptionMode=strict;Encrypt=optional");
+        Assert.AreEqual("db3", allAliases.Database);
+        Assert.AreEqual("u3", allAliases.Username);
+        Assert.AreEqual("a3", allAliases.ApplicationName);
+        Assert.AreEqual(MsSqlEncryptionMode.Optional, allAliases.EncryptionMode);
+
+        var uriAliases = MsSqlConnectOptions.Parse(
+            "sqlserver://localhost/app?app=a1&applicationName=a2&app=a3&encrypt=false&encryptionMode=strict&encrypt=optional");
+        Assert.AreEqual("a3", uriAliases.ApplicationName);
+        Assert.AreEqual(MsSqlEncryptionMode.Optional, uriAliases.EncryptionMode);
+    }
+
     private static MsSqlConnectOptions CreateTestOptions(int port) =>
         new()
         {
@@ -712,5 +1033,22 @@ public sealed class MsSqlFuzzRegressionTests
         response.WriteUInt16LittleEndian(status);
         response.WriteUInt16LittleEndian(currentCommand);
         response.WriteInt64LittleEndian(rowCount);
+    }
+
+    private static void WriteError(ArrayBufferWriter<byte> response, int number, byte severity, string message)
+    {
+        ArrayBufferWriter<byte> body = new();
+        body.WriteInt32LittleEndian(number);
+        body.WriteByte(1);
+        body.WriteByte(severity);
+        body.WriteUInt16LittleEndian(checked((ushort)message.Length));
+        body.WriteUtf16(message);
+        body.WriteBVarChar("server");
+        body.WriteBVarChar(string.Empty);
+        body.WriteInt32LittleEndian(1);
+
+        response.WriteByte(TdsTokenType.Error);
+        response.WriteUInt16LittleEndian(checked((ushort)body.WrittenCount));
+        response.Write(body.WrittenSpan);
     }
 }

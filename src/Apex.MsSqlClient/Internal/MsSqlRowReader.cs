@@ -580,6 +580,12 @@ internal class MsSqlRowReader : ISqlRowReader
         if (_errors is { Count: > 0 })
         {
             var exception = MsSqlConnection.CreateException(_errors);
+            if (MsSqlConnection.IsFatalConnectionError(exception))
+            {
+                _connection.MarkBroken();
+                _connection.CommandGate.Fault(exception);
+            }
+
             CompleteClean(exception);
             throw exception;
         }
@@ -598,6 +604,7 @@ internal class MsSqlRowReader : ISqlRowReader
         var packetReader = _connection.Reader;
         var tokens = _tokens;
         tokens.Reset(attention.ReadCancellationToken);
+        MsSqlInfo? fatalError = null;
 
         while (true)
         {
@@ -658,6 +665,11 @@ internal class MsSqlRowReader : ISqlRowReader
                                 _connection.CommandGate.Fault(new InvalidDataException(
                                     "SQL Server sent trailing tokens after an ATTENTION acknowledgement."));
                             }
+                            else if (fatalError is not null)
+                            {
+                                _connection.MarkBroken();
+                                _connection.CommandGate.Fault(MsSqlConnection.CreateException([fatalError]));
+                            }
 
                             var oce = new OperationCanceledException(attention.CancellationToken);
                             CompleteClean(oce);
@@ -669,7 +681,12 @@ internal class MsSqlRowReader : ISqlRowReader
                         await tokens.SkipReturnValueAsync().ConfigureAwait(false);
                         break;
                     case TdsTokenType.Error:
-                        _ = await tokens.ReadMessageAsync().ConfigureAwait(false);
+                        var error = await tokens.ReadMessageAsync().ConfigureAwait(false);
+                        if (error.Severity >= 20)
+                        {
+                            fatalError ??= error;
+                        }
+
                         break;
                     case TdsTokenType.Info:
                         _connection.InvokeInfo(await tokens.ReadMessageAsync().ConfigureAwait(false));
@@ -707,7 +724,8 @@ internal class MsSqlRowReader : ISqlRowReader
 
         var activeAttention = _attention ?? _connection.TryGetActiveAttention();
         if (!_connection.Reader.EndOfMessage ||
-            (activeAttention is { IsCancellationRequested: true, IsAcknowledged: false }))
+            (activeAttention is { IsCancellationRequested: true, IsAcknowledged: false }) ||
+            MsSqlConnection.IsFatalConnectionError(exception))
         {
             _connection.MarkBroken();
             _connection.CommandGate.Fault(exception);
