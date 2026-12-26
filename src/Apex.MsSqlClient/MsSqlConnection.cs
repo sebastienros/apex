@@ -2336,6 +2336,12 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                     attention = activeAttention;
                     activeAttention.Acknowledge();
                     await activeAttention.GetSendTask().ConfigureAwait(false);
+                    if (response.Error is not null && IsFatalConnectionError(response.Error))
+                    {
+                        MarkBroken();
+                        _commandGate.Fault(response.Error);
+                    }
+
                     throw new OperationCanceledException(activeAttention.CancellationToken);
                 }
 
@@ -2439,6 +2445,12 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                     attention = activeAttention;
                     activeAttention.Acknowledge();
                     await activeAttention.GetSendTask().ConfigureAwait(false);
+                    if (response.Error is not null && IsFatalConnectionError(response.Error))
+                    {
+                        MarkBroken();
+                        _commandGate.Fault(response.Error);
+                    }
+
                     throw new OperationCanceledException(activeAttention.CancellationToken);
                 }
 
@@ -2638,13 +2650,31 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
-    private static bool IsFatalConnectionError(Exception exception) =>
+    internal static bool IsFatalConnectionError(Exception exception) =>
       exception is IOException or
         SocketException or
         InvalidDataException or
         AuthenticationException or
-        ObjectDisposedException or
-        MsSqlException { Severity: >= 20 };
+        ObjectDisposedException ||
+      (exception is MsSqlException sqlException && HasFatalSeverity(sqlException));
+
+    private static bool HasFatalSeverity(MsSqlException exception)
+    {
+        if (exception.Severity >= 20)
+        {
+            return true;
+        }
+
+        for (var i = 0; i < exception.Errors.Count; i++)
+        {
+            if (exception.Errors[i].Severity >= 20)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     internal static void ValidateOptions(MsSqlConnectOptions options)
     {
