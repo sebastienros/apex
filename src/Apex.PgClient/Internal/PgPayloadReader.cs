@@ -47,7 +47,7 @@ internal ref struct PgPayloadReader
             throw new InvalidDataException("PostgreSQL string is not null terminated.");
         }
 
-        var value = s_utf8.GetString(remaining[..length]);
+        var value = DecodeUtf8(remaining[..length]);
         _position += length + 1;
         return value;
     }
@@ -55,9 +55,21 @@ internal ref struct PgPayloadReader
     public string ReadString(int length)
     {
         Ensure(length);
-        var value = s_utf8.GetString(_payload.Slice(_position, length));
+        var value = DecodeUtf8(_payload.Slice(_position, length));
         _position += length;
         return value;
+    }
+
+    private static string DecodeUtf8(ReadOnlySpan<byte> bytes)
+    {
+        try
+        {
+            return s_utf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException ex)
+        {
+            throw new InvalidDataException("PostgreSQL message contains invalid UTF-8 bytes.", ex);
+        }
     }
 
     public byte[] ReadBytes(int length)

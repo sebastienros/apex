@@ -2124,6 +2124,11 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 case (byte)'T':
                     PgPayloadReader headerReader = new(message.Payload.Span);
                     expectedColumns = headerReader.ReadInt16();
+                    if (expectedColumns < 0 || expectedColumns > headerReader.Remaining / 19)
+                    {
+                        throw new InvalidDataException($"Invalid PostgreSQL RowDescription column count {expectedColumns}.");
+                    }
+
                     break;
                 case (byte)'D':
                     if (expectedColumns >= 0)
@@ -2688,9 +2693,21 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     {
         PgPayloadReader reader = new(payload);
         int count = reader.ReadInt16();
+        if (count < 0)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL RowDescription has negative column count {count}.");
+        }
+
         if (count == 0)
         {
             return [];
+        }
+
+        if (count > reader.Remaining / 19)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL RowDescription column count {count} exceeds its {reader.Remaining}-byte payload.");
         }
 
         SqlColumn[] columns = new SqlColumn[count];
@@ -2860,8 +2877,14 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         var value = reader.ReadCString();
         if (name == "server_version")
         {
-            var numeric = value.Split(' ', '-', StringSplitOptions.RemoveEmptyEntries)[0];
-            var parts = numeric.Split('.');
+            var tokens = value.Split(' ', '-', StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0)
+            {
+                _databaseMetadata = new DatabaseMetadata("PostgreSQL", value, 0, 0);
+                return;
+            }
+
+            var parts = tokens[0].Split('.');
             var major = int.TryParse(parts.ElementAtOrDefault(0), out var parsedMajor) ? parsedMajor : 0;
             var minor = int.TryParse(parts.ElementAtOrDefault(1), out var parsedMinor) ? parsedMinor : 0;
             _databaseMetadata = new DatabaseMetadata("PostgreSQL", value, major, minor);
