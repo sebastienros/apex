@@ -53,6 +53,7 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
     private DatabaseMetadata _databaseMetadata = new("MySQL", "unknown", 0, 0);
     private MySqlServerVersion _serverVersion = new("unknown", 0, 0, 0, false);
     private uint _connectionId;
+    private Exception? _fatalError;
     private int _broken;
     private int _disposed;
 
@@ -78,7 +79,7 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
         _scheduler = new BoundedOrderedCommandScheduler(
           options.PipeliningLimit,
           (int)Math.Max(16, Math.Min(4096, (long)options.PipeliningLimit * 4)),
-          IsFatalConnectionError,
+          IsFatalError,
           _writer.FlushAsync,
           abortTransport: socket.Dispose);
         _statementCache = options.CachePreparedStatements && options.PreparedStatementCacheSize > 0
@@ -293,7 +294,7 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
                   }).ConfigureAwait(false);
             }
         }
-        catch (Exception exception) when (!_socket.Connected || IsFatalConnectionError(exception))
+        catch (Exception exception) when (!_socket.Connected || IsFatalError(exception))
         {
         }
         finally
@@ -325,6 +326,10 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
         MySqlConnectionAbortedException ||
       exception is MySqlException { IsFatal: true };
 
+    private bool IsFatalError(Exception exception) =>
+      IsFatalConnectionError(exception) ||
+      ReferenceEquals(exception, Volatile.Read(ref _fatalError));
+
     /// <summary>Marks the connection unusable so it is discarded instead of returned to a pool.</summary>
     internal void Invalidate(Exception reason)
     {
@@ -333,6 +338,7 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
             return;
         }
 
+        Volatile.Write(ref _fatalError, reason);
         _scheduler.Fault(reason);
         try
         {

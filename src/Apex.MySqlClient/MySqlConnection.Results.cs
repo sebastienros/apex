@@ -50,8 +50,7 @@ public sealed partial class MySqlConnection
             var header = ReadResultHeader(packet.Span);
             if (header.IsLocalInfile)
             {
-                var fileName = s_utf8.GetString(packet.Span[1..]);
-                await HandleLocalInfileAsync(fileName, packet.Sequence, cancellationToken)
+                await HandleLocalInfilePacketAsync(packet.Span, packet.Sequence, cancellationToken)
                   .ConfigureAwait(false);
                 var affected = _lastCommandInfo.AffectedRows;
                 var info = _lastCommandInfo.Info;
@@ -132,8 +131,7 @@ public sealed partial class MySqlConnection
             var header = ReadResultHeader(packet.Span);
             if (header.IsLocalInfile)
             {
-                var fileName = s_utf8.GetString(packet.Span[1..]);
-                await HandleLocalInfileAsync(fileName, packet.Sequence, cancellationToken)
+                await HandleLocalInfilePacketAsync(packet.Span, packet.Sequence, cancellationToken)
                   .ConfigureAwait(false);
                 return (_lastCommandInfo.AffectedRows, _lastCommandInfo.Info);
             }
@@ -203,8 +201,7 @@ public sealed partial class MySqlConnection
             var header = ReadResultHeader(packet.Span);
             if (header.IsLocalInfile)
             {
-                var fileName = s_utf8.GetString(packet.Span[1..]);
-                await HandleLocalInfileAsync(fileName, packet.Sequence, cancellationToken)
+                await HandleLocalInfilePacketAsync(packet.Span, packet.Sequence, cancellationToken)
                     .ConfigureAwait(false);
                 return collectorError;
             }
@@ -384,68 +381,85 @@ public sealed partial class MySqlConnection
         return new MySqlStatement(statementId, sql, parameterCount, []);
     }
 
+    private ValueTask HandleLocalInfilePacketAsync(
+        ReadOnlySpan<byte> payload,
+        byte sequence,
+        CancellationToken cancellationToken)
+    {
+        if (!_options.AllowLoadLocalInfile)
+        {
+            // The client did not advertise CLIENT_LOCAL_FILES, so a 0xFB reply violates the
+            // negotiated protocol. Never write onto _writer from the receive path (which would
+            // race with pipelined sends and corrupt wire framing); invalidate and fail instead.
+            NotSupportedException error = new(
+              "The MySQL server requested LOCAL INFILE, but AllowLoadLocalInfile is disabled.");
+            Invalidate(error);
+            throw error;
+        }
+
+        var fileName = s_utf8.GetString(payload[1..]);
+        return HandleLocalInfileAsync(fileName, sequence, cancellationToken);
+    }
+
     private async ValueTask HandleLocalInfileAsync(
         string fileName,
         byte sequence,
         CancellationToken cancellationToken)
     {
         Exception? fileError = null;
-        if (_options.AllowLoadLocalInfile)
+        var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+        try
         {
-            var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            FileStream? file = null;
             try
             {
-                FileStream? file = null;
-                try
-                {
-                    file = new(
-                      fileName,
-                      new FileStreamOptions
-                      {
-                          Mode = FileMode.Open,
-                          Access = FileAccess.Read,
-                          Share = FileShare.Read,
-                          BufferSize = buffer.Length,
-                          Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
-                      });
-                }
-                catch (Exception exception) when (IsLocalInfileFileError(exception))
-                {
-                    fileError = exception;
-                }
-
-                if (file is not null)
-                {
-                    await using var _ = file.ConfigureAwait(false);
-                    while (true)
-                    {
-                        int read;
-                        try
-                        {
-                            read = await file.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-                        }
-                        catch (Exception exception) when (IsLocalInfileFileError(exception))
-                        {
-                            fileError = exception;
-                            break;
-                        }
-
-                        if (read == 0)
-                        {
-                            break;
-                        }
-
-                        // Stream each chunk instead of buffering the whole file in the connection's
-                        // writer. Socket failures here are connection errors, not file errors.
-                        _writer.WritePacket(++sequence, buffer.AsSpan(0, read));
-                        await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
-                    }
-                }
+                file = new(
+                  fileName,
+                  new FileStreamOptions
+                  {
+                      Mode = FileMode.Open,
+                      Access = FileAccess.Read,
+                      Share = FileShare.Read,
+                      BufferSize = buffer.Length,
+                      Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
+                  });
             }
-            finally
+            catch (Exception exception) when (IsLocalInfileFileError(exception))
             {
-                ArrayPool<byte>.Shared.Return(buffer);
+                fileError = exception;
             }
+
+            if (file is not null)
+            {
+                await using var _ = file.ConfigureAwait(false);
+                while (true)
+                {
+                    int read;
+                    try
+                    {
+                        read = await file.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (Exception exception) when (IsLocalInfileFileError(exception))
+                    {
+                        fileError = exception;
+                        break;
+                    }
+
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    // Stream each chunk instead of buffering the whole file in the connection's
+                    // writer. Socket failures here are connection errors, not file errors.
+                    _writer.WritePacket(++sequence, buffer.AsSpan(0, read));
+                    await _writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
         }
 
         _writer.WritePacket(++sequence, ReadOnlySpan<byte>.Empty);
@@ -455,17 +469,11 @@ public sealed partial class MySqlConnection
             HandleCompletionPacket(packet.Span);
         }
 
-        if (!_options.AllowLoadLocalInfile || fileError is not null)
+        if (fileError is not null)
         {
             if ((_status & MySqlServerStatus.MoreResultsExist) != 0)
             {
                 await DrainRemainingResultsAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            if (!_options.AllowLoadLocalInfile)
-            {
-                throw new NotSupportedException(
-                  "The MySQL server requested LOCAL INFILE, but AllowLoadLocalInfile is disabled.");
             }
 
             if (fileError is IOException)
@@ -473,7 +481,7 @@ public sealed partial class MySqlConnection
                 throw new LocalInfileFileException(fileError);
             }
 
-            ExceptionDispatchInfo.Capture(fileError!).Throw();
+            ExceptionDispatchInfo.Capture(fileError).Throw();
         }
     }
 
