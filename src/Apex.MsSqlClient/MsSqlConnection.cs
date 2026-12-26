@@ -49,7 +49,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
       new("Microsoft SQL Server", "unknown", 0, 0);
     private string _database;
     private long _transactionDescriptor;
-    private bool _broken;
+    private volatile bool _broken;
     private bool _transportClosed;
     private int _activeReader;
     private int _disposed;
@@ -639,9 +639,11 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
           cancellationToken).ConfigureAwait(false);
         if (Interlocked.Read(ref _transactionDescriptor) == 0)
         {
-            MarkBroken();
-            throw new InvalidDataException(
+            var error = new InvalidDataException(
               "SQL Server did not return a transaction descriptor after BEGIN TRANSACTION.");
+            MarkBroken();
+            _commandGate.Fault(error);
+            throw error;
         }
 
         return new MsSqlTransaction(this);
@@ -929,7 +931,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 {
                     itemError = exception;
                     SqlClientDiagnostics.SetError(activity, exception.Message);
-                    if (IsFatalConnectionError(exception))
+                    if (_broken || IsFatalConnectionError(exception))
                     {
                         MarkBroken();
                         _commandGate.Fault(exception);
@@ -1087,7 +1089,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
     internal async ValueTask ClosePreparedAsync(MsSqlPreparedStatement statement)
     {
-        if (IsDisposed)
+        if (IsDisposed || _broken || _commandGate.IsStopped)
         {
             statement.MarkUnprepared(statement.GetHandleForClose());
             return;
@@ -2360,13 +2362,9 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             var activeAttention = attention ?? TryGetActiveAttention();
-            if (!_reader.EndOfMessage ||
-                (activeAttention is { IsCancellationRequested: true, IsAcknowledged: false }))
-            {
-                MarkBroken();
-            }
-
-            if (releaseGate && IsFatalConnectionError(exception))
+            var desynchronized = !_reader.EndOfMessage ||
+                (activeAttention is { IsCancellationRequested: true, IsAcknowledged: false });
+            if (desynchronized || (releaseGate && IsFatalConnectionError(exception)))
             {
                 MarkBroken();
                 _commandGate.Fault(exception);
@@ -2467,13 +2465,9 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         catch (Exception exception)
         {
             var activeAttention = attention ?? TryGetActiveAttention();
-            if (!_reader.EndOfMessage ||
-                (activeAttention is { IsCancellationRequested: true, IsAcknowledged: false }))
-            {
-                MarkBroken();
-            }
-
-            if (releaseGate && IsFatalConnectionError(exception))
+            var desynchronized = !_reader.EndOfMessage ||
+                (activeAttention is { IsCancellationRequested: true, IsAcknowledged: false });
+            if (desynchronized || (releaseGate && IsFatalConnectionError(exception)))
             {
                 MarkBroken();
                 _commandGate.Fault(exception);

@@ -569,6 +569,13 @@ internal sealed class TdsStreamingTokenReader
                         throw new InvalidDataException("A SQL Server PLP chunk is too large.");
                     }
 
+                    if (totalLength != TdsRowCodec.UnknownPlpLength &&
+                        (skipped > totalLength || chunkLength > totalLength - skipped))
+                    {
+                        throw new InvalidDataException(
+                          $"SQL Server PLP chunks exceed the declared length of {totalLength} bytes.");
+                    }
+
                     await SkipAsync((int)chunkLength).ConfigureAwait(false);
                     skipped += chunkLength;
                 }
@@ -687,6 +694,8 @@ internal sealed class TdsStreamingTokenReader
         return grown;
     }
 
+    private const int MaxReadChunkBytes = 64 * 1024;
+
     /// <summary>
     /// Appends one row field using the O(1) offset directory format, reading across packets.
     /// </summary>
@@ -742,9 +751,7 @@ internal sealed class TdsStreamingTokenReader
                 throw layout.Unsupported();
         }
 
-        var destination = row.GetMemory(length)[..length];
-        await ReadExactlyAsync(destination).ConfigureAwait(false);
-        row.Advance(length);
+        await ReadExactIntoRowAsync(row, length).ConfigureAwait(false);
         row.CompleteRowVariableField();
     }
 
@@ -771,10 +778,15 @@ internal sealed class TdsStreamingTokenReader
                 throw new InvalidDataException("A SQL Server PLP chunk is too large.");
             }
 
-            var length = checked((int)chunkLength);
-            var destination = row.GetMemory(length)[..length];
-            await ReadExactlyAsync(destination).ConfigureAwait(false);
-            row.Advance(length);
+            var received = (ulong)(row.WrittenCount - valueOffset);
+            if (totalLength != TdsRowCodec.UnknownPlpLength &&
+                (received > totalLength || chunkLength > totalLength - received))
+            {
+                throw new InvalidDataException(
+                  $"SQL Server PLP chunks exceed the declared length of {totalLength} bytes.");
+            }
+
+            await ReadExactIntoRowAsync(row, checked((int)chunkLength)).ConfigureAwait(false);
         }
 
         TdsRowCodec.CompleteRowPlp(row, valueOffset, totalLength);
@@ -841,9 +853,7 @@ internal sealed class TdsStreamingTokenReader
     private async ValueTask WriteRawValueAsync(TdsRowBuffer row, int length)
     {
         row.WriteInt32LittleEndian(length);
-        var destination = row.GetMemory(length)[..length];
-        await ReadExactlyAsync(destination).ConfigureAwait(false);
-        row.Advance(length);
+        await ReadExactIntoRowAsync(row, length).ConfigureAwait(false);
     }
 
     private async ValueTask WritePlpAsync(TdsRowBuffer row)
@@ -871,13 +881,31 @@ internal sealed class TdsStreamingTokenReader
                 throw new InvalidDataException("A SQL Server PLP chunk is too large.");
             }
 
-            var length = checked((int)chunkLength);
-            var destination = row.GetMemory(length)[..length];
-            await ReadExactlyAsync(destination).ConfigureAwait(false);
-            row.Advance(length);
+            var received = (ulong)(row.WrittenCount - valueOffset);
+            if (totalLength != TdsRowCodec.UnknownPlpLength &&
+                (received > totalLength || chunkLength > totalLength - received))
+            {
+                throw new InvalidDataException(
+                  $"SQL Server PLP chunks exceed the declared length of {totalLength} bytes.");
+            }
+
+            await ReadExactIntoRowAsync(row, checked((int)chunkLength)).ConfigureAwait(false);
         }
 
         TdsRowCodec.CompletePlp(row, lengthOffset, valueOffset, totalLength);
+    }
+
+    private async ValueTask ReadExactIntoRowAsync(TdsRowBuffer row, int length)
+    {
+        var remaining = length;
+        while (remaining > 0)
+        {
+            var chunk = Math.Min(remaining, MaxReadChunkBytes);
+            var destination = row.GetMemory(chunk)[..chunk];
+            await ReadExactlyAsync(destination).ConfigureAwait(false);
+            row.Advance(chunk);
+            remaining -= chunk;
+        }
     }
 
     private ValueTask<byte> ReadByteAsync() =>
