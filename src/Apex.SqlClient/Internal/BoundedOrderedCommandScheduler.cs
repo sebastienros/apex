@@ -64,13 +64,14 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
     // so each side reuses one source instead of linking a new one per command.
     private readonly ReusableLinkedSource _sendCancellation;
     private readonly ReusableLinkedSource _receiveCancellation;
+    private readonly object _disposeGate = new();
     private readonly Action? _abortTransport;
     private readonly TimeSpan _closeTimeout;
     private readonly TimeSpan _abortGracePeriod;
     private readonly Task _pump;
+    private Task? _disposeTask;
     private Exception? _terminalError;
     private int _disposed;
-    private int _shutdownDisposed;
     private int _transportAborted;
 
     public BoundedOrderedCommandScheduler(
@@ -207,10 +208,39 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
+    {
+        var disposeTask = Volatile.Read(ref _disposeTask);
+        if (disposeTask is not null)
+        {
+            return new ValueTask(disposeTask);
+        }
+
+        TaskCompletionSource? owner = null;
+        lock (_disposeGate)
+        {
+            if (_disposeTask is null)
+            {
+                Volatile.Write(ref _disposed, 1);
+                owner = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref _disposeTask, owner.Task);
+            }
+
+            disposeTask = _disposeTask;
+        }
+
+        if (owner is not null)
+        {
+            return DisposeOwnerAsync(owner);
+        }
+
+        return new ValueTask(disposeTask);
+    }
+
+    private async ValueTask DisposeOwnerAsync(TaskCompletionSource owner)
     {
         ExceptionDispatchInfo? cancelError = null;
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        try
         {
             // Cancel before completing the writer: the pump waits for commands without a token,
             // so the writer completion is what wakes it, and it must then see the shutdown.
@@ -231,32 +261,36 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
                 // Even if a cancellation callback throws, the pump must still be woken.
                 _commands.Writer.TryComplete();
             }
-        }
 
-        try
-        {
-            if (_abortTransport is not null && !_pump.IsCompleted)
+            try
             {
-                try
+                if (_abortTransport is not null && !_pump.IsCompleted)
                 {
-                    await _pump.WaitAsync(_abortGracePeriod).ConfigureAwait(false);
+                    try
+                    {
+                        await _pump.WaitAsync(_abortGracePeriod).ConfigureAwait(false);
+                    }
+                    catch (TimeoutException)
+                    {
+                        // The pump is stuck in I/O that ignores shutdown. Aborting the transport makes
+                        // that I/O fail, so the pump unwinds and fails what is left.
+                        AbortTransportOnce();
+                    }
                 }
-                catch (TimeoutException)
+
+                await _pump.ConfigureAwait(false);
+            }
+            finally
+            {
+                if (_pump.IsCompleted)
                 {
-                    // The pump is stuck in I/O that ignores shutdown. Aborting the transport makes
-                    // that I/O fail, so the pump unwinds and fails what is left.
-                    AbortTransportOnce();
+                    _shutdown.Dispose();
                 }
             }
-
-            await _pump.ConfigureAwait(false);
         }
         finally
         {
-            if (_pump.IsCompleted && Interlocked.Exchange(ref _shutdownDisposed, 1) == 0)
-            {
-                _shutdown.Dispose();
-            }
+            owner.TrySetResult();
         }
 
         cancelError?.Throw();
