@@ -924,6 +924,286 @@ public sealed class MsSqlFuzzRegressionTests
         Assert.AreEqual(MsSqlEncryptionMode.Optional, uriAliases.EncryptionMode);
     }
 
+    [TestMethod]
+    public async Task CommandGateConcurrentAcquireReleaseNeverDeadlocksOrViolatesMutualExclusion()
+    {
+        MsSqlCommandGate gate = new(queueCapacity: 64, abortTransport: static () => { });
+        var activeOwners = 0;
+        var mutualExclusionViolations = 0;
+
+        for (var round = 0; round < 200; round++)
+        {
+            using CancellationTokenSource cancelCts = new();
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks = new Task[4];
+            for (var i = 0; i < tasks.Length; i++)
+            {
+                var worker = i;
+                tasks[i] = Task.Run(async () =>
+                {
+                    await start.Task.ConfigureAwait(false);
+                    for (var step = 0; step < 25; step++)
+                    {
+                        var token = worker == 1 && (step & 3) == 0 ? cancelCts.Token : CancellationToken.None;
+                        var acquired = false;
+                        try
+                        {
+                            if ((worker & 1) == 0 && !token.CanBeCanceled && gate.TryAcquire())
+                            {
+                                acquired = true;
+                            }
+                            else
+                            {
+                                var acquireTask = gate.AcquireAsync(token);
+                                if (worker == 1 && (step & 3) == 0)
+                                {
+                                    cancelCts.Cancel();
+                                }
+
+                                await acquireTask.ConfigureAwait(false);
+                                acquired = true;
+                            }
+
+                            var owners = Interlocked.Increment(ref activeOwners);
+                            if (owners != 1)
+                            {
+                                Interlocked.Increment(ref mutualExclusionViolations);
+                            }
+
+                            Thread.SpinWait(10);
+                            Interlocked.Decrement(ref activeOwners);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                        finally
+                        {
+                            if (acquired)
+                            {
+                                gate.Release();
+                            }
+                        }
+                    }
+                });
+            }
+
+            start.SetResult();
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+
+        Assert.AreEqual(0, Volatile.Read(ref mutualExclusionViolations));
+        Assert.AreEqual(0, Volatile.Read(ref activeOwners));
+        Assert.IsTrue(gate.TryAcquire());
+        gate.Release();
+    }
+
+    [TestMethod]
+    public async Task CommandGateConcurrentCloseWithTryAcquireAndReleaseNeverHangs()
+    {
+        for (var round = 0; round < 100; round++)
+        {
+            MsSqlCommandGate gate = new(queueCapacity: 16, abortTransport: static () => { });
+            var stopWorkers = 0;
+            var worker1 = Task.Run(async () =>
+            {
+                while (Volatile.Read(ref stopWorkers) == 0)
+                {
+                    if (gate.TryAcquire())
+                    {
+                        Thread.SpinWait(5);
+                        gate.Release();
+                    }
+                    else
+                    {
+                        try
+                        {
+                            await gate.AcquireAsync(CancellationToken.None).ConfigureAwait(false);
+                            gate.Release();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            var worker2 = Task.Run(() =>
+            {
+                while (Volatile.Read(ref stopWorkers) == 0)
+                {
+                    if (gate.TryAcquire())
+                    {
+                        Thread.SpinWait(5);
+                        gate.Release();
+                    }
+                }
+            });
+
+            Thread.SpinWait(50);
+            await gate.CloseAsync(TimeSpan.FromSeconds(5)).AsTask().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            Volatile.Write(ref stopWorkers, 1);
+            await Task.WhenAll(worker1, worker2).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            Assert.IsFalse(gate.WasAbortedOnClose);
+            Assert.IsTrue(gate.IsStopped);
+        }
+    }
+
+    [TestMethod]
+    public async Task TryTriggerCommandAttentionAfterCommandCompletesDoesNotSendRogueAttention()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var attentionCount = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            await using var stream = client.GetStream();
+            await CompleteLoginAsync(stream).ConfigureAwait(false);
+
+            TdsPacketReader reader = new(stream);
+            using TdsPacketWriter writer = new(stream, 4096);
+            var expectedValues = new[] { 11, 22, 99 };
+            var queryIndex = 0;
+            while (queryIndex < expectedValues.Length)
+            {
+                var message = await reader.ReadMessageAsync(CancellationToken.None).ConfigureAwait(false);
+                if (message.Type == TdsMessageType.Attention)
+                {
+                    Interlocked.Increment(ref attentionCount);
+                    ArrayBufferWriter<byte> ack = new();
+                    WriteDone(ack, (ushort)TdsDoneStatus.Attention);
+                    await writer.WriteMessageAsync(TdsMessageType.TabularResult, ack.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
+                    continue;
+                }
+
+                Assert.AreEqual(TdsMessageType.SqlBatch, message.Type);
+                ArrayBufferWriter<byte> response = new();
+                WriteSingleIntColumnAndRow(response, "v", expectedValues[queryIndex++]);
+                WriteDone(response, 0);
+                await writer.WriteMessageAsync(TdsMessageType.TabularResult, response.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
+            }
+        });
+
+        await using var connection = await MsSqlClient.ConnectAsync(CreateTestOptions(port)).ConfigureAwait(false);
+
+        // Command 1: complete reader normally, then simulate a late ReadSlowWithCancelAsync callback.
+        long staleCommandId;
+        await using (var reader1 = await connection.ExecuteReaderAsync("SELECT 11", default, CancellationToken.None).ConfigureAwait(false))
+        {
+            staleCommandId = connection.CurrentCommandId;
+            Assert.IsTrue(await reader1.ReadAsync(CancellationToken.None).ConfigureAwait(false));
+            Assert.AreEqual(11, reader1.GetInt32(0));
+            Assert.IsFalse(await reader1.ReadAsync(CancellationToken.None).ConfigureAwait(false));
+        }
+
+        // Connection is now idle: stale callback must NOT activate an AttentionState or send TDS ATTENTION.
+        Assert.IsNull(connection.TryTriggerCommandAttention(staleCommandId, CancellationToken.None));
+        Assert.IsTrue(connection.IsReadyForPool);
+
+        // Command 2: stale callback from Command 1 must NOT cancel Command 2.
+        await using (var reader2 = await connection.ExecuteReaderAsync("SELECT 22", default, CancellationToken.None).ConfigureAwait(false))
+        {
+            Assert.AreNotEqual(staleCommandId, connection.CurrentCommandId);
+            Assert.IsNull(connection.TryTriggerCommandAttention(staleCommandId, CancellationToken.None));
+            Assert.IsTrue(await reader2.ReadAsync(CancellationToken.None).ConfigureAwait(false));
+            Assert.AreEqual(22, reader2.GetInt32(0));
+            Assert.IsFalse(await reader2.ReadAsync(CancellationToken.None).ConfigureAwait(false));
+        }
+
+        // Sentinel query must observe exact response 99 with zero unsolicited ATTENTION packets.
+        var sentinel = await connection.QueryAsync("SELECT 99", CancellationToken.None).ConfigureAwait(false);
+        Assert.AreEqual(1, sentinel.Count);
+        Assert.AreEqual(99, sentinel[0].GetInt32(0));
+        Assert.IsTrue(connection.IsReadyForPool);
+
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        Assert.AreEqual(0, Volatile.Read(ref attentionCount));
+    }
+
+    [TestMethod]
+    public async Task ReaderCompletionRacingCancellationNeverDesynchronizesSubsequentQuery()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync().ConfigureAwait(false);
+            await using var stream = client.GetStream();
+            await CompleteLoginAsync(stream).ConfigureAwait(false);
+
+            TdsPacketReader reader = new(stream);
+            using TdsPacketWriter writer = new(stream, 4096);
+            try
+            {
+                while (true)
+                {
+                    var message = await reader.ReadMessageAsync(CancellationToken.None).ConfigureAwait(false);
+                    if (message.Type == TdsMessageType.Attention)
+                    {
+                        ArrayBufferWriter<byte> ack = new();
+                        WriteDone(ack, (ushort)TdsDoneStatus.Attention);
+                        await writer.WriteMessageAsync(TdsMessageType.TabularResult, ack.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    Assert.AreEqual(TdsMessageType.SqlBatch, message.Type);
+                    var sql = System.Text.Encoding.Unicode.GetString(message.Payload.Span[22..]);
+                    var value = int.Parse(sql["SELECT ".Length..], System.Globalization.CultureInfo.InvariantCulture);
+                    ArrayBufferWriter<byte> response = new();
+                    WriteSingleIntColumnAndRow(response, "v", value);
+                    WriteDone(response, 0);
+                    await writer.WriteMessageAsync(TdsMessageType.TabularResult, response.WrittenMemory, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            catch (EndOfStreamException)
+            {
+            }
+        });
+
+        await using (var connection = await MsSqlClient.ConnectAsync(CreateTestOptions(port)).ConfigureAwait(false))
+        {
+            for (var round = 1; round <= 100; round++)
+            {
+                using CancellationTokenSource cts = new();
+                var cancelTask = Task.Run(() =>
+                {
+                    Thread.SpinWait((round & 7) * 20);
+                    cts.Cancel();
+                });
+
+                try
+                {
+                    await using var reader = await connection.ExecuteReaderAsync(
+                        $"SELECT {round}",
+                        default,
+                        cts.Token).ConfigureAwait(false);
+                    while (await reader.ReadAsync(cts.Token).ConfigureAwait(false))
+                    {
+                        _ = reader.GetInt32(0);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                }
+
+                await cancelTask.ConfigureAwait(false);
+                Assert.IsTrue(connection.IsReadyForPool, $"Connection should remain reusable after round {round}.");
+
+                var sentinelValue = 10_000 + round;
+                var sentinel = await connection.QueryAsync($"SELECT {sentinelValue}", CancellationToken.None).ConfigureAwait(false);
+                Assert.AreEqual(1, sentinel.Count, $"Sentinel query returned empty result after round {round} (possible unread DONE(ATTN) desync).");
+                Assert.AreEqual(sentinelValue, sentinel[0].GetInt32(0));
+            }
+        }
+
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+    }
+
     private static MsSqlConnectOptions CreateTestOptions(int port) =>
         new()
         {

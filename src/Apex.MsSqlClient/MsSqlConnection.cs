@@ -43,6 +43,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
     private readonly MsSqlCommandGate _commandGate;
     private readonly object _attentionGate = new();
     private int _attentionSlot; // 0 = idle, 1 = active (fast path), 2 = AttentionState attached
+    private long _commandId;
     private AttentionState? _activeAttention;
     private AttentionState? _pooledAttention;
     private DatabaseMetadata _databaseMetadata =
@@ -59,6 +60,8 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
     internal bool IsTransportClosed => Volatile.Read(ref _transportClosed);
 
     internal bool WasAbortedOnClose => _commandGate.WasAbortedOnClose;
+
+    internal long CurrentCommandId => Volatile.Read(ref _commandId);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void MarkReaderActive() => Volatile.Write(ref _activeReader, 1);
@@ -661,6 +664,8 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         AttentionState attention;
+        TaskCompletionSource? sendCompletion;
+        Task sendTask;
         lock (_attentionGate)
         {
             if (_activeAttention is not null)
@@ -675,10 +680,16 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
             {
                 throw new InvalidOperationException("There is no active SQL Server command to cancel.");
             }
+
+            sendTask = attention.TryBeginCancel(cancellationToken, out sendCompletion);
         }
 
-        attention.Cancel(cancellationToken);
-        await attention.GetSendTask().ConfigureAwait(false);
+        if (sendCompletion is not null)
+        {
+            attention.StartSendAttention(sendCompletion);
+        }
+
+        await sendTask.ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
@@ -1255,6 +1266,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private AttentionState? BeginCommandAttention(CancellationToken cancellationToken)
     {
+        Volatile.Write(ref _commandId, _commandId + 1);
         if (!cancellationToken.CanBeCanceled)
         {
             Interlocked.Exchange(ref _attentionSlot, 1);
@@ -1292,8 +1304,8 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
             attention = new AttentionState(this, _options.ConnectTimeout);
         }
 
-        attention.Activate(cancellationToken, onAbort);
         _activeAttention = attention;
+        attention.Activate(cancellationToken, onAbort);
         return attention;
     }
 
@@ -1311,11 +1323,19 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
-    internal AttentionState TriggerCommandAttention(CancellationToken cancellationToken)
+    internal AttentionState? TryTriggerCommandAttention(
+        long expectedCommandId,
+        CancellationToken cancellationToken)
     {
         AttentionState attention;
+        TaskCompletionSource? sendCompletion;
         lock (_attentionGate)
         {
+            if (Volatile.Read(ref _commandId) != expectedCommandId)
+            {
+                return null;
+            }
+
             if (_activeAttention is not null)
             {
                 attention = _activeAttention;
@@ -1326,12 +1346,21 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
             }
             else
             {
-                attention = ActivatePooledAttentionLocked(CancellationToken.None, null);
-                Interlocked.Exchange(ref _attentionSlot, 2);
+                return null;
+            }
+
+            _ = attention.TryBeginCancel(cancellationToken, out sendCompletion);
+            if (!attention.IsCancellationRequested)
+            {
+                return null;
             }
         }
 
-        attention.Cancel(cancellationToken);
+        if (sendCompletion is not null)
+        {
+            attention.StartSendAttention(sendCompletion);
+        }
+
         return attention;
     }
 
@@ -1355,27 +1384,25 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         AttentionState? knownAttention,
         out AttentionState? racedAttention)
     {
-        AttentionState? attention;
         lock (_attentionGate)
         {
-            attention = knownAttention ?? _activeAttention;
-        }
+            var attention = knownAttention ?? _activeAttention;
+            if (attention is null)
+            {
+                Interlocked.Exchange(ref _attentionSlot, 0);
+                racedAttention = null;
+                return true;
+            }
 
-        if (attention is null)
-        {
-            Interlocked.Exchange(ref _attentionSlot, 0);
-            racedAttention = null;
-            return true;
-        }
+            if (attention.TryCompleteCommand())
+            {
+                racedAttention = null;
+                return true;
+            }
 
-        if (attention.TryCompleteCommand())
-        {
-            racedAttention = null;
-            return true;
+            racedAttention = attention;
+            return false;
         }
-
-        racedAttention = attention;
-        return false;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1404,15 +1431,15 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         lock (_attentionGate)
         {
             attention = knownAttention ?? _activeAttention;
+            if (attention is null)
+            {
+                Interlocked.Exchange(ref _attentionSlot, 0);
+            }
         }
 
         if (attention is not null)
         {
             EndAttention(attention);
-        }
-        else
-        {
-            Interlocked.Exchange(ref _attentionSlot, 0);
         }
 
         if (_readerRowBuffer.Capacity > MaximumRetainedReaderRowBytes)
@@ -1432,6 +1459,8 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 _activeAttention = null;
                 Interlocked.Exchange(ref _attentionSlot, 0);
             }
+
+            attention.StopAcceptingCancellations();
         }
 
         if (attention.TryRecycle())
@@ -2525,15 +2554,15 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         lock (_attentionGate)
         {
             attention = knownAttention ?? _activeAttention;
+            if (attention is null)
+            {
+                Interlocked.Exchange(ref _attentionSlot, 0);
+            }
         }
 
         if (attention is not null)
         {
             EndAttention(attention);
-        }
-        else
-        {
-            Interlocked.Exchange(ref _attentionSlot, 0);
         }
     }
 
@@ -2832,12 +2861,29 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
         internal void Cancel(CancellationToken cancellationToken)
         {
-            TaskCompletionSource? sendCompletion;
+            _ = TryBeginCancel(cancellationToken, out var sendCompletion);
+            if (sendCompletion is not null)
+            {
+                StartSendAttention(sendCompletion);
+            }
+        }
+
+        internal Task TryBeginCancel(
+            CancellationToken cancellationToken,
+            out TaskCompletionSource? sendCompletion)
+        {
             lock (_gate)
             {
-                if (_cancellationRequested || _commandCompleted || _disposed)
+                if (_cancellationRequested)
                 {
-                    return;
+                    sendCompletion = null;
+                    return _sendTask ?? Task.CompletedTask;
+                }
+
+                if (_commandCompleted || _disposed)
+                {
+                    sendCompletion = null;
+                    return Task.CompletedTask;
                 }
 
                 _cancellationRequested = true;
@@ -2850,10 +2896,13 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                     _drainTimerArmed = true;
                     _drainCancellation.CancelAfter(_drainTimeout);
                 }
-            }
 
-            _ = SendAndCompleteAsync(sendCompletion);
+                return _sendTask;
+            }
         }
+
+        internal void StartSendAttention(TaskCompletionSource sendCompletion) =>
+            _ = SendAndCompleteAsync(sendCompletion);
 
         internal void SetConsumerParked(bool parked)
         {
@@ -2921,6 +2970,14 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
                 _commandCompleted = true;
                 return true;
+            }
+        }
+
+        internal void StopAcceptingCancellations()
+        {
+            lock (_gate)
+            {
+                _commandCompleted = true;
             }
         }
 

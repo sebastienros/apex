@@ -49,6 +49,7 @@ internal class MsSqlRowReader : ISqlRowReader
     private readonly CancellationToken _operationCancellationToken;
     private readonly TdsStreamingTokenReader _tokens;
     private readonly TdsRowBuffer _rowBuffer;
+    private readonly long _commandId;
     private MsSqlConnection.AttentionState? _attention;
     private int[] _fieldOffsets;
     private int[] _fieldLengths;
@@ -87,6 +88,7 @@ internal class MsSqlRowReader : ISqlRowReader
         _statement = statement;
         _preparesHandle = preparesHandle;
         _operationCancellationToken = operationCancellationToken;
+        _commandId = connection.CurrentCommandId;
         _attention = attention;
         _tokens = connection.QueryTokens;
         _tokens.Reset(attention is not null ? attention.ReadCancellationToken : CancellationToken.None);
@@ -265,7 +267,12 @@ internal class MsSqlRowReader : ISqlRowReader
         if (cancellationToken.IsCancellationRequested)
         {
             _readInProgress = false;
-            var attention = _connection.TriggerCommandAttention(cancellationToken);
+            var attention = _connection.TryTriggerCommandAttention(_commandId, cancellationToken);
+            if (attention is null)
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+
             _attention = attention;
             _tokens.Reset(attention.ReadCancellationToken);
             try
@@ -283,7 +290,7 @@ internal class MsSqlRowReader : ISqlRowReader
             static state =>
             {
                 var (reader, token) = ((MsSqlRowReader, CancellationToken))state!;
-                _ = reader._connection.TriggerCommandAttention(token);
+                _ = reader._connection.TryTriggerCommandAttention(reader._commandId, token);
             },
             (this, cancellationToken));
 
@@ -415,6 +422,15 @@ internal class MsSqlRowReader : ISqlRowReader
                                     _connection.MarkBroken();
                                     _connection.CommandGate.Fault(new InvalidDataException(
                                         "SQL Server sent trailing tokens after an ATTENTION acknowledgement."));
+                                }
+                                else if (_errors is { Count: > 0 })
+                                {
+                                    var exception = MsSqlConnection.CreateException(_errors);
+                                    if (MsSqlConnection.IsFatalConnectionError(exception))
+                                    {
+                                        _connection.MarkBroken();
+                                        _connection.CommandGate.Fault(exception);
+                                    }
                                 }
 
                                 var oce = new OperationCanceledException(activeAttention.CancellationToken);
@@ -1233,14 +1249,17 @@ internal class MsSqlRowReader : ISqlRowReader
                 {
                     // Native row reader disposed before consuming the full response:
                     // send TDS ATTENTION and drain until acknowledged so the connection stays reusable.
-                    var attention = _connection.TriggerCommandAttention(CancellationToken.None);
-                    _attention = attention;
-                    try
+                    var attention = _connection.TryTriggerCommandAttention(_commandId, CancellationToken.None);
+                    if (attention is not null)
                     {
-                        await DrainAttentionAndThrowAsync(attention).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException)
-                    {
+                        _attention = attention;
+                        try
+                        {
+                            await DrainAttentionAndThrowAsync(attention).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
                     }
                 }
                 else
