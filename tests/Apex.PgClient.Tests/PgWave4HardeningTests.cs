@@ -1082,7 +1082,7 @@ public sealed class PgWave4HardeningTests
                 new SslServerAuthenticationOptions
                 {
                     ServerCertificate = certificate,
-                    EnabledSslProtocols = SslProtocols.Tls13,
+                    EnabledSslProtocols = OperatingSystem.IsMacOS() ? SslProtocols.Tls12 : SslProtocols.Tls13,
                     AllowTlsResume = true,
                 },
                 cts.Token);
