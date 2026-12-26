@@ -20,6 +20,8 @@ internal static class Program
         ("adonet", AdoNetTarget.Run),
         ("submachines", SubmachinesTarget.Run),
         ("pool-chaos", PoolChaosTarget.Run),
+        ("handshake-security", HandshakeSecurityTarget.Run),
+        ("writer-pool-stress", WriterPoolStressTarget.Run),
     ];
 
     internal static int Main(string[] args)
