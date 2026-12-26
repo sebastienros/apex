@@ -17,10 +17,36 @@ internal static class SubmachinesTarget
             .CreateDelegate<Func<ApexDbParameterCollection, int, string[]?>>();
 
     private static readonly Func<string, bool, bool, bool, bool, bool> s_isSingleStatement =
-        typeof(ApexDbParameter).Assembly
+        CreateIsSingleStatementInvoker();
+
+    private static Func<string, bool, bool, bool, bool, bool> CreateIsSingleStatementInvoker()
+    {
+        var method = typeof(ApexDbParameter).Assembly
             .GetType("Apex.SqlClient.ApexSqlText", throwOnError: true)!
-            .GetMethod("IsSingleStatement", BindingFlags.Static | BindingFlags.NonPublic)!
-            .CreateDelegate<Func<string, bool, bool, bool, bool, bool>>();
+            .GetMethod("IsSingleStatement", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var paramCount = method.GetParameters().Length;
+        if (paramCount == 5)
+        {
+            return method.CreateDelegate<Func<string, bool, bool, bool, bool, bool>>();
+        }
+
+        if (paramCount == 8)
+        {
+            var full = method.CreateDelegate<Func<string, bool, bool, bool, bool, bool, bool, bool, bool>>();
+            return (sql, backslashEscapes, allowHashComments, allowBacktickIdentifiers, allowBracketIdentifiers) =>
+                full(
+                    sql,
+                    backslashEscapes,
+                    allowHashComments,
+                    allowBacktickIdentifiers,
+                    allowBracketIdentifiers,
+                    allowBracketIdentifiers, // T-SQL nested block comments
+                    false,
+                    false);
+        }
+
+        throw new MissingMethodException("Apex.SqlClient.ApexSqlText", $"IsSingleStatement({paramCount} params)");
+    }
 
     private static readonly int[] s_fetchSizes = [-1, 0, 1, 2, 5, 10, int.MaxValue];
     private static readonly int[] s_readCounts = [-5, -1, 0, 1, 2, 3, 10, int.MaxValue];

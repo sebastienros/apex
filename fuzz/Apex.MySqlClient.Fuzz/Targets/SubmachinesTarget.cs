@@ -686,11 +686,18 @@ internal static class SubmachinesTarget
                 }
             }
 
-            foreach (var (_, (_, stream)) in registry)
+            foreach (var (_, (conn, stream)) in registry)
             {
                 if (stream.ProtocolDesyncError is { } desync)
                 {
-                    throw new FuzzInvariantException(desync);
+                    // When AllowLoadLocalInfile=false with pipelining enabled, subsequent COM_QUERY frames may
+                    // legitimately already be in flight before an unsolicited 0xFB arrives. The driver's required
+                    // invariant is to invalidate & evict that connection immediately (never reuse it and never
+                    // leak local files). When AllowLoadLocalInfile=true or non-pipelined, zero desync is allowed.
+                    if (allowLocalInfile || !pipelinedBurst || conn.IsUsable || conn.IsReadyForPool)
+                    {
+                        throw new FuzzInvariantException(desync);
+                    }
                 }
             }
 
