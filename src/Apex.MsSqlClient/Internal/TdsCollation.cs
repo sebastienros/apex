@@ -171,24 +171,50 @@ internal static class TdsCollationCodec
     {
         if (codePage == 1200)
         {
-            if (BitConverter.IsLittleEndian)
+            if ((value.Length & 1) != 0)
             {
-                if ((value.Length & 1) != 0)
-                {
-                    throw new InvalidDataException("SQL Server sent a UTF-16 value with an odd byte length.");
-                }
-
-                return value.IsEmpty
-                  ? string.Empty
-                  : new string(MemoryMarshal.Cast<byte, char>(value));
+                throw new InvalidDataException("SQL Server sent a UTF-16 value with an odd byte length.");
             }
 
-            return s_utf16.GetString(value);
+            if (value.IsEmpty)
+            {
+                return string.Empty;
+            }
+
+            if (BitConverter.IsLittleEndian)
+            {
+                return new string(MemoryMarshal.Cast<byte, char>(value));
+            }
+
+            try
+            {
+                return s_utf16.GetString(value);
+            }
+            catch (DecoderFallbackException exception)
+            {
+                throw new InvalidDataException(
+                  "SQL Server sent an invalid UTF-16 string value.",
+                  exception);
+            }
         }
 
         if (codePage == 65001)
         {
-            return value.IsEmpty ? string.Empty : s_utf8.GetString(value);
+            if (value.IsEmpty)
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                return s_utf8.GetString(value);
+            }
+            catch (DecoderFallbackException exception)
+            {
+                throw new InvalidDataException(
+                  "SQL Server sent an invalid UTF-8 string value.",
+                  exception);
+            }
         }
 
         if (TryGetSingleByteTable(codePage) is { } table)
@@ -208,7 +234,16 @@ internal static class TdsCollationCodec
                 return Encoding.ASCII.GetString(value);
             }
 
-            return GetDbcsEncoding(codePage).GetString(value);
+            try
+            {
+                return GetDbcsEncoding(codePage).GetString(value);
+            }
+            catch (DecoderFallbackException exception)
+            {
+                throw new InvalidDataException(
+                  $"SQL Server sent an invalid code page {codePage} string value.",
+                  exception);
+            }
         }
 
         throw new InvalidDataException(

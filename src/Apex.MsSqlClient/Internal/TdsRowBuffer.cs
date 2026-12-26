@@ -63,6 +63,11 @@ internal sealed class TdsRowBuffer : IBufferWriter<byte>
     {
         if (!value.IsEmpty)
         {
+            if (value.Length > Array.MaxLength - _length)
+            {
+                ThrowBufferOverflow();
+            }
+
             var required = _length + value.Length;
             if (required > _buffer.Length)
             {
@@ -107,6 +112,11 @@ internal sealed class TdsRowBuffer : IBufferWriter<byte>
     /// <summary>Appends a standalone value (used by RETURNVALUE): its 4-byte length, then the value.</summary>
     internal void WriteValue(ReadOnlySpan<byte> value)
     {
+        if (value.Length > Array.MaxLength - sizeof(int) - _length)
+        {
+            ThrowBufferOverflow();
+        }
+
         EnsureCapacity(sizeof(int) + value.Length);
         BinaryPrimitives.WriteInt32LittleEndian(_buffer.AsSpan(_length), value.Length);
         value.CopyTo(_buffer.AsSpan(_length + sizeof(int)));
@@ -120,6 +130,11 @@ internal sealed class TdsRowBuffer : IBufferWriter<byte>
         if (value.IsEmpty)
         {
             return;
+        }
+
+        if (value.Length > Array.MaxLength - _length)
+        {
+            ThrowBufferOverflow();
         }
 
         var required = _length + value.Length;
@@ -169,7 +184,13 @@ internal sealed class TdsRowBuffer : IBufferWriter<byte>
     {
         ArgumentOutOfRangeException.ThrowIfNegative(sizeHint);
 
-        var required = checked(_length + Math.Max(sizeHint, 1));
+        var hint = Math.Max(sizeHint, 1);
+        if (hint > Array.MaxLength - _length)
+        {
+            ThrowBufferOverflow();
+        }
+
+        var required = _length + hint;
         if (required <= _buffer.Length)
         {
             return;
@@ -179,6 +200,21 @@ internal sealed class TdsRowBuffer : IBufferWriter<byte>
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void Grow(int required) =>
-        Array.Resize(ref _buffer, Math.Max(required, checked(_buffer.Length * 2)));
+    private void Grow(int required)
+    {
+        var doubled = (long)_buffer.Length * 2;
+        var target = doubled > Array.MaxLength
+            ? Array.MaxLength
+            : Math.Max(required, (int)doubled);
+        if (target < required)
+        {
+            ThrowBufferOverflow();
+        }
+
+        Array.Resize(ref _buffer, target);
+    }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void ThrowBufferOverflow() =>
+        throw new InvalidDataException("SQL Server row exceeds the maximum supported buffer size.");
 }

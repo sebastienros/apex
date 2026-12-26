@@ -61,7 +61,7 @@ internal class MsSqlRowReader : ISqlRowReader
     private int _resultSetGeneration;
     private int _resultCount;
     private int _currentResultIndex;
-    private int _recordsAffected = -1;
+    private long _recordsAffected = -1;
     private bool _hasCurrent;
     private bool _currentIsZeroCopy;
     private bool _hasCurrentResult;
@@ -102,7 +102,8 @@ internal class MsSqlRowReader : ISqlRowReader
 
     public int FieldCount => _columns.Length;
 
-    protected int RecordsAffected => _recordsAffected;
+    protected int RecordsAffected =>
+        _recordsAffected is >= 0 and <= int.MaxValue ? (int)_recordsAffected : -1;
 
     internal int ResultSetGeneration => _resultSetGeneration;
 
@@ -400,16 +401,26 @@ internal class MsSqlRowReader : ISqlRowReader
                         if ((done.Status & TdsDoneStatus.Attention) != 0)
                         {
                             activeAttention = _attention ?? _connection.TryGetActiveAttention();
-                            if (activeAttention is not null)
+                            if (activeAttention is { IsCancellationRequested: true })
                             {
                                 activeAttention.Acknowledge();
                                 await activeAttention.GetSendTask().ConfigureAwait(false);
-                            }
+                                if (!tokens.HasRemaining)
+                                {
+                                    _inMessage = false;
+                                }
 
-                            var oce = new OperationCanceledException(
-                                activeAttention?.CancellationToken ?? _operationCancellationToken);
-                            CompleteClean(oce);
-                            throw oce;
+                                if (!_connection.Reader.EndOfMessage)
+                                {
+                                    _connection.MarkBroken();
+                                    _connection.CommandGate.Fault(new InvalidDataException(
+                                        "SQL Server sent trailing tokens after an ATTENTION acknowledgement."));
+                                }
+
+                                var oce = new OperationCanceledException(activeAttention.CancellationToken);
+                                CompleteClean(oce);
+                                throw oce;
+                            }
                         }
 
                         var isTerminal = (done.Status & TdsDoneStatus.More) == 0;
@@ -423,14 +434,14 @@ internal class MsSqlRowReader : ISqlRowReader
                         var hasCountResult = (done.Status & TdsDoneStatus.Count) != 0;
                         if (_preserveResultBoundaries &&
                             hasCountResult &&
-                            done.CurrentCommand != TdsSelectCommand)
+                            done.CurrentCommand != TdsSelectCommand &&
+                            done.RowCount >= 0)
                         {
-                            if (_recordsAffected < 0)
-                            {
-                                _recordsAffected = 0;
-                            }
-
-                            _recordsAffected = checked((int)(_recordsAffected + done.RowCount));
+                            _recordsAffected = _recordsAffected < 0
+                                ? done.RowCount
+                                : done.RowCount > long.MaxValue - _recordsAffected
+                                    ? long.MaxValue
+                                    : _recordsAffected + done.RowCount;
                         }
 
                         var hasSyntheticResult = !hadCurrentResult &&
@@ -639,6 +650,13 @@ internal class MsSqlRowReader : ISqlRowReader
                             if (!tokens.HasRemaining)
                             {
                                 _inMessage = false;
+                            }
+
+                            if (!_connection.Reader.EndOfMessage)
+                            {
+                                _connection.MarkBroken();
+                                _connection.CommandGate.Fault(new InvalidDataException(
+                                    "SQL Server sent trailing tokens after an ATTENTION acknowledgement."));
                             }
 
                             var oce = new OperationCanceledException(attention.CancellationToken);

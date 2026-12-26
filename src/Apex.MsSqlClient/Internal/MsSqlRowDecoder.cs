@@ -87,7 +87,7 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
               DecodeMoney(value),
             TdsDataType.Money4 or TdsDataType.MoneyN =>
               ReadInt32(value) / 10000m,
-            TdsDataType.Guid => new Guid(value),
+            TdsDataType.Guid => DecodeGuidValue(value),
             TdsDataType.Date => DecodeDate(value),
             TdsDataType.Time => DecodeTime(value, scale),
             TdsDataType.DateTime2 => DecodeDateTime2(value, scale),
@@ -332,7 +332,7 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
           column,
           column.TypeId == TdsDataType.Guid,
           typeof(Guid));
-        return new Guid(GetRequiredField(row, ordinal).Span);
+        return DecodeGuidValue(GetRequiredField(row, ordinal).Span);
     }
 
     public Guid? DecodeNullableGuid(
@@ -345,7 +345,7 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
           column.TypeId == TdsDataType.Guid,
           typeof(Guid?));
         var field = GetField(row, ordinal);
-        return field.IsNull ? null : new Guid(field.Value.Span);
+        return field.IsNull ? null : DecodeGuidValue(field.Value.Span);
     }
 
     public DateOnly DecodeDateOnly(
@@ -1083,7 +1083,7 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
     {
         EnsureType(column, column.TypeId == TdsDataType.Guid, typeof(Guid));
         if (isNull) ThrowNull(ordinal);
-        return new Guid(value);
+        return DecodeGuidValue(value);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1122,6 +1122,12 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
     private static void ThrowNull(int ordinal) =>
         throw new InvalidCastException($"Column {ordinal} contains NULL.");
 
+    private static Guid DecodeGuidValue(ReadOnlySpan<byte> value)
+    {
+        EnsureExact(value, 16);
+        return new Guid(value);
+    }
+
     private static decimal DecodeDecimalValue(
         ReadOnlySpan<byte> value,
         byte type,
@@ -1150,6 +1156,8 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
           TdsDataType.DateTime4 => DecodeSmallDateTime(value),
           TdsDataType.DateTimeN when value.Length == 8 => DecodeLegacyDateTime(value),
           TdsDataType.DateTimeN when value.Length == 4 => DecodeSmallDateTime(value),
+          TdsDataType.DateTimeN => throw new InvalidDataException(
+            $"Invalid SQL Server DATETIMN length {value.Length}."),
           _ => throw CreateInvalidCast(type, typeof(DateTime)),
       };
 
@@ -1220,14 +1228,30 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
         }
 
         int days = value[0] | value[1] << 8 | value[2] << 16;
+        if ((uint)days > (uint)DateOnly.MaxValue.DayNumber)
+        {
+            throw new InvalidDataException($"SQL Server DATE day number {days} is out of range.");
+        }
+
         return DateOnly.FromDayNumber(days);
     }
 
     private static TimeOnly DecodeTime(ReadOnlySpan<byte> value, byte scale)
     {
+        if (value.Length is < 3 or > 5)
+        {
+            throw new InvalidDataException($"Invalid SQL Server TIME length {value.Length}.");
+        }
+
+        long factor = PowerOfTen(7 - scale);
         long units = ReadUnsignedLittleEndian(value);
-        long ticks = checked(units * PowerOfTen(7 - scale));
-        return new TimeOnly(ticks);
+        long maxUnits = (TimeSpan.TicksPerDay - 1) / factor;
+        if ((ulong)units > (ulong)maxUnits)
+        {
+            throw new InvalidDataException($"SQL Server TIME value {units} (scale {scale}) is out of range.");
+        }
+
+        return new TimeOnly(units * factor);
     }
 
     private static DateTime DecodeDateTime2(ReadOnlySpan<byte> value, byte scale)
@@ -1256,11 +1280,26 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
 
         var time = DecodeTime(value[..timeLength], scale);
         var date = DecodeDate(value.Slice(timeLength, 3));
-        TimeSpan offset = TimeSpan.FromMinutes(
-          BinaryPrimitives.ReadInt16LittleEndian(value[(timeLength + 3)..]));
+        short offsetMinutes = BinaryPrimitives.ReadInt16LittleEndian(value[(timeLength + 3)..]);
+        if (offsetMinutes is < -840 or > 840)
+        {
+            throw new InvalidDataException(
+              $"SQL Server DATETIMEOFFSET offset {offsetMinutes} minutes is out of range.");
+        }
+
+        TimeSpan offset = TimeSpan.FromMinutes(offsetMinutes);
         DateTime utc = DateTime.SpecifyKind(date.ToDateTime(time), DateTimeKind.Utc);
-        return new DateTimeOffset(utc).ToOffset(offset);
+        long localTicks = utc.Ticks + offset.Ticks;
+        if (localTicks < DateTime.MinValue.Ticks || localTicks > DateTime.MaxValue.Ticks)
+        {
+            throw new InvalidDataException(
+              "SQL Server DATETIMEOFFSET value is outside the supported DateTimeOffset range.");
+        }
+
+        return new DateTimeOffset(localTicks, offset);
     }
+
+    private static readonly long s_legacyDateTimeBaseTicks = new DateTime(1900, 1, 1).Ticks;
 
     private static DateTime DecodeLegacyDateTime(ReadOnlySpan<byte> value)
     {
@@ -1271,10 +1310,24 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
 
         int days = BinaryPrimitives.ReadInt32LittleEndian(value);
         uint threeHundredths = BinaryPrimitives.ReadUInt32LittleEndian(value[4..]);
-        long milliseconds = checked((long)Math.Round(
+        if (days is < -693_595 or > 2_958_463)
+        {
+            throw new InvalidDataException($"SQL Server DATETIME day offset {days} is out of range.");
+        }
+
+        if (threeHundredths >= 25_920_000u)
+        {
+            throw new InvalidDataException(
+              $"SQL Server DATETIME time ticks {threeHundredths} is out of range.");
+        }
+
+        long milliseconds = (long)Math.Round(
           threeHundredths * 1000d / 300,
-          MidpointRounding.AwayFromZero));
-        return new DateTime(1900, 1, 1).AddDays(days).AddMilliseconds(milliseconds);
+          MidpointRounding.AwayFromZero);
+        long ticks = s_legacyDateTimeBaseTicks +
+          (days * TimeSpan.TicksPerDay) +
+          (milliseconds * TimeSpan.TicksPerMillisecond);
+        return new DateTime(ticks, DateTimeKind.Unspecified);
     }
 
     private static DateTime DecodeSmallDateTime(ReadOnlySpan<byte> value)
@@ -1287,6 +1340,12 @@ internal sealed class MsSqlRowDecoder : ISqlRowDecoder
 
         int days = BinaryPrimitives.ReadUInt16LittleEndian(value);
         int minutes = BinaryPrimitives.ReadUInt16LittleEndian(value[2..]);
+        if (minutes >= 1440)
+        {
+            throw new InvalidDataException(
+              $"SQL Server SMALLDATETIME minutes {minutes} is out of range.");
+        }
+
         return new DateTime(1900, 1, 1).AddDays(days).AddMinutes(minutes);
     }
 
