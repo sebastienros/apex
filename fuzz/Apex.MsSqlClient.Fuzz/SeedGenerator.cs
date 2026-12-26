@@ -17,6 +17,8 @@ internal static class SeedGenerator
         GenerateTypeRowCodecSeeds(Path.Combine(rootDir, "type-row-codec"));
         GenerateQueryParserSeeds(Path.Combine(rootDir, "query-parser"));
         GenerateWireSessionSeeds(Path.Combine(rootDir, "wire-session"));
+        GenerateStatefulPoolSeeds(Path.Combine(rootDir, "stateful-pool"));
+        GenerateDifferentialSeeds(Path.Combine(rootDir, "differential"));
     }
 
     private static void WriteSeed(string dir, string name, ReadOnlySpan<byte> content)
@@ -289,6 +291,188 @@ internal static class SeedGenerator
         // Scenario 7 (0x38 raw, 0x78 auto-framed): StreamAsync + BeginTransactionAsync
         WriteSeed(dir, "s7_stream_and_tx.bin", Prepend(0x3F, [.. richPkt, .. TdsPacketFramer.Frame(txBeginTokens, TdsMessageType.TabularResult, 512), .. TdsPacketFramer.Frame(BuildDoneOnly(), TdsMessageType.TabularResult, 512)]));
         WriteSeed(dir, "s7_stream_auto_nbc.bin", Prepend(0x7A, nbcPlpTokens));
+    }
+
+    private static void GenerateStatefulPoolSeeds(string dir)
+    {
+        // Format: [header][opCountMod9][op, profile, arg]...
+        // header: bits0..2=chunkIdx(0..7), bits3..4=cliPkt(0..3), bits5..6=srvPkt(0..3)
+        // op % 12: 0=Query, 1=RpcQuery, 2=Execute, 3=RowReader, 4=ResultReader, 5=Stream,
+        //          6=Prepared, 7=Tx, 8=Cancel, 9=DualSlot, 10=CommandGate, 11=DeferredLease+Clean
+
+        // 01: Batch + RPC + Execute pool reuse across normal/empty/multi/NBC+PLP
+        WriteSeed(dir, "01_batch_rpc_execute_reuse.bin",
+            [0x77, 0x00, 0, 0, 2, 1, 2, 1, 2, 1, 0, 0, 3, 4]);
+
+        // 02: ExecuteReaderAsync early dispose after 0 rows (Attention drain) with 17B chunks
+        WriteSeed(dir, "02_reader_early_dispose_zero.bin",
+            [0x53, 0x00, 3, 0, 0, 3, 2, 0, 3, 3, 0, 3, 11, 0]);
+
+        // 03: ExecuteReaderAsync partial reads (1, 2, 3, all) with 1B chunks and 16B server packets
+        WriteSeed(dir, "03_reader_partial_1byte_pkt16.bin",
+            [0x00, 0x00, 3, 11, 1, 3, 11, 2, 3, 3, 9, 3, 2, 7]);
+
+        // 04: ExecuteResultReaderAsync multi-result partial & early dispose + non-fatal error after metadata
+        WriteSeed(dir, "04_result_reader_multi_early.bin",
+            [0x44, 0x00, 4, 2, 0, 4, 2, 5, 4, 7, 1, 4, 3, 15]);
+
+        // 05: StreamAsync early break after 0, 1, 2, all rows across fetchSizes 1..4
+        WriteSeed(dir, "05_stream_early_break.bin",
+            [0x22, 0x00, 5, 11, 0x00, 5, 11, 0x05, 5, 3, 0x0A, 5, 2, 0x1F]);
+
+        // 06: Prepared statement full lifecycle (Query, Execute, Reader, Batch, type-mismatch fallback)
+        WriteSeed(dir, "06_prepared_full_lifecycle.bin",
+            [0x65, 0x00, 6, 0, 0x00, 6, 1, 0x01, 6, 2, 0x06, 6, 0, 0x13]);
+
+        // 07: Prepared statement unexecuted dispose, lease-before-stmt dispose, missing handle fault
+        WriteSeed(dir, "07_prepared_edge_cases.bin",
+            [0x54, 0x00, 6, 0, 0x80, 6, 0, 0x20, 6, 0, 0xC0, 0, 0, 0]);
+
+        // 08: Transaction commit, rollback, uncommitted auto-rollback, lease-before-tx deferred return
+        WriteSeed(dir, "08_tx_commit_rollback_autodispose.bin",
+            [0x67, 0x00, 7, 0, 0x00, 7, 2, 0x01, 7, 3, 0x02, 7, 11, 0x07]);
+
+        // 09: Transaction server-side rollback (deadlock 1205 + ENVCHANGE Rollback/TransactionEnded)
+        WriteSeed(dir, "09_tx_server_abort_deadlock.bin",
+            [0x53, 0x00, 7, 8, 0x00, 7, 8, 0x01, 7, 8, 0x02, 7, 8, 0x05]);
+
+        // 10: BEGIN TRANSACTION faults (sev 16, omitted ENVCHANGE descriptor, sev 20 fatal)
+        WriteSeed(dir, "10_tx_begin_faults.bin",
+            [0x77, 0x00, 7, 0, 0xE0, 7, 0, 0xE8, 7, 0, 0xF0, 7, 0, 0x00]);
+
+        // 11: Cancellation: pre-canceled Query/Execute/Reader + mid-read CTS firing (Attention ack)
+        WriteSeed(dir, "11_cancel_precanceled_and_midread.bin",
+            [0x11, 0x01, 8, 0, 0x00, 8, 0, 0x04, 8, 0, 0x08, 8, 11, 0x05, 8, 11, 0x25]);
+
+        // 12: Cancellation: ExecuteReaderAsync 2nd ReadAsync canceled + StreamAsync mid-read cancel
+        WriteSeed(dir, "12_cancel_reader_and_stream.bin",
+            [0x12, 0x00, 8, 11, 0x02, 8, 3, 0x02, 8, 11, 0x07, 8, 2, 0x0B]);
+
+        // 13: Dual-slot pool contention (MaxSize=2), PoolWaiter cancellation & handoff
+        WriteSeed(dir, "13_dual_slot_pool_contention.bin",
+            [0x64, 0x00, 9, 0, 0, 9, 2, 1, 9, 6, 2, 9, 12, 0]);
+
+        // 14: MsSqlCommandGate contention (open reader + canceled waiter + queued waiter handoff)
+        WriteSeed(dir, "14_command_gate_contention.bin",
+            [0x43, 0x00, 10, 11, 0, 10, 2, 1, 10, 6, 0, 10, 13, 0]);
+
+        // 15: Non-fatal sev 16 errors across all ops + fatal sev 20 on QueryAsync/ExecuteAsync
+        WriteSeed(dir, "15_errors_sev16_and_sev20.bin",
+            [0x55, 0x02, 0, 6, 0, 1, 6, 1, 2, 6, 0, 3, 6, 1, 0, 9, 0, 2, 9, 1]);
+
+        // 16: ENVCHANGE Database, dynamic PacketSize (1024/4096), unexpected BeginTransaction eviction
+        WriteSeed(dir, "16_envchange_db_pktsize_unexpected_tx.bin",
+            [0x42, 0x01, 4, 4, 0, 0, 5, 0, 1, 5, 1, 0, 15, 0, 1, 15, 2]);
+
+        // 17: Protocol faults: mid-message truncation (12), corrupt token (13), bad type & header len (14)
+        WriteSeed(dir, "17_protocol_faults_eviction.bin",
+            [0x33, 0x00, 0, 12, 0, 0, 13, 0, 0, 14, 0, 3, 14, 1]);
+
+        // 18: Attention faults on early reader dispose (trailing token after ack, dropped ack)
+        WriteSeed(dir, "18_attention_faults.bin",
+            [0x32, 0x00, 3, 11, 0xD0, 3, 11, 0xE0, 3, 2, 0xD1, 3, 11, 0x01]);
+
+        // 19: Deferred lease disposal + CleanAsync + skippable tokens (ORDER/TABNAME/COLINFO/INFO)
+        WriteSeed(dir, "19_deferred_lease_clean_skippable.bin",
+            [0x43, 0x00, 11, 10, 0, 11, 3, 1, 11, 11, 0, 0, 10, 0]);
+
+        // 20: Mega 12-operation sequence exercising all 12 ops under 3B chunking & 16B server packets
+        WriteSeed(dir, "20_mega_12ops_tiny_framing.bin",
+            [
+                0x01, 0x08,
+                0, 0, 1,
+                1, 3, 2,
+                2, 4, 1,
+                3, 11, 2,
+                4, 2, 1,
+                5, 11, 0x06,
+                6, 0, 0x00,
+                7, 0, 0x02,
+                8, 11, 0x05,
+                9, 0, 0,
+                10, 11, 0,
+                11, 10, 0,
+            ]);
+    }
+
+    private static void GenerateDifferentialSeeds(string dir)
+    {
+        // Mode 0 (0x00): Raw UTF-8 KV connection strings
+        WriteSeed(dir, "cs_raw_basic.bin",
+            Prepend(0x00, "Server=localhost;Database=master;User ID=sa;Password=Secret123!;Encrypt=true;TrustServerCertificate=false"u8));
+        WriteSeed(dir, "cs_raw_tcp_ipv6_port.bin",
+            Prepend(0x00, "Data Source=tcp:[::1],14330;Initial Catalog=appdb;UID=admin;PWD=p@ss;Encrypt=strict"u8));
+        WriteSeed(dir, "cs_raw_single_quotes.bin",
+            Prepend(0x00, "Server='db.example.com,1434';Database='my;db=1';User ID='o''brien';Password='a''b;c=d';Application Name='app ''1'''"u8));
+        WriteSeed(dir, "cs_raw_double_quotes.bin",
+            Prepend(0x00, "Address=\"127.0.0.1,1433\";Initial Catalog=\"db\"\"name;x\";UID=\"user \"\"1\"\"\";PWD=\"p\"\"w=1;2\";Encrypt=optional"u8));
+        WriteSeed(dir, "cs_raw_spaces_aliases.bin",
+            Prepend(0x00, "  Network Address = tcp:sql.internal , 5000 ; Database = prod ; User ID = sa ; PWD = pass ; Trust Server Certificate = yes ; App = apex-test ; Connect Timeout = 30 "u8));
+        WriteSeed(dir, "cs_raw_empty_values.bin",
+            Prepend(0x00, "Server=localhost;Database=;User ID=sa;Password=;Application Name="u8));
+        WriteSeed(dir, "cs_raw_brace_quoted.bin",
+            Prepend(0x00, "Server=localhost;Password={a}}b;c};Database=db"u8));
+        WriteSeed(dir, "cs_raw_named_instance.bin",
+            Prepend(0x00, "Server=localhost\\SQLEXPRESS;Database=test;User ID=sa;Password=pw"u8));
+
+        // Mode 1 (0x01): Structured KV connection string generator
+        WriteSeed(dir, "cs_struct_mixed1.bin", [0x01, 4, 0, 0, 0x11, 0x05, 0x99, 1, 1, 1, 4, 0, 1, 2, 3, 0, 2, 2, 5, 4, 5, 6, 7, 8, 1, 3, 2, 6, 9, 10, 11, 12, 13, 14]);
+        WriteSeed(dir, "cs_struct_mixed2.bin", [0x01, 5, 0, 0, 0x19, 0x38, 0x06, 0, 4, 0, 0, 6, 1, 5, 0, 1, 2, 0, 6, 1, 0, 3, 1, 2, 3, 1, 7, 0, 0x00, 0x04, 0, 8, 0, 0, 15]);
+        WriteSeed(dir, "cs_struct_quotes.bin", [0x01, 3, 1, 1, 0, 1, 8, 11, 12, 13, 14, 15, 16, 17, 18, 0, 2, 2, 0, 7, 13, 14, 15, 16, 17, 18, 19, 1, 3, 1, 1, 6, 12, 13, 14, 15, 16, 17]);
+        WriteSeed(dir, "cs_struct_tcp_ipv6.bin", [0x01, 2, 0, 1, 0x19, 0x55, 0x05, 1, 1, 0, 0, 3, 0, 1, 2, 0, 4, 0, 6]);
+
+        // Mode 2 (0x02 / 0x06): DecimalN & NumericN vs System.Data.SqlTypes.SqlDecimal
+        // Layout: [control][rawPrec-1][scale][flags(bit0=pos, bits1..2=magWords-1)][d1..d4 LE]
+        WriteSeed(dir, "dec_small_pos.bin", [0x02, 8, 2, 0x01, 0x39, 0x30, 0x00, 0x00]);
+        WriteSeed(dir, "dec_neg_96bit.bin", [0x06, 27, 6, 0x04, 0x78, 0x56, 0x34, 0x12, 0xF0, 0xDE, 0xBC, 0x9A, 0x11, 0x22, 0x33, 0x00]);
+        WriteSeed(dir, "dec_max_decimal_p29.bin", [0x02, 28, 0, 0x05, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        WriteSeed(dir, "dec_overflow_16byte.bin", [0x02, 37, 0, 0x07, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00]);
+        WriteSeed(dir, "dec_scale_over28.bin", [0x06, 37, 30, 0x01, 0x2A, 0x00, 0x00, 0x00]);
+
+        // Mode 2 sub-mode 2 (0x0A): Money8 (swapped hi/lo) & Money4 vs SqlMoney
+        WriteSeed(dir, "money_extremes.bin", [0x0A, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]);
+        WriteSeed(dir, "money_typical.bin", [0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0, 0xD8, 0xFF, 0xFF, 0x10, 0x27, 0x00, 0x00]);
+
+        // Mode 2 sub-mode 3 (0x0E): Temporal (DateTime vs SqlDateTime, SmallDateTime, Date, Time, DateTime2, DateTimeOffset) + Guid
+        WriteSeed(dir, "temporal_guid_all.bin",
+            [
+                0x0E,
+                0x10, 0x27, 0x00, 0x00, 0xFF, 0x87, 0x8B, 0x01, // legacy DateTime
+                0x64, 0x00, 0x90, 0x01, // SmallDateTime
+                0x50, 0xC3, 0x0B, 0x00, // Date
+                0x07, 0x01, 0x02, 0x03, 0x04, 0x05, 0x00, 0x00, 0x00, // Time scale=7 + units
+                0x50, 0xC3, 0x0B, 0x00, 0x2C, 0x01, // DateTime2 day + DTO offset
+                0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, // Guid
+            ]);
+
+        // Mode 3 (0x07 / 0x03): TdsRequestWriter -> MsSqlRowDecoder round-trip across ALL CLR types
+        var sweep1 = new byte[128];
+        sweep1[0] = 0x07;
+        for (var i = 1; i < sweep1.Length; i++)
+        {
+            sweep1[i] = (byte)(i * 37 + 11);
+        }
+
+        WriteSeed(dir, "rt_all16_sweep1.bin", sweep1);
+
+        var sweep2 = new byte[128];
+        Array.Fill(sweep2, (byte)0xFF);
+        sweep2[0] = 0x07;
+        WriteSeed(dir, "rt_all16_sweep2_extremes.bin", sweep2);
+
+        // PLP large string (16), large byte[] (17), sbyte (18), TimeSpan (19)
+        WriteSeed(dir, "rt_plp_and_extra_types.bin",
+            [0x03, 3, 16, 17, 5, 17, 23, 0x5A, 18, 0x80, 19, 0x11, 0x22, 0x33, 0x44, 0x00, 0x00, 0x00, 0x00]);
+
+        // Int128 (20), decimal (7), DateTimeOffset (12), Unicode string w/ surrogates (13)
+        WriteSeed(dir, "rt_int128_dec_dto_unicode.bin",
+            [
+                0x03, 3,
+                20, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA, 0x99, 0x88, 0x01, 0x02, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 1,
+                7, 0x39, 0x30, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0D,
+                12, 0x10, 0x27, 0x00, 0x00, 0x00, 0x10, 0x20, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+                13, 10, 65, 130, 210, 245, 246, 20, 150, 220, 250, 10,
+            ]);
     }
 
     // --- Wire payload builders ---

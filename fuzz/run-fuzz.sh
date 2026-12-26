@@ -91,7 +91,7 @@ run_driver() {
   rm -rf "$raw_dir" "$inst_dir"
   mkdir -p "$raw_dir" "$inst_dir"
   flock /tmp/apex-dotnet-build.lock \
-    "$DOTNET_BIN" publish "$csproj" -c Release -o "$raw_dir" --nologo
+    "$DOTNET_BIN" publish "$csproj" -c Release -o "$raw_dir" --nologo -p:UseSharedCompilation=false -nodeReuse:false
 
   cp -a "$raw_dir/." "$inst_dir/"
 
@@ -203,7 +203,11 @@ run_driver() {
 
   echo ""
   echo "=== [$drv] Summary ($summary_file) ==="
-  column -t -s $'\t' "$summary_file" || cat "$summary_file"
+  if command -v column >/dev/null 2>&1; then
+    column -t -s $'\t' "$summary_file"
+  else
+    cat "$summary_file"
+  fi
   return $any_finding
 }
 

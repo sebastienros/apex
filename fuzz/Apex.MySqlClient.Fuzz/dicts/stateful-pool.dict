@@ -1,0 +1,78 @@
+# Stateful MySQL pool & protocol-sync action tokens
+# Config headers (cfg0, cfg1) covering chunking, DeprecateEof, prepared cache, pipelining, cancellation
+"\x04\x00"
+"\x01\x10"
+"\x06\x10"
+"\x0C\x00"
+"\x1C\x10"
+"\x26\x10"
+"\x4C\x00"
+"\x84\x18"
+"\xFF\x5D"
+# Op triples: (opByte, respByte, argByte)
+# Text query / multi-result / rich rows
+"\x00\x30\x02"
+"\x00\x22\x00"
+"\x00\x23\x01"
+"\x00\x2F\x03"
+# Parameterized query + LRU cache rotation + 1243/1615 re-prepare
+"\x01\x20\x00"
+"\x01\x20\x01"
+"\x01\x20\x02"
+"\x01\x08\x00"
+"\x01\x08\x01"
+# ExecuteAsync (text & param) + OkNoAutoCommit
+"\x02\x04\x41"
+"\x02\x05\x00"
+"\x03\x04\x02"
+# ExecuteReaderAsync early dispose (0, 1, partial rows) + cancel after read
+"\x04\x50\x00"
+"\x04\x50\x01"
+"\x84\x50\x03"
+"\x04\x47\x09"
+# ExecuteResultReaderAsync multi-result + ADO.NET MySqlDbDataReader
+"\x05\x32\x51"
+"\x05\x33\xC1"
+"\x05\x22\x90"
+# StreamAsync early break
+"\x06\x50\x11"
+"\x86\x50\x29"
+# Prepared statement reuse, CollectAsync, ExecuteBatchAsync, dispose-lease-first
+"\x07\x20\x00"
+"\x07\x20\x42"
+"\x07\x04\x03"
+"\x07\x06\x47"
+# Cursor partial fetch & early dispose
+"\x08\x60\x00"
+"\x08\x60\x45"
+# Transactions: commit, rollback, auto-rollback, raw uncommitted leak, commit error
+"\x09\x10\x00"
+"\x09\x10\x01"
+"\x09\x10\x02"
+"\x09\x10\x42"
+"\x09\x10\x23"
+"\x09\x10\x10"
+# Ping & ResetConnection
+"\x0A\x04\x00"
+"\x0B\x04\x00"
+# Pool contention & waiters (cancel, healthy handoff, broken handoff, queue full)
+"\x0C\x00\x00"
+"\x0C\x00\x01"
+"\x0C\x00\x02"
+"\x0C\x00\x05"
+# Pipelined burst (healthy, non-fatal err, fatal err, truncation)
+"\x0D\x10\x02"
+"\x0D\x06\x06"
+"\x0D\x09\x06"
+"\x0D\x0B\x02"
+# Fault injections & cancellations
+"\x00\x09\x00"
+"\x00\x0A\x00"
+"\x00\x0B\x00"
+"\x00\x0C\x02"
+"\x00\x3D\x01"
+"\x00\x3D\x05"
+"\x00\x0E\x00"
+# Transaction with nested reader & CleanAsync
+"\x0E\x30\x03"
+"\x0F\x00\x00"

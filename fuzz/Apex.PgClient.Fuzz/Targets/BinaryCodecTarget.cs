@@ -22,22 +22,7 @@ internal static class BinaryCodecTarget
         {
             if (selector < FuzzHelpers.AllOids.Length)
             {
-                var oid = FuzzHelpers.AllOids[selector];
-                // Explicit documented OverflowException contract for timestamp/time ticks * 10 (PgReviewBugFixTests).
-                if (oid is 1083 or 1114 or 1184 or 1266 or 1183 or 1115 or 1185 or 1270)
-                {
-                    try
-                    {
-                        _ = PgBinaryCodec.Decode(oid, memory);
-                    }
-                    catch (OverflowException)
-                    {
-                    }
-                }
-                else
-                {
-                    _ = PgBinaryCodec.Decode(oid, memory);
-                }
+                DecodeOid(FuzzHelpers.AllOids[selector], memory);
             }
             else
             {
@@ -119,7 +104,7 @@ internal static class BinaryCodecTarget
                         if (payload.Length >= 4)
                         {
                             var arbitraryOid = BinaryPrimitives.ReadUInt32BigEndian(payload);
-                            _ = PgBinaryCodec.Decode(arbitraryOid, memory.AsMemory(4));
+                            DecodeOid(arbitraryOid, memory.AsMemory(4));
                         }
 
                         break;
@@ -140,6 +125,25 @@ internal static class BinaryCodecTarget
         }
         catch (JsonException)
         {
+        }
+    }
+
+    private static void DecodeOid(uint oid, ReadOnlyMemory<byte> memory)
+    {
+        // Explicit documented OverflowException contract for timestamp/time ticks * 10 (PgReviewBugFixTests).
+        if (oid is 1083 or 1114 or 1184 or 1266 or 1183 or 1115 or 1185 or 1270)
+        {
+            try
+            {
+                _ = PgBinaryCodec.Decode(oid, memory);
+            }
+            catch (OverflowException)
+            {
+            }
+        }
+        else
+        {
+            _ = PgBinaryCodec.Decode(oid, memory);
         }
     }
 

@@ -18,6 +18,8 @@ internal static class Program
         ("scram-auth", ScramAuthTarget.Run),
         ("sql-text", SqlTextTarget.Run),
         ("wire-session", WireSessionTarget.Run),
+        ("stateful-pool", StatefulPoolTarget.Run),
+        ("differential", DifferentialTarget.Run),
     ];
 
     public static int Main(string[] args)
