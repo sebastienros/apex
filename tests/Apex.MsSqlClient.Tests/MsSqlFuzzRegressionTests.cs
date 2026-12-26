@@ -924,6 +924,131 @@ public sealed class MsSqlFuzzRegressionTests
         Assert.AreEqual(MsSqlEncryptionMode.Optional, uriAliases.EncryptionMode);
     }
 
+    [TestMethod]
+    public async Task CommandGateConcurrentAcquireReleaseNeverDeadlocksOrViolatesMutualExclusion()
+    {
+        MsSqlCommandGate gate = new(queueCapacity: 64, abortTransport: static () => { });
+        var activeOwners = 0;
+        var mutualExclusionViolations = 0;
+
+        for (var round = 0; round < 200; round++)
+        {
+            using CancellationTokenSource cancelCts = new();
+            var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks = new Task[4];
+            for (var i = 0; i < tasks.Length; i++)
+            {
+                var worker = i;
+                tasks[i] = Task.Run(async () =>
+                {
+                    await start.Task.ConfigureAwait(false);
+                    for (var step = 0; step < 25; step++)
+                    {
+                        var token = worker == 1 && (step & 3) == 0 ? cancelCts.Token : CancellationToken.None;
+                        var acquired = false;
+                        try
+                        {
+                            if ((worker & 1) == 0 && !token.CanBeCanceled && gate.TryAcquire())
+                            {
+                                acquired = true;
+                            }
+                            else
+                            {
+                                var acquireTask = gate.AcquireAsync(token);
+                                if (worker == 1 && (step & 3) == 0)
+                                {
+                                    cancelCts.Cancel();
+                                }
+
+                                await acquireTask.ConfigureAwait(false);
+                                acquired = true;
+                            }
+
+                            var owners = Interlocked.Increment(ref activeOwners);
+                            if (owners != 1)
+                            {
+                                Interlocked.Increment(ref mutualExclusionViolations);
+                            }
+
+                            Thread.SpinWait(10);
+                            Interlocked.Decrement(ref activeOwners);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                        }
+                        finally
+                        {
+                            if (acquired)
+                            {
+                                gate.Release();
+                            }
+                        }
+                    }
+                });
+            }
+
+            start.SetResult();
+            await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+
+        Assert.AreEqual(0, Volatile.Read(ref mutualExclusionViolations));
+        Assert.AreEqual(0, Volatile.Read(ref activeOwners));
+        Assert.IsTrue(gate.TryAcquire());
+        gate.Release();
+    }
+
+    [TestMethod]
+    public async Task CommandGateConcurrentCloseWithTryAcquireAndReleaseNeverHangs()
+    {
+        for (var round = 0; round < 100; round++)
+        {
+            MsSqlCommandGate gate = new(queueCapacity: 16, abortTransport: static () => { });
+            var stopWorkers = 0;
+            var worker1 = Task.Run(async () =>
+            {
+                while (Volatile.Read(ref stopWorkers) == 0)
+                {
+                    if (gate.TryAcquire())
+                    {
+                        Thread.SpinWait(5);
+                        gate.Release();
+                    }
+                    else
+                    {
+                        try
+                        {
+                            await gate.AcquireAsync(CancellationToken.None).ConfigureAwait(false);
+                            gate.Release();
+                        }
+                        catch (ObjectDisposedException)
+                        {
+                            break;
+                        }
+                    }
+                }
+            });
+
+            var worker2 = Task.Run(() =>
+            {
+                while (Volatile.Read(ref stopWorkers) == 0)
+                {
+                    if (gate.TryAcquire())
+                    {
+                        Thread.SpinWait(5);
+                        gate.Release();
+                    }
+                }
+            });
+
+            Thread.SpinWait(50);
+            await gate.CloseAsync(TimeSpan.FromSeconds(5)).AsTask().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            Volatile.Write(ref stopWorkers, 1);
+            await Task.WhenAll(worker1, worker2).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            Assert.IsFalse(gate.WasAbortedOnClose);
+            Assert.IsTrue(gate.IsStopped);
+        }
+    }
+
     private static MsSqlConnectOptions CreateTestOptions(int port) =>
         new()
         {

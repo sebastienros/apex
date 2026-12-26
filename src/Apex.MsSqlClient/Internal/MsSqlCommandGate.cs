@@ -65,28 +65,41 @@ internal sealed class MsSqlCommandGate
         Waiter waiter;
         lock (_gate)
         {
-            var state = Volatile.Read(ref _state);
-            if (state < 0 || state == Draining)
+            while (true)
             {
-                return ValueTask.FromException(GetTerminalError());
-            }
+                var state = Volatile.Read(ref _state);
+                if (state < 0 || state == Draining)
+                {
+                    return ValueTask.FromException(GetTerminalError());
+                }
 
-            if (state == Idle)
-            {
-                Volatile.Write(ref _state, Busy);
-                return ValueTask.CompletedTask;
-            }
+                if (state == Idle)
+                {
+                    if (Interlocked.CompareExchange(ref _state, Busy, Idle) == Idle)
+                    {
+                        return ValueTask.CompletedTask;
+                    }
 
-            var waiters = _waiters ??= new Queue<Waiter>(4);
-            if (waiters.Count >= _queueCapacity)
-            {
-                return ValueTask.FromException(
-                    new InvalidOperationException("The SQL Server connection command queue is full."));
-            }
+                    continue;
+                }
 
-            Volatile.Write(ref _state, BusyWithWaiters);
-            waiter = Waiter.Rent(cancellationToken);
-            waiters.Enqueue(waiter);
+                var waiters = _waiters ??= new Queue<Waiter>(4);
+                if (waiters.Count >= _queueCapacity)
+                {
+                    return ValueTask.FromException(
+                        new InvalidOperationException("The SQL Server connection command queue is full."));
+                }
+
+                if (state == Busy &&
+                    Interlocked.CompareExchange(ref _state, BusyWithWaiters, Busy) != Busy)
+                {
+                    continue;
+                }
+
+                waiter = Waiter.Rent(cancellationToken);
+                waiters.Enqueue(waiter);
+                break;
+            }
         }
 
         return waiter.Task;
@@ -170,26 +183,45 @@ internal sealed class MsSqlCommandGate
         TaskCompletionSource? drainCompleted;
         lock (_gate)
         {
-            var state = Volatile.Read(ref _state);
-            if (state == Closed)
+            while (true)
             {
-                return ValueTask.CompletedTask;
+                var state = Volatile.Read(ref _state);
+                if (state == Closed)
+                {
+                    return ValueTask.CompletedTask;
+                }
+
+                Interlocked.CompareExchange(
+                    ref _terminalError,
+                    new ObjectDisposedException(nameof(MsSqlConnection)),
+                    null);
+
+                if (state == Idle)
+                {
+                    if (Interlocked.CompareExchange(ref _state, Closed, Idle) == Idle)
+                    {
+                        return ValueTask.CompletedTask;
+                    }
+
+                    continue;
+                }
+
+                if (state == Busy)
+                {
+                    if (Interlocked.CompareExchange(ref _state, Draining, Busy) != Busy)
+                    {
+                        continue;
+                    }
+                }
+                else
+                {
+                    Volatile.Write(ref _state, Draining);
+                }
+
+                drainCompleted = _drainCompleted ??= new TaskCompletionSource(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                break;
             }
-
-            Interlocked.CompareExchange(
-                ref _terminalError,
-                new ObjectDisposedException(nameof(MsSqlConnection)),
-                null);
-
-            if (state == Idle)
-            {
-                Volatile.Write(ref _state, Closed);
-                return ValueTask.CompletedTask;
-            }
-
-            Volatile.Write(ref _state, Draining);
-            drainCompleted = _drainCompleted ??= new TaskCompletionSource(
-                TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         return WaitForDrainAsync(drainCompleted.Task, closeTimeout);
@@ -217,10 +249,9 @@ internal sealed class MsSqlCommandGate
         bool wasActive;
         lock (_gate)
         {
-            wasActive = Volatile.Read(ref _state) > 0;
             Interlocked.CompareExchange(ref _terminalError, error, null);
             terminalError = _terminalError!;
-            Volatile.Write(ref _state, Closed);
+            wasActive = Interlocked.Exchange(ref _state, Closed) > 0;
             drainCompleted = _drainCompleted;
             if (_waiters is { Count: > 0 } waiters)
             {
