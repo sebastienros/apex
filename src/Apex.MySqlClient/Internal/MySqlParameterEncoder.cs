@@ -294,14 +294,23 @@ internal static class MySqlParameterEncoder
             return;
         }
 
-        var absolute = value < TimeSpan.Zero ? value.Negate() : value;
-        var microseconds = absolute.Ticks % TimeSpan.TicksPerSecond / 10;
+        var negative = value.Ticks < 0;
+        var absTicks = negative ? unchecked((ulong)(-value.Ticks)) : (ulong)value.Ticks;
+        var days = absTicks / (ulong)TimeSpan.TicksPerDay;
+        var rem = absTicks % (ulong)TimeSpan.TicksPerDay;
+        var hours = rem / (ulong)TimeSpan.TicksPerHour;
+        rem %= (ulong)TimeSpan.TicksPerHour;
+        var minutes = rem / (ulong)TimeSpan.TicksPerMinute;
+        rem %= (ulong)TimeSpan.TicksPerMinute;
+        var seconds = rem / (ulong)TimeSpan.TicksPerSecond;
+        var microseconds = (rem % (ulong)TimeSpan.TicksPerSecond) / (ulong)TimeSpan.TicksPerMicrosecond;
+
         writer.WriteByte(microseconds != 0 ? (byte)12 : (byte)8);
-        writer.WriteByte(value < TimeSpan.Zero ? (byte)1 : (byte)0);
-        writer.WriteUInt32((uint)absolute.Days);
-        writer.WriteByte((byte)absolute.Hours);
-        writer.WriteByte((byte)absolute.Minutes);
-        writer.WriteByte((byte)absolute.Seconds);
+        writer.WriteByte(negative ? (byte)1 : (byte)0);
+        writer.WriteUInt32((uint)days);
+        writer.WriteByte((byte)hours);
+        writer.WriteByte((byte)minutes);
+        writer.WriteByte((byte)seconds);
         if (microseconds != 0)
         {
             writer.WriteUInt32((uint)microseconds);
