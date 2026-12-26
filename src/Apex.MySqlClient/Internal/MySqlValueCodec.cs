@@ -155,16 +155,26 @@ internal static class MySqlValueCodec
         var hour = value.Length > 4 ? value[4] : 0;
         var minute = value.Length > 5 ? value[5] : 0;
         var second = value.Length > 6 ? value[6] : 0;
-        var microseconds = value.Length >= 11
-          ? checked((int)BinaryPrimitives.ReadUInt32LittleEndian(value[7..]))
-          : 0;
+        var rawMicroseconds = value.Length >= 11
+          ? BinaryPrimitives.ReadUInt32LittleEndian(value[7..])
+          : 0u;
+        if (rawMicroseconds > 999_999)
+        {
+            throw new FormatException($"Invalid MySQL DATETIME value '{Describe(value)}'.");
+        }
+
         if (year == 0 && month == 0 && day == 0)
         {
+            if (hour > 23 || minute > 59 || second > 59)
+            {
+                throw new FormatException($"Invalid MySQL DATETIME value '{Describe(value)}'.");
+            }
+
             isZero = true;
             return default;
         }
 
-        return CreateDateTime(value, year, month, day, hour, minute, second, microseconds);
+        return CreateDateTime(value, year, month, day, hour, minute, second, (int)rawMicroseconds);
     }
 
     /// <summary>Reads the binary protocol TIME encoding.</summary>
@@ -186,10 +196,46 @@ internal static class MySqlValueCodec
         int minutes = value[6];
         int seconds = value[7];
         var microseconds = value.Length == 12
-          ? checked((int)BinaryPrimitives.ReadUInt32LittleEndian(value[8..]))
-          : 0;
-        TimeSpan result = new(checked((int)days), hours, minutes, seconds, 0, microseconds);
-        return negative ? result.Negate() : result;
+          ? BinaryPrimitives.ReadUInt32LittleEndian(value[8..])
+          : 0u;
+        if (hours > 23 || minutes > 59 || seconds > 59 || microseconds > 999_999)
+        {
+            throw new FormatException($"Invalid MySQL binary TIME value '{Describe(value)}'.");
+        }
+
+        const ulong maxPositiveTicks = (ulong)long.MaxValue;
+        const ulong maxNegativeTicks = 1UL << 63;
+        const ulong maxDays = maxNegativeTicks / (ulong)TimeSpan.TicksPerDay;
+        if (days > maxDays)
+        {
+            throw new FormatException($"Invalid MySQL binary TIME value '{Describe(value)}'.");
+        }
+
+        var totalTicks =
+          ((ulong)days * (ulong)TimeSpan.TicksPerDay) +
+          ((ulong)hours * (ulong)TimeSpan.TicksPerHour) +
+          ((ulong)minutes * (ulong)TimeSpan.TicksPerMinute) +
+          ((ulong)seconds * (ulong)TimeSpan.TicksPerSecond) +
+          ((ulong)microseconds * (ulong)TimeSpan.TicksPerMicrosecond);
+
+        if (negative)
+        {
+            if (totalTicks > maxNegativeTicks)
+            {
+                throw new FormatException($"Invalid MySQL binary TIME value '{Describe(value)}'.");
+            }
+
+            return totalTicks == maxNegativeTicks
+              ? TimeSpan.MinValue
+              : new TimeSpan(-(long)totalTicks);
+        }
+
+        if (totalTicks > maxPositiveTicks)
+        {
+            throw new FormatException($"Invalid MySQL binary TIME value '{Describe(value)}'.");
+        }
+
+        return new TimeSpan((long)totalTicks);
     }
 
     internal static string Describe(ReadOnlySpan<byte> value)

@@ -983,12 +983,12 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
         {
             _ = EnsureType(ordinal, column, requestedType, MySqlType.Bit);
             var bytes = GetRequiredField(row, ordinal);
-            int bitCount = checked((int)metadata.ColumnLength);
-            if (bitCount is < 0 or > 64)
+            if (metadata.ColumnLength > 64)
             {
                 throw CannotRead(column, requestedType);
             }
 
+            int bitCount = (int)metadata.ColumnLength;
             ulong bitValue = MySqlValueCodec.ParseBit(bytes);
             var bits = new BitArray(bitCount);
             for (var i = 0; i < bitCount; i++)
@@ -2204,7 +2204,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(int))
         {
-            var decoded = json.TryGetInt32(out var parsed)
+            var decoded = json.ValueKind == JsonValueKind.Number && json.TryGetInt32(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<int, T>(decoded);
@@ -2212,7 +2212,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(int?))
         {
-            int? decoded = json.TryGetInt32(out var parsed)
+            int? decoded = json.ValueKind == JsonValueKind.Number && json.TryGetInt32(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<int?, T>(decoded);
@@ -2220,7 +2220,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(long))
         {
-            var decoded = json.TryGetInt64(out var parsed)
+            var decoded = json.ValueKind == JsonValueKind.Number && json.TryGetInt64(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<long, T>(decoded);
@@ -2228,7 +2228,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(long?))
         {
-            long? decoded = json.TryGetInt64(out var parsed)
+            long? decoded = json.ValueKind == JsonValueKind.Number && json.TryGetInt64(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<long?, T>(decoded);
@@ -2236,7 +2236,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(float))
         {
-            var decoded = json.TryGetSingle(out var parsed)
+            var decoded = json.ValueKind == JsonValueKind.Number && json.TryGetSingle(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<float, T>(decoded);
@@ -2244,7 +2244,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(float?))
         {
-            float? decoded = json.TryGetSingle(out var parsed)
+            float? decoded = json.ValueKind == JsonValueKind.Number && json.TryGetSingle(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<float?, T>(decoded);
@@ -2252,7 +2252,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(double))
         {
-            var decoded = json.TryGetDouble(out var parsed)
+            var decoded = json.ValueKind == JsonValueKind.Number && json.TryGetDouble(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<double, T>(decoded);
@@ -2260,7 +2260,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(double?))
         {
-            double? decoded = json.TryGetDouble(out var parsed)
+            double? decoded = json.ValueKind == JsonValueKind.Number && json.TryGetDouble(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<double?, T>(decoded);
@@ -2268,7 +2268,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(decimal))
         {
-            var decoded = json.TryGetDecimal(out var parsed)
+            var decoded = json.ValueKind == JsonValueKind.Number && json.TryGetDecimal(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<decimal, T>(decoded);
@@ -2276,7 +2276,7 @@ internal sealed class MySqlRowDecoder : ISqlRowDecoder
 
         if (typeof(T) == typeof(decimal?))
         {
-            decimal? decoded = json.TryGetDecimal(out var parsed)
+            decimal? decoded = json.ValueKind == JsonValueKind.Number && json.TryGetDecimal(out var parsed)
               ? parsed
               : throw JsonCastException<T>(ordinal);
             return Cast<decimal?, T>(decoded);

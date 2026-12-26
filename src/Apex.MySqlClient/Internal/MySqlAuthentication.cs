@@ -103,19 +103,26 @@ internal static class MySqlAuthentication
             obfuscated[i] ^= nonce[i % nonce.Length];
         }
 
-        using RSA rsa = RSA.Create();
         try
         {
-            rsa.ImportFromPem(publicKeyPem);
-        }
-        catch (ArgumentException exception)
-        {
-            throw new InvalidDataException("The MySQL server sent an invalid RSA public key.", exception);
-        }
+            using RSA rsa = RSA.Create();
+            try
+            {
+                rsa.ImportFromPem(publicKeyPem);
+            }
+            catch (Exception exception) when (exception is ArgumentException or CryptographicException)
+            {
+                throw new InvalidDataException("The MySQL server sent an invalid RSA public key.", exception);
+            }
 
-        try
-        {
-            return rsa.Encrypt(obfuscated, RSAEncryptionPadding.OaepSHA1);
+            try
+            {
+                return rsa.Encrypt(obfuscated, RSAEncryptionPadding.OaepSHA1);
+            }
+            catch (CryptographicException exception)
+            {
+                throw new InvalidDataException("The MySQL server sent an invalid RSA public key.", exception);
+            }
         }
         finally
         {
