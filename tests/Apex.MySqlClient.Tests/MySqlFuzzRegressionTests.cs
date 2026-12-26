@@ -1,4 +1,8 @@
+using System.Buffers.Binary;
 using System.Collections;
+using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using Apex.MySqlClient.Internal;
@@ -210,6 +214,426 @@ public sealed class MySqlFuzzRegressionTests
             writer.Release();
         }
     }
+
+    // --- Bug 7: Pool poisoning / protocol desync on fatal wire error + concurrent cancellation ---
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task StreamingReaderFatalWireErrorWithConcurrentCancellationEvictsConnectionFromPool(
+        bool closeSocketMidPacket)
+    {
+        var rowReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelTriggered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedCount = 0;
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            // Connection 1: serves 1 row, then faults while the client's CancellationToken is canceled.
+            using (var client1 = await listener.AcceptTcpClientAsync().ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref acceptedCount);
+                await using var stream1 = client1.GetStream();
+                await CompleteServerHandshakeAsync(stream1).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream1).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream1, 1, [1]).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream1, 2, BuildSimpleColumnDef("id", MySqlType.Long)).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream1, 3, BuildSingleTextFieldRow("1"u8.ToArray())).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream1, 4, BuildSingleTextFieldRow("2"u8.ToArray())).ConfigureAwait(false);
+
+                await cancelTriggered.Task.ConfigureAwait(false);
+                if (closeSocketMidPacket)
+                {
+                    // Partial 2-byte header followed by immediate TCP FIN -> EndOfStreamException
+                    await stream1.WriteAsync(new byte[] { 0x08, 0x00 }).ConfigureAwait(false);
+                    client1.Client.Shutdown(SocketShutdown.Send);
+                }
+                else
+                {
+                    // Malformed row length prefix (claims 9 bytes, sends 2) + extra unread bytes on open socket
+                    await WriteServerPacketAsync(stream1, 5, [0x09, (byte)'x', (byte)'y']).ConfigureAwait(false);
+                    await WriteServerPacketAsync(stream1, 6, BuildSingleTextFieldRow("999"u8.ToArray())).ConfigureAwait(false);
+                    await WriteServerPacketAsync(stream1, 7, BuildFinalOk()).ConfigureAwait(false);
+                }
+
+                await rowReceived.Task.ConfigureAwait(false);
+            }
+
+            // Connection 2: fresh connection opened after pool evicts connection 1.
+            using (var client2 = await listener.AcceptTcpClientAsync().ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref acceptedCount);
+                await using var stream2 = client2.GetStream();
+                await CompleteServerHandshakeAsync(stream2).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream2).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 1, [1]).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 2, BuildSimpleColumnDef("sentinel", MySqlType.Long)).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 3, BuildSingleTextFieldRow("424242"u8.ToArray())).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 4, BuildFinalOk()).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream2).ConfigureAwait(false); // COM_QUIT
+            }
+        });
+
+        var options = new MySqlConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            Username = "root",
+            Password = "pass",
+            SslMode = MySqlSslMode.Disabled,
+            QueryCancellation = MySqlQueryCancellation.Disabled,
+        };
+
+        await using var pool = MySqlPool.Create(options, new SqlPoolOptions { MaximumSize = 1 });
+        using var cts = new CancellationTokenSource();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var row in pool.StreamAsync("SELECT id FROM t", default, fetchSize: 1, cts.Token)
+                .ConfigureAwait(false))
+            {
+                Assert.AreEqual(1, row.GetInt32(0));
+                await cts.CancelAsync().ConfigureAwait(false);
+                cancelTriggered.TrySetResult();
+            }
+        }).ConfigureAwait(false);
+
+        rowReceived.TrySetResult();
+
+        // Connection 1 MUST have been evicted rather than returned to the pool with unread/corrupt wire state.
+        var sentinel = await pool.QueryAsync("SELECT 424242").ConfigureAwait(false);
+        Assert.AreEqual(1, sentinel.Count);
+        Assert.AreEqual(424242, sentinel[0].GetInt32(0));
+        Assert.AreEqual(2, Volatile.Read(ref acceptedCount));
+
+        await pool.DisposeAsync().ConfigureAwait(false);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task QueryAsyncFatalWireErrorWithConcurrentCancellationEvictsConnectionFromPool()
+    {
+        var readyToCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseServer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedCount = 0;
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using (var client1 = await listener.AcceptTcpClientAsync().ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref acceptedCount);
+                await using var stream1 = client1.GetStream();
+                await CompleteServerHandshakeAsync(stream1).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream1).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream1, 1, [1]).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream1, 2, BuildSimpleColumnDef("id", MySqlType.Long)).ConfigureAwait(false);
+                readyToCancel.TrySetResult();
+
+                await cancelCompleted.Task.ConfigureAwait(false);
+                // Corrupt row packet + trailing unread packet on an otherwise open TCP socket -> InvalidDataException
+                await WriteServerPacketAsync(stream1, 3, [0x09, (byte)'a']).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream1, 4, BuildFinalOk()).ConfigureAwait(false);
+                await releaseServer.Task.ConfigureAwait(false);
+            }
+
+            using (var client2 = await listener.AcceptTcpClientAsync().ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref acceptedCount);
+                await using var stream2 = client2.GetStream();
+                await CompleteServerHandshakeAsync(stream2).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream2).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 1, [1]).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 2, BuildSimpleColumnDef("sentinel", MySqlType.Long)).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 3, BuildSingleTextFieldRow("777"u8.ToArray())).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 4, BuildFinalOk()).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream2).ConfigureAwait(false); // COM_QUIT
+            }
+        });
+
+        var options = new MySqlConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            Username = "root",
+            Password = "pass",
+            SslMode = MySqlSslMode.Disabled,
+            QueryCancellation = MySqlQueryCancellation.Disabled,
+        };
+
+        await using var pool = MySqlPool.Create(options, new SqlPoolOptions { MaximumSize = 1 });
+        using var cts = new CancellationTokenSource();
+
+        var queryTask = pool.QueryAsync("SELECT id FROM t", cts.Token).AsTask();
+        await readyToCancel.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        await cts.CancelAsync().ConfigureAwait(false);
+        cancelCompleted.TrySetResult();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => queryTask).ConfigureAwait(false);
+        releaseServer.TrySetResult();
+
+        var sentinel = await pool.QueryAsync("SELECT 777").ConfigureAwait(false);
+        Assert.AreEqual(1, sentinel.Count);
+        Assert.AreEqual(777, sentinel[0].GetInt32(0));
+        Assert.AreEqual(2, Volatile.Read(ref acceptedCount));
+
+        await pool.DisposeAsync().ConfigureAwait(false);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+    }
+
+    [TestMethod]
+    public async Task PreparedReaderFatalErrorDuringPrepareWithConcurrentCancellationEvictsConnectionFromPool()
+    {
+        var readyToCancel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelCompleted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseServer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var acceptedCount = 0;
+
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var serverTask = Task.Run(async () =>
+        {
+            using (var client1 = await listener.AcceptTcpClientAsync().ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref acceptedCount);
+                await using var stream1 = client1.GetStream();
+                await CompleteServerHandshakeAsync(stream1).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream1).ConfigureAwait(false); // COM_STMT_PREPARE
+                readyToCancel.TrySetResult();
+                await cancelCompleted.Task.ConfigureAwait(false);
+
+                // Malformed PREPARE_OK payload + extra trailing packet on an open socket -> InvalidDataException
+                // while _sent is still false in MySqlRowReader.SendPreparedAsync.
+                await WriteServerPacketAsync(stream1, 1, [0x00, 0x01]).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream1, 2, BuildSimpleColumnDef("stale", MySqlType.Long)).ConfigureAwait(false);
+                await releaseServer.Task.ConfigureAwait(false);
+            }
+
+            using (var client2 = await listener.AcceptTcpClientAsync().ConfigureAwait(false))
+            {
+                Interlocked.Increment(ref acceptedCount);
+                await using var stream2 = client2.GetStream();
+                await CompleteServerHandshakeAsync(stream2).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream2).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 1, [1]).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 2, BuildSimpleColumnDef("sentinel", MySqlType.Long)).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 3, BuildSingleTextFieldRow("888"u8.ToArray())).ConfigureAwait(false);
+                await WriteServerPacketAsync(stream2, 4, BuildFinalOk()).ConfigureAwait(false);
+
+                _ = await ReadClientPacketAsync(stream2).ConfigureAwait(false); // COM_QUIT
+            }
+        });
+
+        var options = new MySqlConnectOptions
+        {
+            Host = "127.0.0.1",
+            Port = port,
+            Username = "root",
+            Password = "pass",
+            SslMode = MySqlSslMode.Disabled,
+            QueryCancellation = MySqlQueryCancellation.CloseConnection,
+        };
+
+        await using var pool = MySqlPool.Create(options, new SqlPoolOptions { MaximumSize = 1 });
+        using var cts = new CancellationTokenSource();
+
+        await using (var reader = await pool.ExecuteReaderAsync("SELECT ? AS id", SqlParameters.Create(1), cts.Token)
+            .ConfigureAwait(false))
+        {
+            var readTask = reader.ReadAsync(cts.Token).AsTask();
+            await readyToCancel.Task.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            await cts.CancelAsync().ConfigureAwait(false);
+            cancelCompleted.TrySetResult();
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() => readTask).ConfigureAwait(false);
+        }
+
+        releaseServer.TrySetResult();
+
+        var sentinel = await pool.QueryAsync("SELECT 888").ConfigureAwait(false);
+        Assert.AreEqual(1, sentinel.Count);
+        Assert.AreEqual(888, sentinel[0].GetInt32(0));
+        Assert.AreEqual(2, Volatile.Read(ref acceptedCount));
+
+        await pool.DisposeAsync().ConfigureAwait(false);
+        await serverTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+    }
+
+    // --- Bug 8: Mixed-alias connection-string last-writer-wins precedence ---
+
+    [TestMethod]
+    public void ConnectionStringPreservesLastWriterWinsAcrossMixedAliases()
+    {
+        var hosts = MySqlConnectOptions.Parse("Server=a;Host=b;Server=c");
+        Assert.AreEqual("c", hosts.Host);
+
+        var hostChain = MySqlConnectOptions.Parse("Host=a;Data Source=b;Address=c;Host=d");
+        Assert.AreEqual("d", hostChain.Host);
+
+        var passwords = MySqlConnectOptions.Parse("Password=a;Pwd=b;Password=c");
+        Assert.AreEqual("c", passwords.Password);
+
+        var clearedPassword = MySqlConnectOptions.Parse("Password=secret;Pwd=");
+        Assert.AreEqual(string.Empty, clearedPassword.Password);
+
+        var users = MySqlConnectOptions.Parse("User ID=u1;Uid=u2;User=u3;Username=u4;User ID=u5");
+        Assert.AreEqual("u5", users.Username);
+
+        var databases = MySqlConnectOptions.Parse("Database=d1;Initial Catalog=d2;DbName=d3;Schema=d4;Database=d5");
+        Assert.AreEqual("d5", databases.Database);
+
+        var affected = MySqlConnectOptions.Parse("UseAffectedRows=true;UseFoundRows=true;UseAffectedRows=true");
+        Assert.IsTrue(affected.UseAffectedRows);
+
+        var found = MySqlConnectOptions.Parse("UseFoundRows=true;UseAffectedRows=true;UseFoundRows=true");
+        Assert.IsFalse(found.UseAffectedRows);
+
+        var uriAliases = MySqlConnectOptions.Parse(
+            "mysql://root@db/app?server=a&host=b&server=c&usefoundrows=true&useaffectedrows=true&usefoundrows=false");
+        Assert.AreEqual("c", uriAliases.Host);
+        Assert.IsTrue(uriAliases.UseAffectedRows);
+    }
+
+    // --- Bug 9: MySqlValueCodec.ParseDecimal midpoint Banker's rounding consistency ---
+
+    [TestMethod]
+    [DataRow("5746243.05642907993973140094825")]
+    [DataRow("5746243.05642907993973140094835")]
+    [DataRow("-5746243.05642907993973140094825")]
+    [DataRow("1.5e2")]
+    [DataRow("+12.34")]
+    public void ParseDecimalAlignsMidpointBankersRoundingWithSystemDecimal(string text)
+    {
+        var expected = decimal.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+        var actual = MySqlValueCodec.ParseDecimal(Encoding.UTF8.GetBytes(text));
+
+        Assert.AreEqual(expected, actual);
+        if (!text.Contains('e', StringComparison.OrdinalIgnoreCase))
+        {
+            Assert.AreEqual(MySqlDecimal.Parse(text).ToDecimal(), actual);
+        }
+    }
+
+    [TestMethod]
+    [DataRow(" 12.34")]
+    [DataRow("12.34 ")]
+    [DataRow("1,000")]
+    [DataRow("")]
+    [DataRow(".")]
+    public void ParseDecimalRejectsWhitespaceAndThousandsSeparators(string text)
+    {
+        Assert.ThrowsExactly<FormatException>(() =>
+            MySqlValueCodec.ParseDecimal(Encoding.UTF8.GetBytes(text)));
+    }
+
+    private static async Task CompleteServerHandshakeAsync(Stream stream)
+    {
+        const uint caps = (uint)(
+            MySqlCapabilities.LongPassword | MySqlCapabilities.LongFlag | MySqlCapabilities.Protocol41 |
+            MySqlCapabilities.Transactions | MySqlCapabilities.SecureConnection |
+            MySqlCapabilities.PluginAuth | MySqlCapabilities.PluginAuthLengthEncodedClientData |
+            MySqlCapabilities.MultiResults | MySqlCapabilities.PreparedStatementMultiResults |
+            MySqlCapabilities.DeprecateEof | MySqlCapabilities.ConnectWithDatabase |
+            MySqlCapabilities.FoundRows);
+
+        var w = new MySqlPayloadWriter();
+        byte[] greeting;
+        try
+        {
+            w.WriteByte(10);
+            w.WriteNullTerminatedString("8.4.2");
+            w.WriteUInt32(1);
+            w.WriteBytes(s_nonce.AsSpan(0, 8));
+            w.WriteByte(0);
+            w.WriteUInt16((ushort)(caps & 0xFFFF));
+            w.WriteByte(MySqlProtocol.Utf8Mb4Collation);
+            w.WriteUInt16((ushort)MySqlServerStatus.AutoCommit);
+            w.WriteUInt16((ushort)(caps >> 16));
+            w.WriteByte(21);
+            w.WriteZero(10);
+            w.WriteBytes(s_nonce.AsSpan(8, 12));
+            w.WriteByte(0);
+            w.WriteNullTerminatedString(MySqlProtocol.NativePasswordPlugin);
+            greeting = w.WrittenSpan.ToArray();
+        }
+        finally
+        {
+            w.Release();
+        }
+
+        await WriteServerPacketAsync(stream, 0, greeting).ConfigureAwait(false);
+        _ = await ReadClientPacketAsync(stream).ConfigureAwait(false); // HandshakeResponse41
+        await WriteServerPacketAsync(stream, 2, [0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]).ConfigureAwait(false);
+    }
+
+    private static async Task<byte[]> ReadClientPacketAsync(Stream stream)
+    {
+        var header = new byte[MySqlProtocol.PacketHeaderLength];
+        await stream.ReadExactlyAsync(header).ConfigureAwait(false);
+        var length = header[0] | (header[1] << 8) | (header[2] << 16);
+        var payload = new byte[length];
+        if (length > 0)
+        {
+            await stream.ReadExactlyAsync(payload).ConfigureAwait(false);
+        }
+
+        return payload;
+    }
+
+    private static async Task WriteServerPacketAsync(Stream stream, byte sequence, byte[] payload)
+    {
+        var frame = new byte[MySqlProtocol.PacketHeaderLength + payload.Length];
+        BinaryPrimitives.WriteUInt32LittleEndian(frame, (uint)payload.Length | ((uint)sequence << 24));
+        payload.CopyTo(frame.AsSpan(MySqlProtocol.PacketHeaderLength));
+        await stream.WriteAsync(frame).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
+    }
+
+    private static byte[] BuildSimpleColumnDef(string name, MySqlType type)
+    {
+        var w = new MySqlPayloadWriter();
+        try
+        {
+            w.WriteLengthEncodedString("def");
+            w.WriteLengthEncodedString("test");
+            w.WriteLengthEncodedString("t");
+            w.WriteLengthEncodedString("t");
+            w.WriteLengthEncodedString(name);
+            w.WriteLengthEncodedString(name);
+            w.WriteLengthEncodedInteger(12);
+            w.WriteUInt16(MySqlProtocol.Utf8Mb4Collation);
+            w.WriteUInt32(11);
+            w.WriteByte((byte)type);
+            w.WriteUInt16(0);
+            w.WriteByte(0);
+            w.WriteUInt16(0);
+            return w.WrittenSpan.ToArray();
+        }
+        finally
+        {
+            w.Release();
+        }
+    }
+
+    private static byte[] BuildFinalOk() => [MySqlProtocol.EofHeader, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00];
 
     private static byte[] BuildSingleTextFieldRow(byte[] field)
     {

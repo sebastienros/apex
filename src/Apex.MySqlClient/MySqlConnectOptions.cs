@@ -130,7 +130,7 @@ public sealed record MySqlConnectOptions : SqlConnectOptions
         return connectionString.StartsWith("mysql://", StringComparison.OrdinalIgnoreCase) ||
                connectionString.StartsWith("mariadb://", StringComparison.OrdinalIgnoreCase)
           ? ParseUri(connectionString)
-          : Apply(new MySqlConnectOptions(), MySqlConnectionStringParser.ParseKeywords(connectionString));
+          : Apply(new MySqlConnectOptions(), MySqlConnectionStringParser.ParseKeywordEntries(connectionString));
     }
 
     private static MySqlConnectOptions ParseUri(string connectionString)
@@ -161,12 +161,12 @@ public sealed record MySqlConnectOptions : SqlConnectOptions
             };
         }
 
-        return Apply(options, MySqlConnectionStringParser.ParseQuery(uri.Query));
+        return Apply(options, MySqlConnectionStringParser.ParseQueryEntries(uri.Query));
     }
 
     private static MySqlConnectOptions Apply(
         MySqlConnectOptions options,
-        IReadOnlyDictionary<string, string> values)
+        IReadOnlyList<KeyValuePair<string, string>> values)
     {
         Dictionary<string, string> connectionAttributes =
           new(options.ConnectionAttributes, StringComparer.Ordinal);

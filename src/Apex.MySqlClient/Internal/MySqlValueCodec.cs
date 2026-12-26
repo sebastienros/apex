@@ -1,11 +1,15 @@
 using System.Buffers.Binary;
 using System.Buffers.Text;
+using System.Globalization;
 
 namespace Apex.MySqlClient.Internal;
 
 /// <summary>Parses the scalar encodings shared by the MySQL text and binary protocols.</summary>
 internal static class MySqlValueCodec
 {
+    private const NumberStyles DecimalStyles =
+      NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint | NumberStyles.AllowExponent;
+
     internal static long ParseInt64(ReadOnlySpan<byte> value) =>
       Utf8Parser.TryParse(value, out long parsed, out var consumed) && consumed == value.Length
         ? parsed
@@ -27,7 +31,7 @@ internal static class MySqlValueCodec
         : throw new FormatException($"Invalid MySQL DOUBLE value '{Describe(value)}'.");
 
     internal static decimal ParseDecimal(ReadOnlySpan<byte> value) =>
-      Utf8Parser.TryParse(value, out decimal parsed, out var consumed) && consumed == value.Length
+      decimal.TryParse(value, DecimalStyles, CultureInfo.InvariantCulture, out var parsed)
         ? parsed
         : throw new FormatException(
           $"MySQL DECIMAL value '{Describe(value)}' cannot be represented as System.Decimal.");

@@ -634,6 +634,11 @@ public sealed partial class MySqlConnection
                 canceled = _canceled;
             }
 
+            if (failure is not null && IsFatalConnectionError(failure))
+            {
+                _connection.Invalidate(failure);
+            }
+
             await _connection.FinishKillAsync(cancelRequest, failure).ConfigureAwait(false);
             if (canceled && IsCancellationOutcome(failure))
             {

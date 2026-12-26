@@ -10,6 +10,22 @@ internal static class MySqlConnectionStringParser
     internal static IReadOnlyDictionary<string, string> ParseKeywords(string connectionString)
     {
         Dictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
+        foreach ((var key, var value) in ParseKeywordEntries(connectionString))
+        {
+            values[key] = value;
+        }
+
+        return values;
+    }
+
+    /// <summary>
+    /// Parses a semicolon separated <c>key=value</c> connection string into ordered entries so
+    /// aliased options preserve last-writer-wins precedence.
+    /// </summary>
+    internal static IReadOnlyList<KeyValuePair<string, string>> ParseKeywordEntries(
+        string connectionString)
+    {
+        List<KeyValuePair<string, string>> entries = [];
         var input = connectionString.AsSpan();
         var position = 0;
         while (position < input.Length)
@@ -50,15 +66,37 @@ internal static class MySqlConnectionStringParser
             var value = position < input.Length && input[position] is '\'' or '"'
               ? ParseQuoted(input, ref position)
               : ParseUnquoted(input, ref position);
-            values[key] = value;
+            entries.Add(new KeyValuePair<string, string>(key, value));
         }
 
-        return values;
+        return entries;
     }
 
     /// <summary>Parses the query component of a <c>mysql://</c> or <c>mariadb://</c> URI.</summary>
     internal static IReadOnlyDictionary<string, string> ParseQuery(string query)
       => ConnectionStringQueryParser.Parse(query);
+
+    /// <summary>
+    /// Parses the query component of a <c>mysql://</c> or <c>mariadb://</c> URI into ordered
+    /// entries so aliased options preserve last-writer-wins precedence.
+    /// </summary>
+    internal static IReadOnlyList<KeyValuePair<string, string>> ParseQueryEntries(string query)
+    {
+        List<KeyValuePair<string, string>> entries = [];
+        foreach (var part in query.TrimStart('?').Split(
+                   '&',
+                   StringSplitOptions.RemoveEmptyEntries))
+        {
+            var separator = part.IndexOf('=', StringComparison.Ordinal);
+            var key = separator < 0 ? part : part[..separator];
+            var value = separator < 0 ? string.Empty : part[(separator + 1)..];
+            entries.Add(new KeyValuePair<string, string>(
+              ConnectionUriParser.UnescapeDataString(key, plusAsSpace: true),
+              ConnectionUriParser.UnescapeDataString(value, plusAsSpace: true)));
+        }
+
+        return entries;
+    }
 
     private static string ParseQuoted(ReadOnlySpan<char> input, ref int position)
     {

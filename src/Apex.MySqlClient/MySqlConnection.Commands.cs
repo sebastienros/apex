@@ -919,6 +919,11 @@ public sealed partial class MySqlConnection
             _commandKill = null;
         }
 
+        if (failure is not null && IsFatalConnectionError(failure))
+        {
+            Invalidate(failure);
+        }
+
         await FinishKillAsync(kill, failure).ConfigureAwait(false);
         if (cancellationToken.IsCancellationRequested && IsCancellationOutcome(failure))
         {
