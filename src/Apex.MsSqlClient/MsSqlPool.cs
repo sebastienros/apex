@@ -41,6 +41,17 @@ public sealed class MsSqlPool : ISqlPool, ISqlResultReaderConnection
         CancellationToken cancellationToken) =>
       ((ISqlResultReaderConnection)_pool).ExecuteResultReaderAsync(sql, parameters, cancellationToken);
 
+    ValueTask<ISqlRowReader> ISqlResultReaderConnection.ExecuteResultReaderAsync(
+        string sql,
+        SqlParameters parameters,
+        string[]? parameterNames,
+        CancellationToken cancellationToken) =>
+      ((ISqlResultReaderConnection)_pool).ExecuteResultReaderAsync(
+          sql,
+          parameters,
+          parameterNames,
+          cancellationToken);
+
     public ValueTask<SqlRowSet> QueryAsync(
         string sql,
         CancellationToken cancellationToken = default) =>

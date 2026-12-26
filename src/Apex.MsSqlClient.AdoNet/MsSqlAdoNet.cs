@@ -223,7 +223,10 @@ internal sealed class MsSqlAdoReaderFactory : IApexAdoReaderFactory
     private MsSqlAdoReaderFactory() { }
 
     public bool CanExecuteNonQuery(string sql, ApexDbParameterCollection parameters) =>
-        IsDmlKeyword(ApexSqlText.GetLeadingKeyword(sql, allowHashComments: false)) &&
+        IsDmlKeyword(ApexSqlText.GetLeadingKeyword(
+            sql,
+            allowHashComments: false,
+            allowNestedBlockComments: true)) &&
         !sql.Contains("OUTPUT", StringComparison.OrdinalIgnoreCase) &&
         !HasNamedParameters(parameters) &&
         ApexSqlText.IsSingleStatement(
@@ -231,7 +234,8 @@ internal sealed class MsSqlAdoReaderFactory : IApexAdoReaderFactory
             backslashEscapes: false,
             allowHashComments: false,
             allowBacktickIdentifiers: false,
-            allowBracketIdentifiers: true);
+            allowBracketIdentifiers: true,
+            allowNestedBlockComments: true);
 
     private static bool IsDmlKeyword(ReadOnlySpan<char> keyword) =>
         keyword.Equals("INSERT", StringComparison.OrdinalIgnoreCase) ||
@@ -252,7 +256,8 @@ internal sealed class MsSqlAdoReaderFactory : IApexAdoReaderFactory
         return false;
     }
 
-    public int GetRecordsAffected(SqlCommandResult result) => checked((int)result.AffectedRows);
+    public int GetRecordsAffected(SqlCommandResult result) =>
+        ApexResultReaderFactory.ToRecordsAffected(result.AffectedRows);
 
     public ValueTask<ISqlRowReader> ExecuteReaderAsync(
         ISqlConnection connection,
@@ -263,16 +268,16 @@ internal sealed class MsSqlAdoReaderFactory : IApexAdoReaderFactory
         CancellationToken cancellationToken)
     {
         var parameterNames = ExtractParameterNames(parameterCollection, parameters.Count);
-        if (parameterNames is not null)
+        if (parameterNames is not null && connection is ISqlResultReaderConnection resultConnection)
         {
-            if (preparedStatement is MsSqlPreparedStatement prepared)
+            if (preparedStatement is ISqlResultPreparedStatement prepared)
             {
                 return prepared.ExecuteResultReaderAsync(parameters, parameterNames, cancellationToken);
             }
 
-            if (preparedStatement is null && connection is MsSqlConnection msSql)
+            if (preparedStatement is null)
             {
-                return msSql.ExecuteResultReaderAsync(sql, parameters, parameterNames, cancellationToken);
+                return resultConnection.ExecuteResultReaderAsync(sql, parameters, parameterNames, cancellationToken);
             }
         }
 

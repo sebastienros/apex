@@ -236,7 +236,7 @@ internal sealed class PgAdoReaderFactory : ApexResultReaderFactory
 
     // The reader's RecordsAffected rule: only INSERT, UPDATE, DELETE and MERGE report a count.
     public override int GetRecordsAffected(SqlCommandResult result) =>
-        PgConnection.ReportsRecordsAffected(result.CommandTag) ? checked((int)result.AffectedRows) : -1;
+        PgConnection.ReportsRecordsAffected(result.CommandTag) ? ToRecordsAffected(result.AffectedRows) : -1;
 
     private static bool IsNonQueryKeyword(ReadOnlySpan<char> keyword) =>
         keyword.Equals("INSERT", StringComparison.OrdinalIgnoreCase) ||
