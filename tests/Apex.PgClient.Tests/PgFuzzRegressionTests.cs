@@ -40,6 +40,7 @@ public sealed class PgFuzzRegressionTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var serverTask = Task.Run(async () =>
         {
@@ -50,11 +51,19 @@ public sealed class PgFuzzRegressionTests
             // ParameterStatus with invalid UTF-8 bytes in value
             await WritePgMessageAsync(stream, (byte)'S', [.. Encoding.ASCII.GetBytes("application_name\0"), 0xFF, 0xFE, 0x00]);
             await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            await clientDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
         });
 
-        var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-            PgClient.ConnectAsync(CreateLoopbackOptions(port)).AsTask());
-        Assert.IsTrue(PgConnection.IsFatalConnectionError(exception));
+        try
+        {
+            var exception = await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                PgClient.ConnectAsync(CreateLoopbackOptions(port)).AsTask());
+            Assert.IsTrue(PgConnection.IsFatalConnectionError(exception));
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
 
         await serverTask;
     }
@@ -70,6 +79,7 @@ public sealed class PgFuzzRegressionTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var serverTask = Task.Run(async () =>
         {
@@ -82,12 +92,20 @@ public sealed class PgFuzzRegressionTests
                 (byte)'S',
                 Encoding.UTF8.GetBytes($"server_version\0{serverVersion}\0"));
             await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            await clientDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
         });
 
-        await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
-        Assert.AreEqual(0, connection.DatabaseMetadata.MajorVersion);
-        Assert.AreEqual(0, connection.DatabaseMetadata.MinorVersion);
-        Assert.AreEqual(serverVersion, connection.DatabaseMetadata.FullVersion);
+        try
+        {
+            await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
+            Assert.AreEqual(0, connection.DatabaseMetadata.MajorVersion);
+            Assert.AreEqual(0, connection.DatabaseMetadata.MinorVersion);
+            Assert.AreEqual(serverVersion, connection.DatabaseMetadata.FullVersion);
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
 
         await serverTask;
     }
@@ -385,6 +403,7 @@ public sealed class PgFuzzRegressionTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var serverTask = Task.Run(async () =>
         {
@@ -405,23 +424,31 @@ public sealed class PgFuzzRegressionTests
 
             await WritePgMessageAsync(stream, (byte)'T', rowDescriptionPayload);
             await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            await clientDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
         });
 
-        await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
-        if (streaming)
+        try
         {
-            await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
+            await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
+            if (streaming)
             {
-                await using var reader = await connection.ExecuteReaderAsync("SELECT 1");
-                while (await reader.ReadAsync())
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(async () =>
                 {
-                }
-            });
+                    await using var reader = await connection.ExecuteReaderAsync("SELECT 1");
+                    while (await reader.ReadAsync())
+                    {
+                    }
+                });
+            }
+            else
+            {
+                await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
+                    connection.QueryAsync("SELECT 1").AsTask());
+            }
         }
-        else
+        finally
         {
-            await Assert.ThrowsExactlyAsync<InvalidDataException>(() =>
-                connection.QueryAsync("SELECT 1").AsTask());
+            clientDone.TrySetResult();
         }
 
         await serverTask;
@@ -432,6 +459,7 @@ public sealed class PgFuzzRegressionTests
         using var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         var serverTask = Task.Run(async () =>
         {
@@ -456,6 +484,7 @@ public sealed class PgFuzzRegressionTests
 
             await stream.WriteAsync(responseBytes);
             await stream.FlushAsync();
+            await clientDone.Task.WaitAsync(TimeSpan.FromSeconds(5));
         });
 
         var options = new PgConnectOptions
@@ -473,16 +502,23 @@ public sealed class PgFuzzRegressionTests
             },
         };
 
-        using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-        if (expectSuccess)
+        try
         {
-            await using var stream = await PgProxyConnector.ConnectAsync(clientSocket, options, CancellationToken.None);
-            Assert.IsNotNull(stream);
+            using var clientSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            if (expectSuccess)
+            {
+                await using var stream = await PgProxyConnector.ConnectAsync(clientSocket, options, CancellationToken.None);
+                Assert.IsNotNull(stream);
+            }
+            else
+            {
+                await Assert.ThrowsExactlyAsync<IOException>(() =>
+                    PgProxyConnector.ConnectAsync(clientSocket, options, CancellationToken.None).AsTask());
+            }
         }
-        else
+        finally
         {
-            await Assert.ThrowsExactlyAsync<IOException>(() =>
-                PgProxyConnector.ConnectAsync(clientSocket, options, CancellationToken.None).AsTask());
+            clientDone.TrySetResult();
         }
 
         await serverTask;
