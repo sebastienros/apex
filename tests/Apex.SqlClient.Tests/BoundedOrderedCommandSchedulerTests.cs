@@ -1376,6 +1376,68 @@ public sealed class BoundedOrderedCommandSchedulerTests
         }
     }
 
+    [TestMethod]
+    public async Task ConcurrentCloseAsyncAndExecuteAsyncWithDisposeAsyncNeverOrphanCommands()
+    {
+        for (var iteration = 0; iteration < 200; iteration++)
+        {
+            var scheduler = new BoundedOrderedCommandScheduler(
+                inFlightLimit: 4,
+                queueCapacity: 4,
+                closeTimeout: TimeSpan.FromMilliseconds(20),
+                abortGracePeriod: TimeSpan.FromMilliseconds(10));
+            var start = NewGate();
+            var started = NewGate();
+
+            // Register a callback on the shutdown token so _shutdown.Cancel() stays busy briefly
+            // while the pump unwinds and concurrent CloseAsync/ExecuteAsync calls race DisposeAsync.
+            var active = scheduler.ExecuteAsync(
+                static _ => ValueTask.CompletedTask,
+                async ct =>
+                {
+                    using var reg = ct.Register(static () => Thread.SpinWait(5_000));
+                    started.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                    return 0;
+                });
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var disposer = Task.Run(async () =>
+            {
+                await start.Task;
+                await scheduler.DisposeAsync();
+            });
+            var closer = Task.Run(async () =>
+            {
+                await start.Task;
+                try
+                {
+                    await scheduler.CloseAsync(static _ => ValueTask.CompletedTask);
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            });
+            var extra = Task.Run(async () =>
+            {
+                await start.Task;
+                try
+                {
+                    _ = await scheduler.ExecuteAsync(
+                        static _ => ValueTask.CompletedTask,
+                        static _ => ValueTask.FromResult(42));
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            });
+
+            start.TrySetResult();
+            await Task.WhenAll(disposer, closer, extra).WaitAsync(TimeSpan.FromSeconds(5));
+            await AssertValueTaskThrowsExactlyAsync<ObjectDisposedException, int>(active);
+        }
+    }
+
     private static ValueTask<int> Execute(
         BoundedOrderedCommandScheduler scheduler,
         int value,
