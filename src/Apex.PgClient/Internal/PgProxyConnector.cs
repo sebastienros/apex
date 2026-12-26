@@ -136,12 +136,28 @@ internal static class PgProxyConnector
         }
     }
 
+    private static void ValidateSocks4aField(string value, string paramName)
+    {
+        if (value.Contains('\0', StringComparison.Ordinal))
+        {
+            throw new ArgumentException(
+                "SOCKS4a proxy fields cannot contain NUL characters.",
+                paramName);
+        }
+    }
+
     private static async ValueTask ConnectSocks4aAsync(
         Stream stream,
         PgConnectOptions options,
         PgProxyOptions proxy,
         CancellationToken cancellationToken)
     {
+        ValidateSocks4aField(options.Host, nameof(options));
+        if (proxy.Username is not null)
+        {
+            ValidateSocks4aField(proxy.Username, nameof(proxy));
+        }
+
         var host = s_utf8.GetBytes(options.Host);
         var user = s_utf8.GetBytes(proxy.Username ?? string.Empty);
         var request = new byte[10 + user.Length + host.Length];
@@ -156,9 +172,10 @@ internal static class PgProxyConnector
 
         var response = new byte[8];
         await stream.ReadExactlyAsync(response, cancellationToken).ConfigureAwait(false);
-        if (response[1] != 90)
+        if (response[0] != 0 || response[1] != 90)
         {
-            throw new IOException($"SOCKS4a proxy rejected the connection with status {response[1]}.");
+            throw new IOException(
+                $"SOCKS4a proxy rejected the connection with version {response[0]} and status {response[1]}.");
         }
     }
 
@@ -183,6 +200,12 @@ internal static class PgProxyConnector
 
         if (selection[1] == 2)
         {
+            if (!authenticate)
+            {
+                throw new AuthenticationException(
+                    "SOCKS5 proxy selected username/password authentication when no credentials were offered.");
+            }
+
             await AuthenticateSocks5Async(stream, proxy, cancellationToken).ConfigureAwait(false);
         }
         else if (selection[1] != 0)
@@ -267,7 +290,7 @@ internal static class PgProxyConnector
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
         var response = new byte[2];
         await stream.ReadExactlyAsync(response, cancellationToken).ConfigureAwait(false);
-        if (response[1] != 0)
+        if (response[0] != 1 || response[1] != 0)
         {
             throw new AuthenticationException("SOCKS5 proxy authentication failed.");
         }

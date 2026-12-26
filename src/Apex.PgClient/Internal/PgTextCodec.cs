@@ -1198,6 +1198,7 @@ internal static class PgTextCodec
         var delimiter = elementType == typeof(PgBox) || elementType == typeof(PgBox?) ? ';' : ',';
         StringBuilder builder = new();
         builder.Append('{');
+        var lowerBound = array.GetLowerBound(0);
         for (var i = 0; i < array.Length; i++)
         {
             if (i > 0)
@@ -1205,7 +1206,7 @@ internal static class PgTextCodec
                 builder.Append(delimiter);
             }
 
-            var item = array.GetValue(i);
+            var item = array.GetValue(lowerBound + i);
             if (item is null)
             {
                 builder.Append("NULL");
