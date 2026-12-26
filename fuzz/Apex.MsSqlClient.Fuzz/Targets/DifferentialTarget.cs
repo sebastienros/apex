@@ -225,6 +225,9 @@ internal static class DifferentialTarget
         catch (KeyNotFoundException)
         {
         }
+        catch (NotSupportedException)
+        {
+        }
 
         if (apex is null || builder is null)
         {

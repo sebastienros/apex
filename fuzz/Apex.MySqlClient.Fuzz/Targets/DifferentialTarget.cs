@@ -202,7 +202,7 @@ internal static class DifferentialTarget
         {
             connector = new ConnectorBuilder(input);
         }
-        catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException or OverflowException)
+        catch (Exception ex) when (ex is ArgumentException or FormatException or KeyNotFoundException or OverflowException or NotSupportedException)
         {
         }
 

@@ -170,10 +170,10 @@ run_driver() {
     set -e
 
     local execs exec_s cov ft corp_cnt artifacts_cnt status
-    execs="$(grep -E '^stat::number_of_executed_units:' "$log_file" | tail -n1 | awk '{print $2}' || true)"
-    exec_s="$(grep -E '^stat::average_exec_per_sec:' "$log_file" | tail -n1 | awk '{print $2}' || true)"
+    execs="$(grep -aE '^stat::number_of_executed_units:' "$log_file" | tail -n1 | awk '{print $2}' || true)"
+    exec_s="$(grep -aE '^stat::average_exec_per_sec:' "$log_file" | tail -n1 | awk '{print $2}' || true)"
     local last_status
-    last_status="$(grep -E '^#[0-9]+' "$log_file" | tail -n1 || true)"
+    last_status="$(grep -aE '^#[0-9]+' "$log_file" | tail -n1 || true)"
     cov="$(echo "$last_status" | sed -n 's/.*cov: \([0-9]*\).*/\1/p')"
     ft="$(echo "$last_status" | sed -n 's/.*ft: \([0-9]*\).*/\1/p')"
     corp_cnt="$(find "$corpus_dir" -maxdepth 1 -type f | wc -l)"

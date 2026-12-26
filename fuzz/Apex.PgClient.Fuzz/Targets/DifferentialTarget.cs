@@ -151,8 +151,13 @@ internal static class DifferentialTarget
         catch (OverflowException)
         {
         }
+        catch (NotSupportedException)
+        {
+        }
 
-        if (apex is null || npgsql is null || raw.Contains("==", StringComparison.Ordinal))
+        if (apex is null || npgsql is null ||
+            ContainsNonAsciiWhitespaceOrControl(raw) ||
+            raw.Contains("==", StringComparison.Ordinal))
         {
             return;
         }
@@ -191,8 +196,13 @@ internal static class DifferentialTarget
         catch (OverflowException)
         {
         }
+        catch (NotSupportedException)
+        {
+        }
 
-        if (apex is null || npgsql is null)
+        if (apex is null || npgsql is null ||
+            ContainsNonAsciiWhitespaceOrControl(raw) ||
+            raw.Contains("==", StringComparison.Ordinal))
         {
             return;
         }
@@ -1736,6 +1746,19 @@ internal static class DifferentialTarget
         foreach (var ch in span)
         {
             if (char.IsWhiteSpace(ch))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool ContainsNonAsciiWhitespaceOrControl(string value)
+    {
+        foreach (var ch in value)
+        {
+            if (ch < 0x20 || (ch > 0x7E && char.IsWhiteSpace(ch)))
             {
                 return true;
             }
