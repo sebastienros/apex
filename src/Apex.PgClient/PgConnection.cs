@@ -3708,6 +3708,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 return AwaitFlushAndMarkSentAsync(flushTask);
             }
 
+            flushTask.GetAwaiter().GetResult();
             MarkSent();
             return ValueTask.CompletedTask;
         }

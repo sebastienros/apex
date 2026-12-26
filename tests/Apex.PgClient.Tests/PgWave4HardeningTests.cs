@@ -1333,6 +1333,147 @@ public sealed class PgWave4HardeningTests
         }).AsTask());
     }
 
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("evil.com:80@db.internal")]
+    [DataRow("evil.com:80")]
+    [DataRow("db.internal/path")]
+    [DataRow("db.internal?q=1")]
+    [DataRow("db.internal#frag")]
+    [DataRow(@"db.internal\path")]
+    [DataRow("[::1]:80")]
+    [DataRow("[::1")]
+    [DataRow("::1]")]
+    [DataRow("[::1]]")]
+    [DataRow("[127.0.0.1]")]
+    [DataRow("fe80::1%eth0")]
+    [DataRow("[fe80::1%1]")]
+    [DataRow("db.internal\r\nX-Injected: 1")]
+    [DataRow("db.internal ")]
+    public void ValidateHttpConnectHostRejectsAuthorityPathPortAndIpv6ZoneSmuggling(string invalidHost)
+    {
+        Assert.ThrowsExactly<ArgumentException>(() => PgProxyConnector.ValidateHttpConnectHost(invalidHost));
+    }
+
+    [TestMethod]
+    [DataRow("database.internal")]
+    [DataRow("127.0.0.1")]
+    [DataRow("::1")]
+    [DataRow("[::1]")]
+    [DataRow("2001:db8::1")]
+    [DataRow("[::ffff:127.0.0.1]")]
+    public void ValidateHttpConnectHostAcceptsValidHostnamesIpv4AndUnscopedIpv6(string validHost)
+    {
+        PgProxyConnector.ValidateHttpConnectHost(validHost);
+    }
+
+    [TestMethod]
+    [DataRow("::1")]
+    [DataRow("[::1]")]
+    public async Task HttpConnectProxyNormalizesIpv6AuthorityWithoutDoubleBrackets(string targetHost)
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var proxyPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        string? receivedRequest = null;
+
+        var server = Task.Run(async () =>
+        {
+            using CancellationTokenSource cts = new(Timeout);
+            using var client = await listener.AcceptTcpClientAsync(cts.Token);
+            await using var stream = client.GetStream();
+            var buffer = new byte[1024];
+            var total = 0;
+            while (total < buffer.Length)
+            {
+                var read = await stream.ReadAsync(buffer.AsMemory(total, 1), cts.Token);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                total += read;
+                if (total >= 4 &&
+                    buffer[total - 4] == '\r' &&
+                    buffer[total - 3] == '\n' &&
+                    buffer[total - 2] == '\r' &&
+                    buffer[total - 1] == '\n')
+                {
+                    break;
+                }
+            }
+
+            receivedRequest = Encoding.ASCII.GetString(buffer, 0, total);
+            await stream.WriteAsync("HTTP/1.1 200 Connection established\r\n\r\n"u8.ToArray(), cts.Token);
+            await ReadStartupAsync(stream, cts.Token);
+            await WriteStartupCompleteAsync(stream, cts.Token);
+            _ = await ReadMessageAsync(stream, cts.Token);
+        });
+
+        await using (var connection = await PgClient.ConnectAsync(new PgConnectOptions
+        {
+            Host = targetHost,
+            Port = 5432,
+            Username = "user",
+            Password = "pass",
+            Database = "db",
+            Proxy = new PgProxyOptions
+            {
+                Type = PgProxyType.HttpConnect,
+                Host = "127.0.0.1",
+                Port = proxyPort,
+            },
+        }))
+        {
+            Assert.IsTrue(connection.IsUsable);
+        }
+
+        await server.WaitAsync(Timeout);
+        Assert.AreEqual("CONNECT [::1]:5432 HTTP/1.1\r\nHost: [::1]:5432\r\n\r\n", receivedRequest);
+    }
+
+    [TestMethod]
+    public async Task HttpConnectProxyRejectsSmuggledHostBeforeWritingToProxy()
+    {
+        using TcpListener listener = new(IPAddress.Loopback, 0);
+        listener.Start();
+        var proxyPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var bytesReceived = 0;
+
+        var server = Task.Run(async () =>
+        {
+            using CancellationTokenSource cts = new(Timeout);
+            using var client = await listener.AcceptTcpClientAsync(cts.Token);
+            await using var stream = client.GetStream();
+            var buffer = new byte[64];
+            try
+            {
+                bytesReceived = await stream.ReadAsync(buffer, cts.Token);
+            }
+            catch (IOException)
+            {
+            }
+        });
+
+        await Assert.ThrowsExactlyAsync<ArgumentException>(() => PgClient.ConnectAsync(new PgConnectOptions
+        {
+            Host = "evil.internal:80@db.internal",
+            Port = 5432,
+            Username = "user",
+            Password = "pass",
+            Database = "db",
+            Proxy = new PgProxyOptions
+            {
+                Type = PgProxyType.HttpConnect,
+                Host = "127.0.0.1",
+                Port = proxyPort,
+            },
+        }).AsTask());
+
+        await server.WaitAsync(Timeout);
+        Assert.AreEqual(0, bytesReceived);
+    }
+
     // =========================================================================
     // Area 5: PgTypeRegistry, PgParameterEncoder, PgRowDecoder, PgBinaryImporter
     // =========================================================================

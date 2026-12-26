@@ -100,15 +100,64 @@ public sealed class MsSqlWave4HardeningTests
                 async () => _ = await stream.ReadAsync(buffer.AsMemory()));
             await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
                 async () => _ = await stream.ReadAsync(Memory<byte>.Empty));
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+                async () => _ = await stream.ReadAsync(buffer, 0, buffer.Length, CancellationToken.None));
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+                async () => _ = await stream.ReadAsync(buffer, 0, 0, CancellationToken.None));
             Assert.ThrowsExactly<ObjectDisposedException>(() => stream.Write(buffer.AsSpan()));
             Assert.ThrowsExactly<ObjectDisposedException>(() => stream.Write(buffer, 0, buffer.Length));
             await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
                 async () => await stream.WriteAsync(buffer.AsMemory()));
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+                async () => await stream.WriteAsync(buffer, 0, buffer.Length, CancellationToken.None));
+            await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
+                async () => await stream.WriteAsync(buffer, 0, 0, CancellationToken.None));
             Assert.ThrowsExactly<ObjectDisposedException>(() => stream.Flush());
             await Assert.ThrowsExactlyAsync<ObjectDisposedException>(
                 () => stream.FlushAsync(CancellationToken.None));
             Assert.ThrowsExactly<ObjectDisposedException>(() => stream.SwitchToRaw());
         }
+    }
+
+    [TestMethod]
+    public async Task TdsTlsHandshakeStream_ByteArrayAsyncOverloads_RoundTripAndValidateArguments()
+    {
+        var payload = "hello-tds-bytearray-async"u8.ToArray();
+        using var wire = new MemoryStream();
+        await using (var writer = new TdsTlsHandshakeStream(wire, packetSize: 512, leaveInnerStreamOpen: true))
+        {
+            await Assert.ThrowsExactlyAsync<ArgumentNullException>(
+                () => writer.WriteAsync(null!, 0, 0, CancellationToken.None));
+            await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(
+                () => writer.WriteAsync(payload, -1, 1, CancellationToken.None));
+            await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(
+                () => writer.WriteAsync(payload, 0, payload.Length + 1, CancellationToken.None));
+
+            await writer.WriteAsync(payload, 0, payload.Length, CancellationToken.None);
+            writer.SwitchToRaw();
+            var rawTail = "raw!"u8.ToArray();
+            await writer.WriteAsync(rawTail, 0, rawTail.Length, CancellationToken.None);
+        }
+
+        wire.Position = 0;
+        await using var reader = new TdsTlsHandshakeStream(wire, packetSize: 512, leaveInnerStreamOpen: true);
+        var readBuf = new byte[payload.Length + 4];
+        await Assert.ThrowsExactlyAsync<ArgumentNullException>(
+            () => reader.ReadAsync(null!, 0, 0, CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(
+            () => reader.ReadAsync(readBuf, -1, 1, CancellationToken.None));
+        await Assert.ThrowsExactlyAsync<ArgumentOutOfRangeException>(
+            () => reader.ReadAsync(readBuf, 0, readBuf.Length + 1, CancellationToken.None));
+
+        Assert.AreEqual(0, await reader.ReadAsync(readBuf, 0, 0, CancellationToken.None));
+        var read = await reader.ReadAsync(readBuf, 0, payload.Length, CancellationToken.None);
+        Assert.AreEqual(payload.Length, read);
+        CollectionAssert.AreEqual(payload, readBuf[..payload.Length]);
+
+        reader.SwitchToRaw();
+        var rawRead = await reader.ReadAsync(readBuf, payload.Length, 4, CancellationToken.None);
+        Assert.AreEqual(4, rawRead);
+        CollectionAssert.AreEqual("raw!"u8.ToArray(), readBuf[payload.Length..]);
     }
 
     [TestMethod]
