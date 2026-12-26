@@ -626,6 +626,631 @@ public sealed class PgFuzzRegressionTests
         Assert.AreEqual(PgChannelBinding.Prefer, uri.ChannelBinding);
     }
 
+    // Fix 17: Cancelable receive paths must never mask a FATAL/PANIC or fatal-SQLSTATE PgException
+    // as OperationCanceledException, which would leave IsReadyForPool == true on a dead connection.
+    [TestMethod]
+    [DataRow("query", "FATAL", "57P01")]
+    [DataRow("prepared-query", "FATAL", "57P01")]
+    [DataRow("execute", "FATAL", "57P01")]
+    [DataRow("prepared-collect", "FATAL", "57P01")]
+    [DataRow("batch", "FATAL", "57P01")]
+    [DataRow("reader", "FATAL", "57P01")]
+    [DataRow("result-reader", "FATAL", "57P01")]
+    [DataRow("query", "PANIC", "XX000")]
+    [DataRow("batch", "ERROR", "08006")]
+    [DataRow("reader", "ERROR", "57P02")]
+    public async Task CancelableReceivePathsPropagateFatalErrorAndMarkConnectionUnusable(
+        string path,
+        string severity,
+        string sqlState)
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource commandReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptSocketAsync();
+            await using var stream = new NetworkStream(socket, ownsSocket: false);
+            await WriteAuthenticatedStartupAsync(stream);
+
+            if (path is "prepared-query" or "prepared-collect")
+            {
+                await ReadUntilSyncAsync(stream);
+                await WritePgMessageAsync(stream, (byte)'1', []);
+                await WritePgMessageAsync(stream, (byte)'T', BuildSingleInt4RowDescription());
+                await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            }
+
+            await ReadCommandFrameAsync(stream, expectSync: path is not ("query" or "execute"));
+            commandReceived.SetResult();
+
+            // Wait for the concurrent CancelRequest connection so we deterministically race
+            // cancellation against a FATAL ErrorResponse + ReadyForQuery('I') on an open socket.
+            using (var cancelSocket = await listener.AcceptSocketAsync())
+            {
+                await using var cancelStream = new NetworkStream(cancelSocket, ownsSocket: false);
+                var cancelBytes = new byte[16];
+                await cancelStream.ReadExactlyAsync(cancelBytes);
+                await WritePgMessageAsync(
+                    stream,
+                    (byte)'E',
+                    BuildErrorPayload(severity, sqlState, "terminating connection"));
+                await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            }
+
+            await clientDone.Task.WaitAsync(timeout);
+        });
+
+        try
+        {
+            await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
+            ISqlPreparedStatement? prepared = path is "prepared-query" or "prepared-collect"
+                ? await connection.PrepareAsync("SELECT 1")
+                : null;
+
+            using CancellationTokenSource cts = new();
+            Task operation = path switch
+            {
+                "query" => connection.QueryAsync("SELECT 1", cts.Token).AsTask(),
+                "prepared-query" => prepared!.QueryAsync(default, cts.Token).AsTask(),
+                "execute" => connection.ExecuteAsync("SELECT 1", cts.Token).AsTask(),
+                "prepared-collect" => prepared!.CollectAsync(0, static (_, _) => { }, default, cts.Token).AsTask(),
+                "batch" => ExecuteSingleBatchAsync(connection, cts.Token),
+                "reader" => ReadAllRowsAsync(connection, cts.Token, resultReader: false),
+                "result-reader" => ReadAllRowsAsync(connection, cts.Token, resultReader: true),
+                _ => throw new ArgumentOutOfRangeException(nameof(path)),
+            };
+
+            await commandReceived.Task.WaitAsync(timeout);
+            cts.Cancel();
+
+            if (path == "batch")
+            {
+                var batchError = await Assert.ThrowsExactlyAsync<PgBatchException>(() => operation.WaitAsync(timeout));
+                Assert.AreEqual(severity, batchError.ServerError.Severity);
+                Assert.AreEqual(sqlState, batchError.ServerError.SqlState);
+            }
+            else
+            {
+                var pgError = await Assert.ThrowsExactlyAsync<PgException>(() => operation.WaitAsync(timeout));
+                Assert.AreEqual(severity, pgError.Severity);
+                Assert.AreEqual(sqlState, pgError.SqlState);
+            }
+
+            Assert.IsFalse(connection.IsUsable, $"Expected {path} fatal error to mark connection unusable.");
+            Assert.IsFalse(connection.IsReadyForPool, $"Expected {path} fatal error to prevent pool reuse.");
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
+
+        await serverTask.WaitAsync(timeout);
+    }
+
+    [TestMethod]
+    [DataRow("query")]
+    [DataRow("prepared-query")]
+    [DataRow("execute")]
+    [DataRow("prepared-collect")]
+    [DataRow("batch")]
+    [DataRow("reader")]
+    public async Task CancelableReceivePathsStillTranslateNonFatal57014ToCancellationAndStayReusable(string path)
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource commandReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptSocketAsync();
+            await using var stream = new NetworkStream(socket, ownsSocket: false);
+            await WriteAuthenticatedStartupAsync(stream);
+
+            if (path is "prepared-query" or "prepared-collect")
+            {
+                await ReadUntilSyncAsync(stream);
+                await WritePgMessageAsync(stream, (byte)'1', []);
+                await WritePgMessageAsync(stream, (byte)'T', BuildSingleInt4RowDescription());
+                await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            }
+
+            await ReadCommandFrameAsync(stream, expectSync: path is not ("query" or "execute"));
+            commandReceived.SetResult();
+
+            using (var cancelSocket = await listener.AcceptSocketAsync())
+            {
+                await using var cancelStream = new NetworkStream(cancelSocket, ownsSocket: false);
+                await cancelStream.ReadExactlyAsync(new byte[16]);
+                await WritePgMessageAsync(
+                    stream,
+                    (byte)'E',
+                    BuildErrorPayload("ERROR", "57014", "canceling statement due to user request"));
+                await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            }
+
+            await clientDone.Task.WaitAsync(timeout);
+        });
+
+        try
+        {
+            await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
+            ISqlPreparedStatement? prepared = path is "prepared-query" or "prepared-collect"
+                ? await connection.PrepareAsync("SELECT 1")
+                : null;
+
+            using CancellationTokenSource cts = new();
+            Task operation = path switch
+            {
+                "query" => connection.QueryAsync("SELECT 1", cts.Token).AsTask(),
+                "prepared-query" => prepared!.QueryAsync(default, cts.Token).AsTask(),
+                "execute" => connection.ExecuteAsync("SELECT 1", cts.Token).AsTask(),
+                "prepared-collect" => prepared!.CollectAsync(0, static (_, _) => { }, default, cts.Token).AsTask(),
+                "batch" => ExecuteSingleBatchAsync(connection, cts.Token),
+                "reader" => ReadAllRowsAsync(connection, cts.Token, resultReader: false),
+                _ => throw new ArgumentOutOfRangeException(nameof(path)),
+            };
+
+            await commandReceived.Task.WaitAsync(timeout);
+            cts.Cancel();
+
+            await Assert.ThrowsAsync<OperationCanceledException>(() => operation.WaitAsync(timeout));
+            Assert.IsTrue(connection.IsUsable, $"Expected non-fatal 57014 on {path} to keep connection usable.");
+            Assert.IsTrue(connection.IsReadyForPool, $"Expected non-fatal 57014 on {path} to keep connection pool-ready.");
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
+
+        await serverTask.WaitAsync(timeout);
+    }
+
+    [TestMethod]
+    public async Task PgPoolEvictsConnectionAfterConcurrentCancelAndFatalError()
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource commandReceived = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sessionCount = 0;
+
+        var serverTask = Task.Run(async () =>
+        {
+            // Session 1: accepts query, receives CancelRequest, replies FATAL + ReadyForQuery('I'),
+            // and deliberately keeps the TCP socket open to verify pool eviction relies on driver state.
+            using var socket1 = await listener.AcceptSocketAsync();
+            Interlocked.Increment(ref sessionCount);
+            await using var stream1 = new NetworkStream(socket1, ownsSocket: false);
+            await WriteAuthenticatedStartupAsync(stream1);
+            await ReadCommandFrameAsync(stream1, expectSync: false);
+            commandReceived.SetResult();
+
+            using (var cancelSocket = await listener.AcceptSocketAsync())
+            {
+                await using var cancelStream = new NetworkStream(cancelSocket, ownsSocket: false);
+                await cancelStream.ReadExactlyAsync(new byte[16]);
+                await WritePgMessageAsync(
+                    stream1,
+                    (byte)'E',
+                    BuildErrorPayload("FATAL", "57P01", "terminating connection due to administrator command"));
+                await WritePgMessageAsync(stream1, (byte)'Z', [(byte)'I']);
+            }
+
+            // Session 2: must be opened by PgPool because session 1 was evicted, not returned to pool.
+            using var socket2 = await listener.AcceptSocketAsync();
+            Interlocked.Increment(ref sessionCount);
+            await using var stream2 = new NetworkStream(socket2, ownsSocket: false);
+            await WriteAuthenticatedStartupAsync(stream2);
+            await ReadCommandFrameAsync(stream2, expectSync: false);
+            await WritePgMessageAsync(stream2, (byte)'C', Encoding.ASCII.GetBytes("SELECT 0\0"));
+            await WritePgMessageAsync(stream2, (byte)'Z', [(byte)'I']);
+            await clientDone.Task.WaitAsync(timeout);
+        });
+
+        try
+        {
+            await using var pool = PgPool.Create(
+                CreateLoopbackOptions(port),
+                new SqlPoolOptions { MaximumSize = 1 });
+
+            using CancellationTokenSource cts = new();
+            var failedQuery = pool.QueryAsync("SELECT 1", cts.Token).AsTask();
+            await commandReceived.Task.WaitAsync(timeout);
+            cts.Cancel();
+
+            var fatal = await Assert.ThrowsExactlyAsync<PgException>(() => failedQuery.WaitAsync(timeout));
+            Assert.AreEqual("FATAL", fatal.Severity);
+            Assert.AreEqual("57P01", fatal.SqlState);
+
+            _ = await pool.ExecuteAsync("SELECT 2").AsTask().WaitAsync(timeout);
+            Assert.AreEqual(2, Volatile.Read(ref sessionCount));
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
+
+        await serverTask.WaitAsync(timeout);
+    }
+
+    // Fix 18: AbortCopyAsync / ReadCopyCompletionAsync must propagate FATAL/PANIC/fatal-SQLSTATE
+    // errors even when ReadyForQuery('I') follows, while keeping normal non-fatal 57014 aborts clean.
+    [TestMethod]
+    [DataRow("FATAL", "57P01")]
+    [DataRow("PANIC", "XX000")]
+    [DataRow("ERROR", "08006")]
+    public async Task CopyAbortPropagatesFatalErrorAndEvictsFromPoolWhenReadyForQueryFollows(
+        string severity,
+        string sqlState)
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptSocketAsync();
+            await using var stream = new NetworkStream(socket, ownsSocket: false);
+            await WriteAuthenticatedStartupAsync(stream);
+
+            // COPY query ('Q') -> CopyInResponse ('G': format=1 binary, 1 binary column)
+            await ReadCommandFrameAsync(stream, expectSync: false);
+            await WritePgMessageAsync(stream, (byte)'G', [1, 0, 1, 0, 1]);
+
+            // Drain CopyData ('d') until CopyFail ('f')
+            await ReadUntilMessageTypeAsync(stream, (byte)'f');
+            await WritePgMessageAsync(
+                stream,
+                (byte)'E',
+                BuildErrorPayload(severity, sqlState, "fatal copy termination"));
+            await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+
+            await clientDone.Task.WaitAsync(timeout);
+        });
+
+        try
+        {
+            await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
+            var importer = await connection.BeginBinaryImportAsync("COPY t FROM STDIN (FORMAT BINARY)");
+            var fatal = await Assert.ThrowsExactlyAsync<PgException>(() => importer.DisposeAsync().AsTask().WaitAsync(timeout));
+            Assert.AreEqual(severity, fatal.Severity);
+            Assert.AreEqual(sqlState, fatal.SqlState);
+            Assert.IsFalse(connection.IsUsable);
+            Assert.IsFalse(connection.IsReadyForPool);
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
+
+        await serverTask.WaitAsync(timeout);
+    }
+
+    [TestMethod]
+    public async Task CopyAbortWithNonFatal57014SucceedsCleanlyAndKeepsConnectionPoolReady()
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptSocketAsync();
+            await using var stream = new NetworkStream(socket, ownsSocket: false);
+            await WriteAuthenticatedStartupAsync(stream);
+
+            await ReadCommandFrameAsync(stream, expectSync: false);
+            await WritePgMessageAsync(stream, (byte)'G', [1, 0, 1, 0, 1]);
+
+            await ReadUntilMessageTypeAsync(stream, (byte)'f');
+            await WritePgMessageAsync(
+                stream,
+                (byte)'E',
+                BuildErrorPayload("ERROR", "57014", "COPY from stdin failed: Binary COPY was disposed before completion."));
+            await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+
+            // Subsequent query on the same connection must succeed.
+            await ReadCommandFrameAsync(stream, expectSync: false);
+            await WritePgMessageAsync(stream, (byte)'C', Encoding.ASCII.GetBytes("SELECT 0\0"));
+            await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+
+            await clientDone.Task.WaitAsync(timeout);
+        });
+
+        try
+        {
+            await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
+            await using (var importer = await connection.BeginBinaryImportAsync("COPY t FROM STDIN (FORMAT BINARY)"))
+            {
+                // Dispose without CompleteAsync triggers AbortCopyAsync.
+                _ = importer;
+            }
+
+            Assert.IsTrue(connection.IsUsable);
+            Assert.IsTrue(connection.IsReadyForPool);
+            var followUp = await connection.ExecuteAsync("SELECT 1").AsTask().WaitAsync(timeout);
+            Assert.AreEqual("SELECT 0", followUp.CommandTag);
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
+
+        await serverTask.WaitAsync(timeout);
+    }
+
+    [TestMethod]
+    public async Task CopyCompleteMarksConnectionDeadOnFatalErrorAndReusableOnNonFatalError()
+    {
+        await AssertCopyCompleteOutcomeAsync(
+            severity: "FATAL",
+            sqlState: "57P01",
+            expectReusable: false);
+
+        await AssertCopyCompleteOutcomeAsync(
+            severity: "ERROR",
+            sqlState: "23505",
+            expectReusable: true);
+    }
+
+    // Fix 19: PgNumeric.Parse explicitly validates significand and exponent spans so trailing NUL
+    // bytes cannot corrupt the scale and post-decimal signs or malformed syntax throw FormatException.
+    [TestMethod]
+    [DataRow(".5\0")]
+    [DataRow("1.5\0\0")]
+    [DataRow("1\0")]
+    [DataRow("\01")]
+    [DataRow("1e2\0")]
+    [DataRow("1e+2\0")]
+    [DataRow("1e-2\0")]
+    [DataRow("1e\0")]
+    [DataRow("NaN\0")]
+    [DataRow("Infinity\0")]
+    [DataRow(".-5")]
+    [DataRow(".+5")]
+    [DataRow("1.-5")]
+    [DataRow("1.+5")]
+    [DataRow(".")]
+    [DataRow("+.")]
+    [DataRow("-.")]
+    [DataRow("+")]
+    [DataRow("-")]
+    [DataRow("1..2")]
+    [DataRow("1.2.3")]
+    [DataRow("--5")]
+    [DataRow("++5")]
+    [DataRow("+-5")]
+    [DataRow("1 2")]
+    [DataRow("1_000")]
+    [DataRow("1e")]
+    [DataRow("1e+")]
+    [DataRow("1e-")]
+    [DataRow("1e2e3")]
+    [DataRow("1e 2")]
+    [DataRow("1 e2")]
+    [DataRow("e5")]
+    [DataRow(".e5")]
+    [DataRow("\u0661")]
+    [DataRow("1e\u0662")]
+    public void PgNumericParseRejectsTrailingNulPostDecimalSignsAndMalformedSyntax(string input)
+    {
+        Assert.ThrowsExactly<FormatException>(() => PgNumeric.Parse(input));
+    }
+
+    [TestMethod]
+    public void PgNumericParseRejectsSoakReproducerAndPreservesValidInputs()
+    {
+        // Exact 300s pg/differential soak reproducer: ".5" followed by 53 NUL bytes used to corrupt 0.5 into 5e-54.
+        Assert.ThrowsExactly<FormatException>(() => PgNumeric.Parse(".5" + new string('\0', 53)));
+        Assert.ThrowsExactly<ArgumentNullException>(() => PgNumeric.Parse(null!));
+        Assert.ThrowsExactly<ArgumentException>(() => PgNumeric.Parse(string.Empty));
+        Assert.ThrowsExactly<ArgumentException>(() => PgNumeric.Parse("   "));
+
+        Assert.AreEqual(PgNumeric.NaN, PgNumeric.Parse("  NaN  "));
+        Assert.AreEqual(PgNumeric.NaN, PgNumeric.Parse("nan"));
+        Assert.AreEqual(PgNumeric.PositiveInfinity, PgNumeric.Parse("Infinity"));
+        Assert.AreEqual(PgNumeric.PositiveInfinity, PgNumeric.Parse("  +Infinity  "));
+        Assert.AreEqual(PgNumeric.NegativeInfinity, PgNumeric.Parse("  -infinity  "));
+
+        var half = PgNumeric.Parse(".5");
+        Assert.AreEqual(new BigInteger(5), half.UnscaledValue);
+        Assert.AreEqual(1, half.Scale);
+        Assert.AreEqual(0.5m, half.ToDecimal());
+
+        var plusHalf = PgNumeric.Parse("+.5");
+        Assert.AreEqual(0.5m, plusHalf.ToDecimal());
+        Assert.AreEqual(1, plusHalf.Scale);
+
+        var minusHalf = PgNumeric.Parse("-.5");
+        Assert.AreEqual(-0.5m, minusHalf.ToDecimal());
+        Assert.AreEqual(1, minusHalf.Scale);
+
+        var trailingDot = PgNumeric.Parse("5.");
+        Assert.AreEqual(new BigInteger(5), trailingDot.UnscaledValue);
+        Assert.AreEqual(0, trailingDot.Scale);
+        Assert.AreEqual(5m, trailingDot.ToDecimal());
+
+        var negTrailingDot = PgNumeric.Parse("-5.");
+        Assert.AreEqual(-5m, negTrailingDot.ToDecimal());
+
+        var negHalf = PgNumeric.Parse("-0.5");
+        Assert.AreEqual(-0.5m, negHalf.ToDecimal());
+        Assert.AreEqual(1, negHalf.Scale);
+
+        var scientific = PgNumeric.Parse("  +123.45e-6  ");
+        Assert.AreEqual(new BigInteger(12345), scientific.UnscaledValue);
+        Assert.AreEqual(8, scientific.Scale);
+        Assert.AreEqual(0.00012345m, scientific.ToDecimal());
+
+        var expanded = PgNumeric.Parse("1.5E+3");
+        Assert.AreEqual(new BigInteger(1500), expanded.UnscaledValue);
+        Assert.AreEqual(0, expanded.Scale);
+        Assert.AreEqual(1500m, expanded.ToDecimal());
+
+        var maxScale = PgNumeric.Parse("1e-16383");
+        Assert.AreEqual(BigInteger.One, maxScale.UnscaledValue);
+        Assert.AreEqual(16_383, maxScale.Scale);
+    }
+
+    private static async Task AssertCopyCompleteOutcomeAsync(
+        string severity,
+        string sqlState,
+        bool expectReusable)
+    {
+        var timeout = TimeSpan.FromSeconds(10);
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        TaskCompletionSource clientDone = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var serverTask = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptSocketAsync();
+            await using var stream = new NetworkStream(socket, ownsSocket: false);
+            await WriteAuthenticatedStartupAsync(stream);
+
+            await ReadCommandFrameAsync(stream, expectSync: false);
+            await WritePgMessageAsync(stream, (byte)'G', [1, 0, 1, 0, 1]);
+
+            await ReadUntilMessageTypeAsync(stream, (byte)'c');
+            await WritePgMessageAsync(
+                stream,
+                (byte)'E',
+                BuildErrorPayload(severity, sqlState, "copy completion error"));
+            await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+
+            if (expectReusable)
+            {
+                await ReadCommandFrameAsync(stream, expectSync: false);
+                await WritePgMessageAsync(stream, (byte)'C', Encoding.ASCII.GetBytes("SELECT 0\0"));
+                await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+            }
+
+            await clientDone.Task.WaitAsync(timeout);
+        });
+
+        try
+        {
+            await using var connection = await PgClient.ConnectAsync(CreateLoopbackOptions(port));
+            await using (var importer = await connection.BeginBinaryImportAsync("COPY t FROM STDIN (FORMAT BINARY)"))
+            {
+                var error = await Assert.ThrowsExactlyAsync<PgException>(() =>
+                    importer.CompleteAsync().AsTask().WaitAsync(timeout));
+                Assert.AreEqual(severity, error.Severity);
+                Assert.AreEqual(sqlState, error.SqlState);
+            }
+
+            Assert.AreEqual(expectReusable, connection.IsUsable);
+            Assert.AreEqual(expectReusable, connection.IsReadyForPool);
+
+            if (expectReusable)
+            {
+                var followUp = await connection.ExecuteAsync("SELECT 1").AsTask().WaitAsync(timeout);
+                Assert.AreEqual("SELECT 0", followUp.CommandTag);
+            }
+        }
+        finally
+        {
+            clientDone.TrySetResult();
+        }
+
+        await serverTask.WaitAsync(timeout);
+    }
+
+    private static async Task ExecuteSingleBatchAsync(PgConnection connection, CancellationToken cancellationToken)
+    {
+        PgBatch batch = new();
+        batch.Add("SELECT 1");
+        _ = await connection.ExecuteBatchAsync(batch, cancellationToken);
+    }
+
+    private static async Task ReadAllRowsAsync(
+        PgConnection connection,
+        CancellationToken cancellationToken,
+        bool resultReader)
+    {
+        await using var reader = resultReader
+            ? await connection.ExecuteResultReaderAsync("SELECT 1", default, cancellationToken)
+            : await connection.ExecuteReaderAsync("SELECT 1", default, cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+        }
+    }
+
+    private static async Task WriteAuthenticatedStartupAsync(Stream stream)
+    {
+        await ReadStartupMessageAsync(stream);
+        await WritePgMessageAsync(stream, (byte)'R', [0, 0, 0, 0]);
+        await WritePgMessageAsync(stream, (byte)'K', [.. Int32(123), .. Int32(456)]);
+        await WritePgMessageAsync(stream, (byte)'Z', [(byte)'I']);
+    }
+
+    private static async Task ReadCommandFrameAsync(Stream stream, bool expectSync)
+    {
+        if (expectSync)
+        {
+            await ReadUntilSyncAsync(stream);
+            return;
+        }
+
+        var header = new byte[5];
+        await stream.ReadExactlyAsync(header);
+        var length = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(1));
+        if (length > 4)
+        {
+            await stream.ReadExactlyAsync(new byte[length - 4]);
+        }
+    }
+
+    private static async Task ReadUntilMessageTypeAsync(Stream stream, byte expectedType)
+    {
+        var header = new byte[5];
+        while (true)
+        {
+            await stream.ReadExactlyAsync(header);
+            var type = header[0];
+            var length = BinaryPrimitives.ReadInt32BigEndian(header.AsSpan(1));
+            if (length > 4)
+            {
+                await stream.ReadExactlyAsync(new byte[length - 4]);
+            }
+
+            if (type == expectedType)
+            {
+                return;
+            }
+        }
+    }
+
+    private static byte[] BuildErrorPayload(string severity, string sqlState, string message) =>
+        Encoding.UTF8.GetBytes($"S{severity}\0V{severity}\0C{sqlState}\0M{message}\0\0");
+
+    private static byte[] BuildSingleInt4RowDescription() =>
+    [
+        .. Int16(1),
+        .. Encoding.ASCII.GetBytes("col\0"),
+        .. Int32(0),
+        .. Int16(0),
+        .. Int32(23),
+        .. Int16(4),
+        .. Int32(-1),
+        .. Int16(1),
+    ];
+
     private static async Task AssertBatchErrorPoolReadinessAsync(
         string severity,
         string sqlState,

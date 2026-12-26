@@ -61,23 +61,70 @@ public readonly record struct PgNumeric
 
         var exponentIndex = text.IndexOfAny('e', 'E');
         var exponent = 0;
-        if (exponentIndex >= 0 &&
-            !int.TryParse(
-                text[(exponentIndex + 1)..],
-                NumberStyles.AllowLeadingSign,
-                CultureInfo.InvariantCulture,
-                out exponent))
+        if (exponentIndex >= 0)
         {
-            throw new FormatException("Invalid PostgreSQL numeric exponent.");
+            var exponentSpan = text[(exponentIndex + 1)..];
+            var expStart = exponentSpan.Length > 0 && exponentSpan[0] is '+' or '-' ? 1 : 0;
+            if (expStart == exponentSpan.Length)
+            {
+                throw new FormatException("Invalid PostgreSQL numeric exponent.");
+            }
+
+            for (var i = expStart; i < exponentSpan.Length; i++)
+            {
+                if (!char.IsAsciiDigit(exponentSpan[i]))
+                {
+                    throw new FormatException("Invalid PostgreSQL numeric exponent.");
+                }
+            }
+
+            if (!int.TryParse(
+                    exponentSpan,
+                    NumberStyles.AllowLeadingSign,
+                    CultureInfo.InvariantCulture,
+                    out exponent))
+            {
+                throw new FormatException("Invalid PostgreSQL numeric exponent.");
+            }
         }
 
         var significand = exponentIndex < 0 ? text : text[..exponentIndex];
-        var decimalIndex = significand.IndexOf('.');
+        var sigStart = significand.Length > 0 && significand[0] is '+' or '-' ? 1 : 0;
+        var decimalIndex = -1;
+        var hasDigit = false;
+        for (var i = sigStart; i < significand.Length; i++)
+        {
+            var ch = significand[i];
+            if (char.IsAsciiDigit(ch))
+            {
+                hasDigit = true;
+            }
+            else if (ch == '.' && decimalIndex < 0)
+            {
+                decimalIndex = i;
+            }
+            else
+            {
+                throw new FormatException("Invalid PostgreSQL numeric value.");
+            }
+        }
+
+        if (!hasDigit)
+        {
+            throw new FormatException("Invalid PostgreSQL numeric value.");
+        }
+
         var fractionalDigits = decimalIndex < 0 ? 0 : significand.Length - decimalIndex - 1;
-        var digits = decimalIndex < 0
-          ? significand.ToString()
-          : string.Concat(significand[..decimalIndex], significand[(decimalIndex + 1)..]);
-        BigInteger unscaled = BigInteger.Parse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        BigInteger unscaled;
+        if (decimalIndex < 0)
+        {
+            unscaled = BigInteger.Parse(significand, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        }
+        else
+        {
+            var digits = string.Concat(significand[..decimalIndex], significand[(decimalIndex + 1)..]);
+            unscaled = BigInteger.Parse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        }
 
         var scaleLong = (long)fractionalDigits - exponent;
         if (scaleLong > MaxScale)
@@ -96,7 +143,7 @@ public readonly record struct PgNumeric
 
             if (!unscaled.IsZero)
             {
-                var integerDigits = digits.Length - (digits.Length > 0 && digits[0] is '+' or '-' ? 1 : 0);
+                var integerDigits = significand.Length - sigStart - (decimalIndex >= 0 ? 1 : 0);
                 if (integerDigits + expansion > MaxIntegerDigits)
                 {
                     throw new FormatException($"PostgreSQL numeric precision exceeds the maximum of {MaxIntegerDigits} integer digits.");

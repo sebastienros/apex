@@ -919,6 +919,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             }
             catch (PgException exception) when (
               cachedExecution &&
+              !IsFatalConnectionError(exception) &&
               exception.SqlState is "26000" or "0A000")
             {
                 lock (_statementCacheGate)
@@ -1194,7 +1195,9 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                   preparedContext,
                   CancellationToken.None).ConfigureAwait(false);
         }
-        catch (PgException) when (cancellationToken.IsCancellationRequested)
+        catch (PgException exception) when (
+            cancellationToken.IsCancellationRequested &&
+            !IsFatalConnectionError(exception))
         {
             throw new OperationCanceledException(cancellationToken);
         }
@@ -1216,7 +1219,9 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         {
             result = await ReadCommandResultAsync(CancellationToken.None).ConfigureAwait(false);
         }
-        catch (PgException) when (cancellationToken.IsCancellationRequested)
+        catch (PgException exception) when (
+            cancellationToken.IsCancellationRequested &&
+            !IsFatalConnectionError(exception))
         {
             throw new OperationCanceledException(cancellationToken);
         }
@@ -1590,7 +1595,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             synchronized = true;
             cancellationToken.ThrowIfCancellationRequested();
         }
-        catch (PgException)
+        catch (PgException exception) when (!IsFatalConnectionError(exception))
         {
             // ReadCopyCompletionAsync throws PgException only after ReadyForQuery.
             synchronized = true;
@@ -1966,7 +1971,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                         break;
                     }
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2065,7 +2070,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     completed = true;
                     break;
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2151,7 +2156,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     expectedColumns = -1;
                     break;
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2222,7 +2227,9 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 cancellation,
                 cancellationToken).ConfigureAwait(false);
         }
-        catch (PgException) when (cancellationToken.IsCancellationRequested)
+        catch (PgException exception) when (
+            cancellationToken.IsCancellationRequested &&
+            !IsFatalConnectionError(exception))
         {
             throw new OperationCanceledException(cancellationToken);
         }
@@ -2273,7 +2280,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     completed = true;
                     break;
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2360,9 +2367,17 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     current = new ResultBuilder(_rowDecoder);
                     break;
                 case (byte)'E':
-                    error ??= ParseError(message.Payload.Span);
-                    errorIndex = results.Count;
-                    break;
+                    {
+                        var parsed = ParseError(message.Payload.Span);
+                        if (error is null ||
+                            (!IsFatalConnectionError(error) && IsFatalConnectionError(parsed)))
+                        {
+                            error = parsed;
+                            errorIndex = results.Count;
+                        }
+
+                        break;
+                    }
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
                     break;
@@ -2383,6 +2398,11 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     // The batch is over: never start a cancel now, it could only hit the next
                     // command. Wait out one already started before reporting the outcome.
                     await PgCancellation.CloseAsync(cancellation).ConfigureAwait(false);
+                    if (error is not null && IsFatalConnectionError(error))
+                    {
+                        throw new PgBatchException(errorIndex, error);
+                    }
+
                     if (cancellationToken.IsCancellationRequested)
                     {
                         throw new OperationCanceledException(cancellationToken);
@@ -2431,7 +2451,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
                     return columnCount;
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2468,7 +2488,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 case (byte)'C':
                     break;
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2481,7 +2501,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     break;
                 case (byte)'Z':
                     UpdateTransactionStatus(message.Payload.Span);
-                    if (throwServerError && error is not null)
+                    if (error is not null && (throwServerError || IsFatalConnectionError(error)))
                     {
                         throw error;
                     }
@@ -2540,7 +2560,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 case (byte)'n':
                     break;
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2592,7 +2612,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     completed = true;
                     break;
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2650,7 +2670,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                     described = true;
                     break;
                 case (byte)'E':
-                    error = ParseError(message.Payload.Span);
+                    RecordServerError(ref error, message.Payload.Span);
                     break;
                 case (byte)'N':
                     HandleNotice(message.Payload.Span);
@@ -2941,6 +2961,15 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
     private static PgException ParseError(ReadOnlySpan<byte> payload) =>
         new(ParseErrorFields(payload));
+
+    private static void RecordServerError(ref PgException? current, ReadOnlySpan<byte> payload)
+    {
+        var parsed = ParseError(payload);
+        if (current is null || !IsFatalConnectionError(current))
+        {
+            current = parsed;
+        }
+    }
 
     private static IReadOnlyDictionary<char, string> ParseErrorFields(ReadOnlySpan<byte> payload)
     {
@@ -4070,7 +4099,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
                                 break;
                             case (byte)'E':
-                                serverError = ParseError(message.Payload.Span);
+                                RecordServerError(ref serverError, message.Payload.Span);
                                 break;
                             case (byte)'N':
                                 _connection.HandleNotice(message.Payload.Span);
@@ -4123,6 +4152,11 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                                 if (cancelRequest is not null)
                                 {
                                     await cancelRequest.ConfigureAwait(false);
+                                }
+
+                                if (serverError is not null && IsFatalConnectionError(serverError))
+                                {
+                                    throw serverError;
                                 }
 
                                 if (canceled)
