@@ -3025,16 +3025,25 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     }
 
     internal static bool IsFatalConnectionError(Exception exception) =>
-      exception is IOException or
-        SocketException or
-        InvalidDataException or
-        AuthenticationException or
-        ObjectDisposedException or
-        // The server ends the session only for FATAL/PANIC severity. SQLSTATE class alone is not
-        // enough: 08P01 (protocol violation, e.g. a Bind with the wrong parameter count) arrives as
-        // ERROR and leaves the session usable.
-        PgException { Severity: "FATAL" or "PANIC" } or
-        PgException { SqlState: "57P01" or "57P02" or "57P03" or "08006" };
+      exception switch
+      {
+          IOException or
+          SocketException or
+          InvalidDataException or
+          AuthenticationException or
+          ObjectDisposedException or
+          // The server ends the session only for FATAL/PANIC severity. SQLSTATE class alone is not
+          // enough: 08P01 (protocol violation, e.g. a Bind with the wrong parameter count) arrives as
+          // ERROR and leaves the session usable.
+          PgException { Severity: "FATAL" or "PANIC" } or
+          PgException { SqlState: "57P01" or "57P02" or "57P03" or "08006" } => true,
+          PgBatchException batchException =>
+            (batchException.ServerError is { } serverError && IsFatalConnectionError(serverError)) ||
+            (batchException.InnerException is { } inner &&
+             !ReferenceEquals(inner, batchException.ServerError) &&
+             IsFatalConnectionError(inner)),
+          _ => false,
+      };
 
     /// <summary>Returns whether a command tag reports an ADO.NET RecordsAffected count.</summary>
     internal static bool ReportsRecordsAffected(string commandTag) =>

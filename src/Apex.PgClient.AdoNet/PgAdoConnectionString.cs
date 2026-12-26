@@ -88,53 +88,177 @@ internal static class PgAdoConnectionString
     private static bool IsAdoStyle(string connectionString)
     {
         var input = connectionString.AsSpan();
-        var inSingleQuote = false;
-        var inDoubleQuote = false;
+        var state = StyleScanState.ExpectKey;
         var sawDoubleQuotedValue = false;
         for (var i = 0; i < input.Length; i++)
         {
             var current = input[i];
-            if (inSingleQuote)
+            switch (state)
             {
-                if (current == '\\' && i + 1 < input.Length)
-                {
-                    i++;
-                }
-                else if (current == '\'')
-                {
-                    inSingleQuote = false;
-                }
-            }
-            else if (inDoubleQuote)
-            {
-                if (current == '"')
-                {
-                    if (i + 1 < input.Length && input[i + 1] == '"')
+                case StyleScanState.ExpectKey:
+                    if (char.IsWhiteSpace(current))
                     {
-                        i++;
+                        break;
+                    }
+
+                    if (current == ';')
+                    {
+                        return true;
+                    }
+
+                    state = current == '=' ? StyleScanState.ExpectValue : StyleScanState.InKey;
+                    break;
+
+                case StyleScanState.InKey:
+                    if (current == ';')
+                    {
+                        return true;
+                    }
+
+                    if (current == '=')
+                    {
+                        state = StyleScanState.ExpectValue;
+                    }
+
+                    break;
+
+                case StyleScanState.ExpectValue:
+                    if (char.IsWhiteSpace(current))
+                    {
+                        break;
+                    }
+
+                    if (current == ';')
+                    {
+                        return true;
+                    }
+
+                    if (current == '\'')
+                    {
+                        state = StyleScanState.InSingleQuote;
+                    }
+                    else if (current == '"')
+                    {
+                        sawDoubleQuotedValue = true;
+                        state = StyleScanState.InDoubleQuote;
                     }
                     else
                     {
-                        inDoubleQuote = false;
+                        state = StyleScanState.InUnquotedValue;
+                        if (current == '\\' && i + 1 < input.Length && (input[i + 1] == '\\' || char.IsWhiteSpace(input[i + 1])))
+                        {
+                            i++;
+                        }
                     }
-                }
-            }
-            else if (current == ';')
-            {
-                return true;
-            }
-            else if (current == '\'')
-            {
-                inSingleQuote = true;
-            }
-            else if (current == '"')
-            {
-                inDoubleQuote = true;
-                sawDoubleQuotedValue = true;
+
+                    break;
+
+                case StyleScanState.InUnquotedValue:
+                    if (current == ';')
+                    {
+                        return true;
+                    }
+
+                    if (current == '\\' && i + 1 < input.Length && (input[i + 1] == '\\' || char.IsWhiteSpace(input[i + 1])))
+                    {
+                        i++;
+                    }
+                    else if (char.IsWhiteSpace(current))
+                    {
+                        state = StyleScanState.ExpectKey;
+                    }
+
+                    break;
+
+                case StyleScanState.InSingleQuote:
+                    if (current == '\\' && i + 1 < input.Length)
+                    {
+                        var next = input[i + 1];
+                        if (next == '\\')
+                        {
+                            i++;
+                        }
+                        else if (next == '\'' && !ClosesSingleQuotedAdoValueBeforeSemicolon(input, i + 1))
+                        {
+                            i++;
+                        }
+                    }
+                    else if (current == '\'')
+                    {
+                        if (i + 1 < input.Length && input[i + 1] == '\'')
+                        {
+                            i++;
+                        }
+                        else
+                        {
+                            state = StyleScanState.ExpectKey;
+                        }
+                    }
+
+                    break;
+
+                case StyleScanState.InDoubleQuote:
+                    if (current == '"')
+                    {
+                        if (i + 1 < input.Length && input[i + 1] == '"')
+                        {
+                            i++;
+                        }
+                        else
+                        {
+                            state = StyleScanState.ExpectKey;
+                        }
+                    }
+
+                    break;
             }
         }
 
         return sawDoubleQuotedValue;
+    }
+
+    // Distinguishes an ADO.NET single-quoted value ending in a literal backslash followed by ';'
+    // (e.g. Password='\';Host=db) from a libpq escaped quote followed by a literal ';' inside the
+    // same quoted value (e.g. password='a\';b' dbname=app).
+    private static bool ClosesSingleQuotedAdoValueBeforeSemicolon(ReadOnlySpan<char> input, int quoteIndex)
+    {
+        var j = quoteIndex + 1;
+        while (j < input.Length && char.IsWhiteSpace(input[j]))
+        {
+            j++;
+        }
+
+        if (j >= input.Length || input[j] != ';')
+        {
+            return false;
+        }
+
+        // If the remainder after ';' has no closing quote before '=' (or no quote at all),
+        // treat quoteIndex as the ADO.NET closing quote rather than a libpq \' escape.
+        for (var k = j + 1; k < input.Length; k++)
+        {
+            if (input[k] == '\'')
+            {
+                return false;
+            }
+
+            if (input[k] == '=')
+            {
+                return true;
+            }
+        }
+
+        return true;
+    }
+
+    private enum StyleScanState : byte
+    {
+        ExpectKey,
+        InKey,
+        ExpectValue,
+        InUnquotedValue,
+        InSingleQuote,
+        InDoubleQuote,
     }
 
     // ADO.NET quoting: the value is wrapped in ' or ", and the quote character is doubled to

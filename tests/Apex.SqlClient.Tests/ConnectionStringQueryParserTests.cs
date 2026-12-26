@@ -28,4 +28,18 @@ public sealed class ConnectionStringQueryParserTests
         Assert.HasCount(1, values);
         Assert.AreEqual("second", values["host"]);
     }
+
+    [TestMethod]
+    public void RepeatedKeyMovesToEndToPreserveMixedAliasOrder()
+    {
+        var values =
+          ConnectionStringQueryParser.Parse(
+            "?user=a&username=b&USER=c");
+
+        CollectionAssert.AreEqual(
+            new[] { "username", "USER" },
+            values.Keys.ToArray());
+        Assert.AreEqual("b", values["username"]);
+        Assert.AreEqual("c", values["user"]);
+    }
 }

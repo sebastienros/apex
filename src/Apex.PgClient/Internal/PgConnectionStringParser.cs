@@ -4,7 +4,7 @@ internal static class PgConnectionStringParser
 {
     public static IReadOnlyDictionary<string, string> ParseKeywords(string connectionString)
     {
-        Dictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
+        OrderedDictionary<string, string> values = new(StringComparer.OrdinalIgnoreCase);
         var input = connectionString.AsSpan();
         var position = 0;
         while (position < input.Length)
@@ -37,7 +37,10 @@ internal static class PgConnectionStringParser
             var value = position < input.Length && input[position] == '\''
               ? ParseQuoted(input, ref position)
               : ParseUnquoted(input, ref position);
-            values[key] = value;
+            // Move repeated keys to the end so mixed aliases (e.g. user=a username=b user=c)
+            // preserve strict last-writer-wins order when applied.
+            _ = values.Remove(key);
+            values.Add(key, value);
         }
 
         return values;
