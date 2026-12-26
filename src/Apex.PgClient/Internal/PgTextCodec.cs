@@ -18,9 +18,21 @@ internal static class PgTextCodec
 {
     private static readonly Encoding s_utf8 = new UTF8Encoding(false, true);
 
+    private static string DecodeUtf8(ReadOnlySpan<byte> value)
+    {
+        try
+        {
+            return s_utf8.GetString(value);
+        }
+        catch (DecoderFallbackException exception)
+        {
+            throw new InvalidDataException("Invalid UTF-8 sequence in PostgreSQL text value.", exception);
+        }
+    }
+
     public static object Decode(uint typeId, ReadOnlyMemory<byte> value)
     {
-        var text = s_utf8.GetString(value.Span);
+        var text = DecodeUtf8(value.Span);
         var elementType = GetArrayElementType(typeId);
         if (elementType != 0)
         {
@@ -46,7 +58,7 @@ internal static class PgTextCodec
     }
 
     internal static byte[] DecodeBytes(ReadOnlySpan<byte> value) =>
-      ParseBytea(s_utf8.GetString(value));
+      ParseBytea(DecodeUtf8(value));
 
     internal static short DecodeInt16(ReadOnlySpan<byte> value) =>
       Utf8Parser.TryParse(value, out short parsed, out var consumed) &&
@@ -89,7 +101,7 @@ internal static class PgTextCodec
       BigInteger.Parse(DecodeString(value), NumberStyles.Integer, CultureInfo.InvariantCulture);
 
     internal static string DecodeString(ReadOnlySpan<byte> value) =>
-      s_utf8.GetString(value);
+      DecodeUtf8(value);
 
     internal static char DecodeChar(ReadOnlySpan<byte> value)
     {
@@ -110,64 +122,64 @@ internal static class PgTextCodec
         : throw new FormatException("Invalid PostgreSQL UUID value.");
 
     internal static DateOnly DecodeDateOnly(ReadOnlySpan<byte> value) =>
-      ParseDate(s_utf8.GetString(value));
+      ParseDate(DecodeUtf8(value));
 
     internal static TimeOnly DecodeTimeOnly(ReadOnlySpan<byte> value) =>
-      TimeOnly.Parse(s_utf8.GetString(value), CultureInfo.InvariantCulture);
+      TimeOnly.Parse(DecodeUtf8(value), CultureInfo.InvariantCulture);
 
     internal static DateTime DecodeDateTime(ReadOnlySpan<byte> value) =>
-      ParseTimestamp(s_utf8.GetString(value));
+      ParseTimestamp(DecodeUtf8(value));
 
     internal static DateTimeOffset DecodeDateTimeOffset(
         ReadOnlySpan<byte> value) =>
-      ParseTimestampWithTimeZone(s_utf8.GetString(value));
+      ParseTimestampWithTimeZone(DecodeUtf8(value));
 
     internal static JsonElement DecodeJson(ReadOnlyMemory<byte> value) =>
       ParseJson(value);
 
     internal static PgNumeric DecodeNumeric(ReadOnlySpan<byte> value) =>
-      PgNumeric.Parse(s_utf8.GetString(value));
+      ParseNumeric(DecodeUtf8(value));
 
     internal static PgMoney DecodeMoney(ReadOnlySpan<byte> value) =>
-      ParseMoney(s_utf8.GetString(value));
+      ParseMoney(DecodeUtf8(value));
 
     internal static PgInterval DecodeInterval(ReadOnlySpan<byte> value) =>
-      ParseInterval(s_utf8.GetString(value));
+      ParseInterval(DecodeUtf8(value));
 
     internal static TimeSpan DecodeTimeSpan(ReadOnlySpan<byte> value) =>
       ToTimeSpan(DecodeInterval(value));
 
     internal static PgTimeWithTimeZone DecodeTimeWithTimeZone(
         ReadOnlySpan<byte> value) =>
-      ParseTimeWithTimeZone(s_utf8.GetString(value));
+      ParseTimeWithTimeZone(DecodeUtf8(value));
 
     internal static PgPoint DecodePoint(ReadOnlySpan<byte> value) =>
-      ParsePoint(s_utf8.GetString(value));
+      ParsePoint(DecodeUtf8(value));
 
     internal static PgLineSegment DecodeLineSegment(
         ReadOnlySpan<byte> value) =>
-      ParseLineSegment(s_utf8.GetString(value));
+      ParseLineSegment(DecodeUtf8(value));
 
     internal static PgPath DecodePath(ReadOnlySpan<byte> value) =>
-      ParsePath(s_utf8.GetString(value));
+      ParsePath(DecodeUtf8(value));
 
     internal static PgBox DecodeBox(ReadOnlySpan<byte> value) =>
-      ParseBox(s_utf8.GetString(value));
+      ParseBox(DecodeUtf8(value));
 
     internal static PgPolygon DecodePolygon(ReadOnlySpan<byte> value) =>
-      ParsePolygon(s_utf8.GetString(value));
+      ParsePolygon(DecodeUtf8(value));
 
     internal static PgLine DecodeLine(ReadOnlySpan<byte> value) =>
-      ParseLine(s_utf8.GetString(value));
+      ParseLine(DecodeUtf8(value));
 
     internal static PgCidr DecodeCidr(ReadOnlySpan<byte> value) =>
-      ParseCidr(s_utf8.GetString(value));
+      ParseCidr(DecodeUtf8(value));
 
     internal static PgCircle DecodeCircle(ReadOnlySpan<byte> value) =>
-      ParseCircle(s_utf8.GetString(value));
+      ParseCircle(DecodeUtf8(value));
 
     internal static PgInet DecodeInet(ReadOnlySpan<byte> value) =>
-      ParseInet(s_utf8.GetString(value));
+      ParseInet(DecodeUtf8(value));
 
     internal static IPAddress DecodeIPAddress(ReadOnlySpan<byte> value) =>
       DecodeInet(value).Address;
@@ -246,7 +258,7 @@ internal static class PgTextCodec
         }
 
         var parsed = PgArrayParser.Parse(
-          s_utf8.GetString(value.Span),
+          DecodeUtf8(value.Span),
           elementType == 603 ? ';' : ',');
         var result = new TElement[parsed.Length];
         for (var i = 0; i < parsed.Length; i++)
@@ -277,31 +289,16 @@ internal static class PgTextCodec
       {
           16 => text == "t",
           17 => ParseBytea(text),
-          20 => long.Parse(
-          text,
-          NumberStyles.Integer,
-          CultureInfo.InvariantCulture),
-          21 => short.Parse(
-          text,
-          NumberStyles.Integer,
-          CultureInfo.InvariantCulture),
-          23 => int.Parse(
-          text,
-          NumberStyles.Integer,
-          CultureInfo.InvariantCulture),
+          20 => ParseInt64(text),
+          21 => ParseInt16(text),
+          23 => ParseInt32(text),
           26 or 142 or 2278 =>
           throw new PgUnsupportedTypeException(typeId),
           774 or 829 => PhysicalAddress.Parse(text),
           1560 or 1562 => DecodeBitArray(utf8.Span),
-          700 => float.Parse(
-          text,
-          NumberStyles.Float,
-          CultureInfo.InvariantCulture),
-          701 => double.Parse(
-          text,
-          NumberStyles.Float,
-          CultureInfo.InvariantCulture),
-          1700 => PgNumeric.Parse(text),
+          700 => ParseFloat(text),
+          701 => ParseDouble(text),
+          1700 => ParseNumeric(text),
           1082 => ParseDate(text),
           1083 => TimeOnly.Parse(text, CultureInfo.InvariantCulture),
           1266 => ParseTimeWithTimeZone(text),
@@ -412,21 +409,11 @@ internal static class PgTextCodec
           16 => ConvertValue<TElement, bool>(text == "t", elementType),
           17 => ConvertReference<TElement, byte[]>(ParseBytea(text), elementType),
           18 or 19 or 25 or 1042 or 1043 => ConvertText<TElement>(text, elementType),
-          20 => ConvertValue<TElement, long>(
-            long.Parse(text, NumberStyles.Integer, CultureInfo.InvariantCulture),
-            elementType),
-          21 => ConvertInt16<TElement>(
-            short.Parse(text, NumberStyles.Integer, CultureInfo.InvariantCulture),
-            elementType),
-          23 => ConvertValue<TElement, int>(
-            int.Parse(text, NumberStyles.Integer, CultureInfo.InvariantCulture),
-            elementType),
-          700 => ConvertFloat<TElement>(
-            float.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture),
-            elementType),
-          701 => ConvertValue<TElement, double>(
-            double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture),
-            elementType),
+          20 => ConvertValue<TElement, long>(ParseInt64(text), elementType),
+          21 => ConvertInt16<TElement>(ParseInt16(text), elementType),
+          23 => ConvertValue<TElement, int>(ParseInt32(text), elementType),
+          700 => ConvertFloat<TElement>(ParseFloat(text), elementType),
+          701 => ConvertValue<TElement, double>(ParseDouble(text), elementType),
           790 => ConvertValue<TElement, PgMoney>(ParseMoney(text), elementType),
           1082 => ConvertValue<TElement, DateOnly>(ParseDate(text), elementType),
           1083 => ConvertTime<TElement>(
@@ -439,7 +426,7 @@ internal static class PgTextCodec
           1266 => ConvertValue<TElement, PgTimeWithTimeZone>(
             ParseTimeWithTimeZone(text),
             elementType),
-          1700 => ConvertNumeric<TElement>(PgNumeric.Parse(text), elementType),
+          1700 => ConvertNumeric<TElement>(ParseNumeric(text), elementType),
           2950 => ConvertValue<TElement, Guid>(Guid.Parse(text), elementType),
           600 => ConvertValue<TElement, PgPoint>(ParsePoint(text), elementType),
           601 => ConvertValue<TElement, PgLineSegment>(ParseLineSegment(text), elementType),
@@ -580,6 +567,36 @@ internal static class PgTextCodec
       new(
         $"PostgreSQL array element type OID {elementType} cannot be read as {typeof(TElement).FullName}.");
 
+    private static short ParseInt16(string text) =>
+      short.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+        ? parsed
+        : throw new FormatException("Invalid PostgreSQL INT2 value.");
+
+    private static int ParseInt32(string text) =>
+      int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+        ? parsed
+        : throw new FormatException("Invalid PostgreSQL INT4 value.");
+
+    private static long ParseInt64(string text) =>
+      long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed)
+        ? parsed
+        : throw new FormatException("Invalid PostgreSQL INT8 value.");
+
+    private static float ParseFloat(string text) =>
+      float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+        ? parsed
+        : throw new FormatException("Invalid PostgreSQL FLOAT4 value.");
+
+    private static double ParseDouble(string text) =>
+      double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+        ? parsed
+        : throw new FormatException("Invalid PostgreSQL FLOAT8 value.");
+
+    private static PgNumeric ParseNumeric(string text) =>
+      string.IsNullOrWhiteSpace(text)
+        ? throw new FormatException("Invalid PostgreSQL NUMERIC value.")
+        : PgNumeric.Parse(text);
+
     private static byte[] ParseBytea(string text) =>
       text.StartsWith("\\x", StringComparison.Ordinal)
         ? Convert.FromHexString(text.AsSpan(2))
@@ -642,19 +659,44 @@ internal static class PgTextCodec
               "Invalid PostgreSQL time with time zone.");
         }
 
-        TimeOnly time = TimeOnly.Parse(
-          text[..separator],
-          CultureInfo.InvariantCulture);
+        if (!TimeOnly.TryParse(
+            text.AsSpan(0, separator),
+            CultureInfo.InvariantCulture,
+            out var time))
+        {
+            throw new FormatException(
+              "Invalid PostgreSQL time with time zone.");
+        }
+
         var offsetText = text.AsSpan(separator);
         var sign = offsetText[0] == '-' ? -1 : 1;
         var parts = offsetText[1..].ToString().Split(':');
-        var hours = int.Parse(parts[0], CultureInfo.InvariantCulture);
-        var minutes = parts.Length > 1
-          ? int.Parse(parts[1], CultureInfo.InvariantCulture)
-          : 0;
-        var seconds = parts.Length > 2
-          ? int.Parse(parts[2], CultureInfo.InvariantCulture)
-          : 0;
+        if (parts.Length is 0 or > 3 ||
+            !int.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var hours) ||
+            hours > 23)
+        {
+            throw new FormatException(
+              "Invalid PostgreSQL time with time zone offset.");
+        }
+
+        var minutes = 0;
+        if (parts.Length > 1 &&
+            (!int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out minutes) ||
+             minutes > 59))
+        {
+            throw new FormatException(
+              "Invalid PostgreSQL time with time zone offset.");
+        }
+
+        var seconds = 0;
+        if (parts.Length > 2 &&
+            (!int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out seconds) ||
+             seconds > 59))
+        {
+            throw new FormatException(
+              "Invalid PostgreSQL time with time zone offset.");
+        }
+
         TimeSpan offset = new(
           0,
           sign * hours,
@@ -677,7 +719,7 @@ internal static class PgTextCodec
         }
 
         var sign = match.Groups["sign"].Success ? -1 : 1;
-        var fraction = ParseGroup(match, "fraction");
+        var fraction = ParseGroup(match, "fraction", sign: 1);
         if (match.Groups["fraction"].Success)
         {
             fraction *= (int)Math.Pow(
@@ -694,21 +736,45 @@ internal static class PgTextCodec
             : 1;
 
         return new PgInterval(
-          sign * ParseGroup(match, "years"),
-          sign * ParseGroup(match, "months"),
-          sign * ParseGroup(match, "days"),
-          sign * ParseGroup(match, "hours"),
-          sign * ParseGroup(match, "minutes"),
-          sign * ParseGroup(match, "seconds"),
+          ParseGroup(match, "years", sign),
+          ParseGroup(match, "months", sign),
+          ParseGroup(match, "days", sign),
+          ParseGroup(match, "hours", sign),
+          ParseGroup(match, "minutes", sign),
+          ParseGroup(match, "seconds", sign),
           sign * fractionSign * fraction);
     }
 
-    private static int ParseGroup(Match match, string name) =>
-      match.Groups[name].Success
-        ? int.Parse(
-          match.Groups[name].Value,
-          CultureInfo.InvariantCulture)
-        : 0;
+    private static int ParseGroup(Match match, string name, int sign)
+    {
+        if (!match.Groups[name].Success)
+        {
+            return 0;
+        }
+
+        if (!int.TryParse(
+            match.Groups[name].ValueSpan,
+            NumberStyles.AllowLeadingSign,
+            CultureInfo.InvariantCulture,
+            out var value))
+        {
+            throw new FormatException(
+              $"Invalid PostgreSQL ISO-8601 interval component '{name}'.");
+        }
+
+        if (sign < 0)
+        {
+            if (value == int.MinValue)
+            {
+                throw new FormatException(
+                  $"PostgreSQL ISO-8601 interval component '{name}' is out of range.");
+            }
+
+            value = -value;
+        }
+
+        return value;
+    }
 
     private static PgPoint ParsePoint(string text)
     {
@@ -816,13 +882,34 @@ internal static class PgTextCodec
       int? Prefix) ParseNetwork(string text)
     {
         var separator = text.LastIndexOf('/');
-        return separator < 0
-          ? (IPAddress.Parse(text), null)
-          : (
-            IPAddress.Parse(text[..separator]),
-            int.Parse(
-              text[(separator + 1)..],
-              CultureInfo.InvariantCulture));
+        if (separator < 0)
+        {
+            return IPAddress.TryParse(text, out var address)
+                ? (address, null)
+                : throw new FormatException("Invalid PostgreSQL network address.");
+        }
+
+        if (!IPAddress.TryParse(text.AsSpan(0, separator), out var networkAddress) ||
+            !int.TryParse(
+                text.AsSpan(separator + 1),
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out var prefix))
+        {
+            throw new FormatException("Invalid PostgreSQL network address.");
+        }
+
+        var maximum = networkAddress.AddressFamily ==
+            System.Net.Sockets.AddressFamily.InterNetwork
+            ? 32
+            : 128;
+        if (prefix > maximum)
+        {
+            throw new FormatException(
+                $"Invalid PostgreSQL network prefix length {prefix} for {networkAddress.AddressFamily}.");
+        }
+
+        return (networkAddress, prefix);
     }
 
     private static PgMoney ParseMoney(string text)
@@ -832,10 +919,17 @@ internal static class PgTextCodec
               char.IsDigit(character) ||
               character is '-' or '+' or '.')
             .ToArray());
-        return new PgMoney(
-          decimal.Parse(
+        if (!decimal.TryParse(
             normalized,
-            CultureInfo.InvariantCulture));
+            NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+            CultureInfo.InvariantCulture,
+            out var amount) ||
+            decimal.Round(amount, 2, MidpointRounding.ToZero) != amount)
+        {
+            throw new FormatException("Invalid PostgreSQL MONEY value.");
+        }
+
+        return new PgMoney(amount);
     }
 
     private static TimeSpan ToTimeSpan(PgInterval value)

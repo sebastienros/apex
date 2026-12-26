@@ -128,7 +128,7 @@ internal static class PgProxyConnector
             throw new InvalidDataException("HTTP proxy CONNECT response headers exceed 16 KB.");
         }
 
-        var statusLine = s_utf8.GetString(response, 0, length).Split("\r\n", 2)[0];
+        var statusLine = Encoding.Latin1.GetString(response, 0, length).Split("\r\n", 2)[0];
         if (!statusLine.StartsWith("HTTP/", StringComparison.OrdinalIgnoreCase) ||
             statusLine.Split(' ', StringSplitOptions.RemoveEmptyEntries).ElementAtOrDefault(1) != "200")
         {

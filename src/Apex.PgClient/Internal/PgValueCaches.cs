@@ -36,7 +36,7 @@ internal sealed class Utf8StringCache
         var table = Volatile.Read(ref _table);
         if (table is null || value.Length > _maximumByteLength)
         {
-            return s_utf8.GetString(value);
+            return DecodeUtf8(value);
         }
 
         var hash = XxHash3.HashToUInt64(value);
@@ -51,7 +51,7 @@ internal sealed class Utf8StringCache
             return entry.Value!;
         }
 
-        var decoded = s_utf8.GetString(value);
+        var decoded = DecodeUtf8(value);
         if (unchecked((ulong)Volatile.Read(ref table.CandidateHashes[index])) == hash)
         {
             Volatile.Write(ref table.Entries[index], new Entry(hash, value.ToArray(), decoded));
@@ -63,6 +63,18 @@ internal sealed class Utf8StringCache
         }
 
         return decoded;
+    }
+
+    private static string DecodeUtf8(ReadOnlySpan<byte> value)
+    {
+        try
+        {
+            return s_utf8.GetString(value);
+        }
+        catch (DecoderFallbackException ex)
+        {
+            throw new InvalidDataException("PostgreSQL string value contains invalid UTF-8 bytes.", ex);
+        }
     }
 
     internal void Disable() => Volatile.Write(ref _table, null);

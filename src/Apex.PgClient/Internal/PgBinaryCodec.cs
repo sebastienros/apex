@@ -12,8 +12,12 @@ namespace Apex.PgClient.Internal;
 internal static class PgBinaryCodec
 {
     private static readonly DateOnly s_pgDateEpoch = new(2000, 1, 1);
+    private static readonly int s_minPgDateDays = DateOnly.MinValue.DayNumber - s_pgDateEpoch.DayNumber;
+    private static readonly int s_maxPgDateDays = DateOnly.MaxValue.DayNumber - s_pgDateEpoch.DayNumber;
     private static readonly DateTime s_pgTimestampEpoch =
       new(2000, 1, 1, 0, 0, 0, DateTimeKind.Unspecified);
+    private static readonly long s_minPgTimestampDeltaTicks = -s_pgTimestampEpoch.Ticks;
+    private static readonly long s_maxPgTimestampDeltaTicks = DateTime.MaxValue.Ticks - s_pgTimestampEpoch.Ticks;
     private static readonly DateTimeOffset s_pgTimestampWithTimeZoneEpoch =
       new(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
@@ -84,10 +88,73 @@ internal static class PgBinaryCodec
     internal static double DecodeDouble(ReadOnlySpan<byte> value) =>
       BitConverter.Int64BitsToDouble(ReadInt64(value));
 
-    internal static decimal DecodeDecimal(ReadOnlySpan<byte> value) =>
-      TryDecodeDecimalExact(value, out var result)
-        ? result
-        : DecodeNumeric(value).ToDecimal();
+    internal static decimal DecodeDecimal(ReadOnlySpan<byte> value)
+    {
+        if (TryDecodeDecimalExact(value, out var result))
+        {
+            return result;
+        }
+
+        if (IsGuaranteedDecimalOverflow(value))
+        {
+            throw new OverflowException("PostgreSQL numeric value is outside the range of System.Decimal.");
+        }
+
+        return DecodeNumeric(value).ToDecimal();
+    }
+
+    private static bool IsGuaranteedDecimalOverflow(ReadOnlySpan<byte> value)
+    {
+        if (value.Length < 4 * sizeof(short))
+        {
+            return false;
+        }
+
+        int digitCount = BinaryPrimitives.ReadInt16BigEndian(value);
+        int weight = BinaryPrimitives.ReadInt16BigEndian(value[2..]);
+        var sign = BinaryPrimitives.ReadUInt16BigEndian(value[4..]);
+        int displayScale = BinaryPrimitives.ReadUInt16BigEndian(value[6..]);
+        if (digitCount < 0 || value.Length != (4 + digitCount) * sizeof(short))
+        {
+            return false;
+        }
+
+        if (sign is 0xC000 or 0xD000 or 0xF000)
+        {
+            return true;
+        }
+
+        if ((sign != 0 && sign != 0x4000) || displayScale > PgNumeric.MaxScale)
+        {
+            return false;
+        }
+
+        var firstNonZero = -1;
+        var firstNonZeroDigit = 0;
+        var digits = value[8..];
+        for (var i = 0; i < digitCount; i++)
+        {
+            int digit = BinaryPrimitives.ReadUInt16BigEndian(digits[(i * 2)..]);
+            if (digit > 9999)
+            {
+                return false;
+            }
+
+            if (digit != 0 && firstNonZero < 0)
+            {
+                firstNonZero = i;
+                firstNonZeroDigit = digit;
+            }
+        }
+
+        if (firstNonZero < 0)
+        {
+            return false;
+        }
+
+        var effectiveWeight = weight - firstNonZero;
+        return effectiveWeight > 7 || (effectiveWeight == 7 && firstNonZeroDigit >= 8);
+    }
 
     // Accumulates the base-10000 digits straight into a 96-bit decimal mantissa with scale dscale.
     // It returns false (and the caller takes the BigInteger/decimal.Parse path) for every input where
@@ -107,7 +174,7 @@ internal static class PgBinaryCodec
         if ((sign != 0 && sign != 0x4000) ||
             displayScale > 28 ||
             digitCount < 0 ||
-            value.Length < (4 + digitCount) * sizeof(short))
+            value.Length != (4 + digitCount) * sizeof(short))
         {
             return false;
         }
@@ -237,37 +304,81 @@ internal static class PgBinaryCodec
     internal static DateOnly DecodeDateOnly(ReadOnlySpan<byte> value)
     {
         var days = ReadInt32(value);
-        return days switch
+        if (days == int.MaxValue)
         {
-            int.MaxValue => DateOnly.MaxValue,
-            int.MinValue => DateOnly.MinValue,
-            _ => s_pgDateEpoch.AddDays(days),
-        };
+            return DateOnly.MaxValue;
+        }
+
+        if (days == int.MinValue)
+        {
+            return DateOnly.MinValue;
+        }
+
+        if (days < s_minPgDateDays || days > s_maxPgDateDays)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL DATE value ({days} days from 2000-01-01) is outside the supported DateOnly range.");
+        }
+
+        return s_pgDateEpoch.AddDays(days);
     }
 
-    internal static TimeOnly DecodeTimeOnly(ReadOnlySpan<byte> value) =>
-      TimeOnly.FromTimeSpan(TimeSpan.FromTicks(checked(ReadInt64(value) * 10)));
+    internal static TimeOnly DecodeTimeOnly(ReadOnlySpan<byte> value)
+    {
+        var ticks = checked(ReadInt64(value) * 10);
+        if ((ulong)ticks > (ulong)TimeOnly.MaxValue.Ticks)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL TIME value ({ticks} ticks) is outside the valid 24-hour range.");
+        }
+
+        return new TimeOnly(ticks);
+    }
 
     internal static DateTime DecodeDateTime(ReadOnlySpan<byte> value)
     {
         var microseconds = ReadInt64(value);
-        return microseconds switch
+        if (microseconds == long.MaxValue)
         {
-            long.MaxValue => DateTime.MaxValue,
-            long.MinValue => DateTime.MinValue,
-            _ => s_pgTimestampEpoch.AddTicks(checked(microseconds * 10)),
-        };
+            return DateTime.MaxValue;
+        }
+
+        if (microseconds == long.MinValue)
+        {
+            return DateTime.MinValue;
+        }
+
+        var deltaTicks = checked(microseconds * 10);
+        if (deltaTicks < s_minPgTimestampDeltaTicks || deltaTicks > s_maxPgTimestampDeltaTicks)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL TIMESTAMP value ({microseconds} microseconds from 2000-01-01) is outside the supported DateTime range.");
+        }
+
+        return new DateTime(s_pgTimestampEpoch.Ticks + deltaTicks, DateTimeKind.Unspecified);
     }
 
     internal static DateTimeOffset DecodeDateTimeOffset(ReadOnlySpan<byte> value)
     {
         var microseconds = ReadInt64(value);
-        return microseconds switch
+        if (microseconds == long.MaxValue)
         {
-            long.MaxValue => DateTimeOffset.MaxValue,
-            long.MinValue => DateTimeOffset.MinValue,
-            _ => s_pgTimestampWithTimeZoneEpoch.AddTicks(checked(microseconds * 10)),
-        };
+            return DateTimeOffset.MaxValue;
+        }
+
+        if (microseconds == long.MinValue)
+        {
+            return DateTimeOffset.MinValue;
+        }
+
+        var deltaTicks = checked(microseconds * 10);
+        if (deltaTicks < s_minPgTimestampDeltaTicks || deltaTicks > s_maxPgTimestampDeltaTicks)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL TIMESTAMPTZ value ({microseconds} microseconds from 2000-01-01) is outside the supported DateTimeOffset range.");
+        }
+
+        return new DateTimeOffset(s_pgTimestampWithTimeZoneEpoch.Ticks + deltaTicks, TimeSpan.Zero);
     }
 
     internal static PgInterval DecodeInterval(ReadOnlySpan<byte> value)
@@ -285,14 +396,26 @@ internal static class PgBinaryCodec
           remainingSeconds,
           60,
           out var finalSeconds);
+        long totalDays = days;
+        if (hours is < int.MinValue or > int.MaxValue)
+        {
+            var extraDays = Math.DivRem(hours, 24, out hours);
+            totalDays += extraDays;
+            if (totalDays is < int.MinValue or > int.MaxValue)
+            {
+                throw new InvalidDataException(
+                    "PostgreSQL INTERVAL value exceeds supported PgInterval range.");
+            }
+        }
+
         return new PgInterval(
           months / 12,
           months % 12,
-          days,
-          checked((int)hours),
-          checked((int)minutes),
-          checked((int)finalSeconds),
-          checked((int)remainingMicros));
+          (int)totalDays,
+          (int)hours,
+          (int)minutes,
+          (int)finalSeconds,
+          (int)remainingMicros);
     }
 
     internal static TimeSpan DecodeTimeSpan(ReadOnlySpan<byte> value)
@@ -314,10 +437,21 @@ internal static class PgBinaryCodec
         ReadOnlySpan<byte> value)
     {
         Ensure(value, 0, 12);
-        TimeOnly time =
-          TimeOnly.FromTimeSpan(TimeSpan.FromTicks(checked(ReadInt64(value) * 10)));
-        TimeSpan offset = TimeSpan.FromSeconds(-ReadInt32(value[8..]));
-        return new PgTimeWithTimeZone(time, offset);
+        var ticks = checked(ReadInt64(value) * 10);
+        if ((ulong)ticks > (ulong)TimeOnly.MaxValue.Ticks)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL TIMETZ time value ({ticks} ticks) is outside the valid 24-hour range.");
+        }
+
+        long offsetSeconds = -(long)ReadInt32(value[8..]);
+        if (offsetSeconds < -86_400 || offsetSeconds > 86_400)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL TIMETZ timezone offset ({offsetSeconds} seconds) is outside the valid range.");
+        }
+
+        return new PgTimeWithTimeZone(new TimeOnly(ticks), TimeSpan.FromSeconds(offsetSeconds));
     }
 
     internal static PgNumeric DecodeNumeric(ReadOnlySpan<byte> value)
@@ -327,6 +461,12 @@ internal static class PgBinaryCodec
         int weight = ReadInt16(value, ref position);
         var sign = unchecked((ushort)ReadInt16(value, ref position));
         int displayScale = unchecked((ushort)ReadInt16(value, ref position));
+        if (digitCount < 0 || value.Length != (4 + digitCount) * sizeof(short))
+        {
+            throw new InvalidDataException(
+                "Invalid PostgreSQL numeric digit count or payload length.");
+        }
+
         if (sign == 0xC000)
         {
             return PgNumeric.NaN;
@@ -342,7 +482,20 @@ internal static class PgBinaryCodec
             return PgNumeric.NegativeInfinity;
         }
 
+        if (sign != 0 && sign != 0x4000)
+        {
+            throw new InvalidDataException(
+                $"Invalid PostgreSQL numeric sign 0x{sign:X4}.");
+        }
+
+        if (displayScale > PgNumeric.MaxScale)
+        {
+            throw new InvalidDataException(
+                $"PostgreSQL numeric display scale {displayScale} exceeds the maximum of {PgNumeric.MaxScale}.");
+        }
+
         var coefficient = BigInteger.Zero;
+        var firstNonZero = -1;
         for (var i = 0; i < digitCount; i++)
         {
             int digit = unchecked((ushort)ReadInt16(value, ref position));
@@ -352,7 +505,17 @@ internal static class PgBinaryCodec
                   "Invalid PostgreSQL numeric base-10000 digit.");
             }
 
+            if (digit != 0 && firstNonZero < 0)
+            {
+                firstNonZero = i;
+            }
+
             coefficient = (coefficient * 10000) + digit;
+        }
+
+        if (coefficient.IsZero)
+        {
+            return PgNumeric.Create(BigInteger.Zero, displayScale);
         }
 
         var fractionalGroups = digitCount - weight - 1;
@@ -365,7 +528,11 @@ internal static class PgBinaryCodec
         var scale = Math.Max(0, fractionalGroups * 4);
         if (scale > displayScale)
         {
-            coefficient /= BigInteger.Pow(10, scale - displayScale);
+            var excess = scale - displayScale;
+            var maxDigits = (digitCount - firstNonZero) * 4;
+            coefficient = excess >= maxDigits
+                ? BigInteger.Zero
+                : coefficient / BigInteger.Pow(10, excess);
             scale = displayScale;
         }
         else if (scale < displayScale)
@@ -447,7 +614,7 @@ internal static class PgBinaryCodec
     internal static BitArray DecodeBitArray(ReadOnlySpan<byte> value)
     {
         var bitCount = ReadInt32(value);
-        if (bitCount < 0 || value.Length != sizeof(int) + ((bitCount + 7) / 8))
+        if (bitCount < 0 || value.Length - sizeof(int) != ((long)bitCount + 7) / 8)
         {
             throw new InvalidDataException("Invalid PostgreSQL BIT value length.");
         }
@@ -797,11 +964,32 @@ internal static class PgBinaryCodec
       bool Cidr) DecodeNetwork(ReadOnlySpan<byte> value)
     {
         Ensure(value, 0, 4);
+        var family = value[0];
+        int prefix = value[1];
         int addressLength = value[3];
-        Ensure(value, 4, addressLength);
+        var (expectedLength, maxPrefix) = family switch
+        {
+            2 => (4, 32),
+            3 => (16, 128),
+            _ => throw new InvalidDataException(
+                $"Invalid PostgreSQL network address family {family}."),
+        };
+
+        if (addressLength != expectedLength || value.Length != 4 + expectedLength)
+        {
+            throw new InvalidDataException(
+                $"Invalid PostgreSQL network address length {addressLength} for address family {family}.");
+        }
+
+        if (prefix > maxPrefix)
+        {
+            throw new InvalidDataException(
+                $"Invalid PostgreSQL network prefix length {prefix} for address family {family}.");
+        }
+
         return (
-          new IPAddress(value.Slice(4, addressLength)),
-          value[1],
+          new IPAddress(value.Slice(4, expectedLength)),
+          prefix,
           value[2] != 0);
     }
 

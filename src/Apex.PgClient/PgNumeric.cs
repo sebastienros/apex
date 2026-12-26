@@ -29,9 +29,13 @@ public readonly record struct PgNumeric
     public static PgNumeric NegativeInfinity { get; } =
       new(BigInteger.Zero, 0, PgNumericSpecialValue.NegativeInfinity);
 
+    internal const int MaxIntegerDigits = 131_072;
+    internal const int MaxScale = 16_383;
+
     public static PgNumeric Create(BigInteger unscaledValue, int scale)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(scale);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(scale, MaxScale);
         return new PgNumeric(unscaledValue, scale, PgNumericSpecialValue.Finite);
     }
 
@@ -56,9 +60,17 @@ public readonly record struct PgNumeric
         }
 
         var exponentIndex = text.IndexOfAny('e', 'E');
-        var exponent = exponentIndex < 0
-          ? 0
-          : int.Parse(text[(exponentIndex + 1)..], NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
+        var exponent = 0;
+        if (exponentIndex >= 0 &&
+            !int.TryParse(
+                text[(exponentIndex + 1)..],
+                NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture,
+                out exponent))
+        {
+            throw new FormatException("Invalid PostgreSQL numeric exponent.");
+        }
+
         var significand = exponentIndex < 0 ? text : text[..exponentIndex];
         var decimalIndex = significand.IndexOf('.');
         var fractionalDigits = decimalIndex < 0 ? 0 : significand.Length - decimalIndex - 1;
@@ -66,20 +78,60 @@ public readonly record struct PgNumeric
           ? significand.ToString()
           : string.Concat(significand[..decimalIndex], significand[(decimalIndex + 1)..]);
         BigInteger unscaled = BigInteger.Parse(digits, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-        var scale = checked(fractionalDigits - exponent);
-        if (scale < 0)
+
+        var scaleLong = (long)fractionalDigits - exponent;
+        if (scaleLong > MaxScale)
         {
-            unscaled *= BigInteger.Pow(10, checked(-scale));
+            throw new FormatException($"PostgreSQL numeric scale {scaleLong} exceeds the maximum of {MaxScale}.");
+        }
+
+        int scale;
+        if (scaleLong < 0)
+        {
+            var expansion = -scaleLong;
+            if (expansion > MaxIntegerDigits)
+            {
+                throw new FormatException($"PostgreSQL numeric exponent expansion {expansion} exceeds the maximum of {MaxIntegerDigits}.");
+            }
+
+            if (!unscaled.IsZero)
+            {
+                var integerDigits = digits.Length - (digits.Length > 0 && digits[0] is '+' or '-' ? 1 : 0);
+                if (integerDigits + expansion > MaxIntegerDigits)
+                {
+                    throw new FormatException($"PostgreSQL numeric precision exceeds the maximum of {MaxIntegerDigits} integer digits.");
+                }
+
+                unscaled *= BigInteger.Pow(10, (int)expansion);
+            }
+
             scale = 0;
+        }
+        else
+        {
+            scale = (int)scaleLong;
         }
 
         return new PgNumeric(unscaled, scale, PgNumericSpecialValue.Finite);
     }
 
-    public decimal ToDecimal() =>
-      IsFinite
-        ? decimal.Parse(ToString(), NumberStyles.Number, CultureInfo.InvariantCulture)
-        : throw new OverflowException("A non-finite PostgreSQL numeric cannot convert to decimal.");
+    public decimal ToDecimal()
+    {
+        if (!IsFinite)
+        {
+            throw new OverflowException("A non-finite PostgreSQL numeric cannot convert to decimal.");
+        }
+
+        // Fast-reject values guaranteed to exceed decimal.MaxValue (< 2^96) without formatting a huge BigInteger.
+        var abs = BigInteger.Abs(UnscaledValue);
+        var maxBitsForDecimal = 99L + ((long)Scale * 3322L / 1000L);
+        if (abs.GetBitLength() > maxBitsForDecimal)
+        {
+            throw new OverflowException("PostgreSQL numeric value is outside the range of System.Decimal.");
+        }
+
+        return decimal.Parse(ToString(), NumberStyles.Number, CultureInfo.InvariantCulture);
+    }
 
     public override string ToString()
     {

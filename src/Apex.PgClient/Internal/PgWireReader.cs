@@ -212,18 +212,9 @@ internal sealed class PgWireReader
         }
 
         PgRowDecoder.NotifyBufferMutated();
-        if (required > buffer.Length)
+        if (required > buffer.Length && required <= MaximumRetainedBufferLength)
         {
-            var grown = ArrayPool<byte>.Shared.Rent(required);
-            buffer.AsSpan(_start, available).CopyTo(grown);
-            if (Interlocked.CompareExchange(ref _buffer, grown, buffer) != buffer)
-            {
-                ArrayPool<byte>.Shared.Return(grown);
-                throw new ObjectDisposedException(nameof(PgWireReader));
-            }
-
-            ArrayPool<byte>.Shared.Return(buffer);
-            buffer = grown;
+            buffer = GrowBuffer(buffer, available, required);
         }
         else if (_start > 0)
         {
@@ -234,6 +225,14 @@ internal sealed class PgWireReader
         _end = available;
         while (_end < required)
         {
+            if (_end == buffer.Length)
+            {
+                // Grow progressively for >1 MB messages as bytes actually arrive so a corrupt 5-byte
+                // frame header claiming up to 64 MB cannot force an upfront 128 MB allocation.
+                var nextLength = (int)Math.Min((long)required, Math.Max((long)buffer.Length * 2, InitialBufferLength));
+                buffer = GrowBuffer(buffer, _end, nextLength);
+            }
+
             var read = await _stream.ReadAsync(
                 buffer.AsMemory(_end),
                 cancellationToken).ConfigureAwait(false);
@@ -245,5 +244,19 @@ internal sealed class PgWireReader
 
             _end += read;
         }
+    }
+
+    private byte[] GrowBuffer(byte[] buffer, int available, int targetLength)
+    {
+        var grown = ArrayPool<byte>.Shared.Rent(targetLength);
+        buffer.AsSpan(_start, available).CopyTo(grown);
+        if (Interlocked.CompareExchange(ref _buffer, grown, buffer) != buffer)
+        {
+            ArrayPool<byte>.Shared.Return(grown);
+            throw new ObjectDisposedException(nameof(PgWireReader));
+        }
+
+        ArrayPool<byte>.Shared.Return(buffer);
+        return grown;
     }
 }
