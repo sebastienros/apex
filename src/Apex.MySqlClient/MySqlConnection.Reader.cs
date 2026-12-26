@@ -146,6 +146,7 @@ public sealed partial class MySqlConnection
                 return AwaitFlushAndMarkSentAsync(flushTask);
             }
 
+            flushTask.GetAwaiter().GetResult();
             MarkSent();
             return ValueTask.CompletedTask;
         }

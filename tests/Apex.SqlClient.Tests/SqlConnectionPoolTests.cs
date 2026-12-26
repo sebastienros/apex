@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks.Sources;
 using Apex.SqlClient.Internal;
 
 namespace Apex.SqlClient.Tests;
@@ -1058,6 +1059,85 @@ public sealed class SqlConnectionPoolTests
         failingConnection = null;
     }
 
+    [TestMethod]
+    public async Task DisposeAsyncFastPathsConsumeSynchronouslyCompletedValueTaskSources()
+    {
+        var tracker = new SyncDisposeValueTaskSourceTracker();
+        var time = new ManualTimeProvider();
+        List<FakeConnection> created = [];
+        var pool = new SqlConnectionPool<FakeConnection>(
+            new SqlPoolOptions
+            {
+                MaximumSize = 4,
+                IdleTimeout = TimeSpan.FromMinutes(1),
+                AcquisitionTimeout = TimeSpan.FromSeconds(5),
+                CleanerPeriod = TimeSpan.Zero,
+            },
+            _ =>
+            {
+                FakeConnection connection = new() { DisposeFactory = tracker.CreateCompleted };
+                created.Add(connection);
+                return ValueTask.FromResult(connection);
+            },
+            static connection => connection.IsReusable,
+            time);
+
+        // 1. PooledRowReader.DisposeAsync fast path
+        await using (var pooledReader = await pool.ExecuteReaderAsync("SELECT 1"))
+        {
+            Assert.IsFalse(await pooledReader.ReadAsync());
+        }
+
+        Assert.AreEqual(1, tracker.IssuedCount);
+        Assert.AreEqual(1, tracker.GetResultCount);
+
+        // 2-4. LeaseRowReader, LeasePreparedStatement, and LeaseCursor DisposeAsync fast paths
+        await using (var lease = await pool.GetConnectionAsync())
+        {
+            await using (var leaseReader = await lease.ExecuteReaderAsync("SELECT 1"))
+            {
+                Assert.IsFalse(await leaseReader.ReadAsync());
+            }
+
+            await using (var prepared = await lease.PrepareAsync("SELECT 2"))
+            {
+                await using (var cursor = await prepared.OpenCursorAsync())
+                {
+                    Assert.IsFalse(cursor.HasMore);
+                }
+            }
+        }
+
+        Assert.AreEqual(4, tracker.IssuedCount);
+        Assert.AreEqual(4, tracker.GetResultCount);
+
+        // 5a. DisposeDetachedConnectionsAsync with multiple expired connections (CleanAsync)
+        var c1 = await pool.GetConnectionAsync();
+        var c2 = await pool.GetConnectionAsync();
+        await c1.DisposeAsync();
+        await c2.DisposeAsync();
+        Assert.AreEqual(2, pool.Size);
+
+        time.Advance(TimeSpan.FromMinutes(2));
+        await pool.CleanAsync();
+        Assert.AreEqual(0, pool.Size);
+        Assert.AreEqual(6, tracker.IssuedCount);
+        Assert.AreEqual(6, tracker.GetResultCount);
+
+        // 5b. DisposeDetachedConnectionsAsync with multiple idle connections (Pool.DisposeAsync)
+        var c3 = await pool.GetConnectionAsync();
+        var c4 = await pool.GetConnectionAsync();
+        await c3.DisposeAsync();
+        await c4.DisposeAsync();
+        Assert.AreEqual(2, pool.Size);
+
+        await pool.DisposeAsync();
+        Assert.AreEqual(0, pool.Size);
+        Assert.AreEqual(8, tracker.IssuedCount);
+        Assert.AreEqual(8, tracker.GetResultCount);
+        Assert.AreEqual(4, created.Count);
+    }
+
     private static SqlConnectionPool<FakeConnection> CreatePool(
         List<FakeConnection> created,
         SqlPoolOptions? options = null,
@@ -1215,7 +1295,7 @@ public sealed class SqlConnectionPoolTests
             string sql,
             CancellationToken cancellationToken = default)
         {
-            PreparedStatement = new FakePreparedStatement(sql);
+            PreparedStatement = new FakePreparedStatement(sql, DisposeFactory);
             return ValueTask.FromResult<ISqlPreparedStatement>(PreparedStatement);
         }
 
@@ -1223,7 +1303,7 @@ public sealed class SqlConnectionPoolTests
             string sql,
             SqlParameters parameters = default,
             CancellationToken cancellationToken = default) =>
-          ValueTask.FromResult<ISqlRowReader>(new FakeRowReader());
+          ValueTask.FromResult<ISqlRowReader>(new FakeRowReader(DisposeFactory));
 
         internal string[]? LastResultParameterNames { get; private set; }
 
@@ -1249,9 +1329,16 @@ public sealed class SqlConnectionPoolTests
         // still waiting for work in flight.
         internal Task? DisposeGate { get; set; }
 
+        internal Func<ValueTask>? DisposeFactory { get; set; }
+
         public ValueTask DisposeAsync()
         {
             DisposeCount++;
+            if (DisposeFactory is { } factory)
+            {
+                return factory();
+            }
+
             return DisposeGate is { } gate ? new ValueTask(gate) : ValueTask.CompletedTask;
         }
 
@@ -1266,7 +1353,9 @@ public sealed class SqlConnectionPoolTests
         internal void ReleaseStream() => _streamRelease!.TrySetResult();
     }
 
-    private sealed class FakePreparedStatement(string sql) : ISqlPreparedStatement, ISqlResultPreparedStatement
+    private sealed class FakePreparedStatement(string sql, Func<ValueTask>? disposeFactory = null) :
+        ISqlPreparedStatement,
+        ISqlResultPreparedStatement
     {
         private TaskCompletionSource? _operationRelease;
 
@@ -1348,12 +1437,12 @@ public sealed class SqlConnectionPoolTests
             SqlParameters parameters = default,
             int fetchSize = 50,
             CancellationToken cancellationToken = default) =>
-            ValueTask.FromResult<ISqlCursor>(new FakeCursor());
+            ValueTask.FromResult<ISqlCursor>(new FakeCursor(disposeFactory));
 
         public ValueTask<ISqlRowReader> ExecuteReaderAsync(
             SqlParameters parameters = default,
             CancellationToken cancellationToken = default) =>
-          ValueTask.FromResult<ISqlRowReader>(new FakeRowReader());
+          ValueTask.FromResult<ISqlRowReader>(new FakeRowReader(disposeFactory));
 
         internal string[]? LastResultParameterNames { get; private set; }
 
@@ -1380,7 +1469,7 @@ public sealed class SqlConnectionPoolTests
         public ValueTask DisposeAsync()
         {
             DisposeCount++;
-            return ValueTask.CompletedTask;
+            return disposeFactory is not null ? disposeFactory() : ValueTask.CompletedTask;
         }
 
         private async IAsyncEnumerable<SqlRow> StreamRows()
@@ -1391,7 +1480,7 @@ public sealed class SqlConnectionPoolTests
         }
     }
 
-    private sealed class FakeCursor : ISqlCursor
+    private sealed class FakeCursor(Func<ValueTask>? disposeFactory = null) : ISqlCursor
     {
         public bool HasMore => false;
 
@@ -1402,7 +1491,8 @@ public sealed class SqlConnectionPoolTests
             CancellationToken cancellationToken = default) =>
             ValueTask.FromResult(SqlRowSet.Empty);
 
-        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public ValueTask DisposeAsync() =>
+            disposeFactory is not null ? disposeFactory() : ValueTask.CompletedTask;
     }
 
     private sealed class FakeResultRowReader : FakeRowReader, ISqlResultBoundaryReader, ISqlRecordsAffectedReader
@@ -1412,7 +1502,7 @@ public sealed class SqlConnectionPoolTests
         public ValueTask<bool> NextResultAsync(CancellationToken cancellationToken = default) => ValueTask.FromResult(false);
     }
 
-    private class FakeRowReader : ISqlRowReader
+    private class FakeRowReader(Func<ValueTask>? disposeFactory = null) : ISqlRowReader
     {
         internal int DisposeCount { get; private set; }
 
@@ -1463,7 +1553,58 @@ public sealed class SqlConnectionPoolTests
         public ValueTask DisposeAsync()
         {
             DisposeCount++;
-            return ValueTask.CompletedTask;
+            return disposeFactory is not null ? disposeFactory() : ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class SyncDisposeValueTaskSourceTracker
+    {
+        private int _issuedCount;
+        private int _getResultCount;
+
+        internal int IssuedCount => Volatile.Read(ref _issuedCount);
+
+        internal int GetResultCount => Volatile.Read(ref _getResultCount);
+
+        internal ValueTask CreateCompleted()
+        {
+            Interlocked.Increment(ref _issuedCount);
+            var source = new SyncCompletedSource(this);
+            return source.CreateValueTask();
+        }
+
+        private void RecordGetResult() => Interlocked.Increment(ref _getResultCount);
+
+        private sealed class SyncCompletedSource(SyncDisposeValueTaskSourceTracker tracker) : IValueTaskSource
+        {
+            private ManualResetValueTaskSourceCore<bool> _core;
+            private int _consumed;
+
+            internal ValueTask CreateValueTask()
+            {
+                _core.SetResult(true);
+                return new ValueTask(this, _core.Version);
+            }
+
+            public void GetResult(short token)
+            {
+                if (Interlocked.Exchange(ref _consumed, 1) != 0)
+                {
+                    throw new InvalidOperationException("IValueTaskSource.GetResult was called more than once.");
+                }
+
+                _core.GetResult(token);
+                tracker.RecordGetResult();
+            }
+
+            public ValueTaskSourceStatus GetStatus(short token) => _core.GetStatus(token);
+
+            public void OnCompleted(
+                Action<object?> continuation,
+                object? state,
+                short token,
+                ValueTaskSourceOnCompletedFlags flags) =>
+                _core.OnCompleted(continuation, state, token, flags);
         }
     }
 

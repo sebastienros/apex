@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
@@ -59,8 +60,20 @@ internal static class PgProxyConnector
           Path.Combine(options.Host, $".s.PGSQL.{options.Port}"))
         : new DnsEndPoint(options.Host, options.Port);
 
+    private static readonly SearchValues<char> s_httpConnectForbiddenDelimiters =
+        SearchValues.Create(['@', '/', '?', '#', '\\']);
+    private static readonly SearchValues<char> s_httpConnectNonHostChars =
+        SearchValues.Create([':', '[', ']', '%']);
+
     internal static void ValidateHttpConnectHost(string host)
     {
+        if (string.IsNullOrEmpty(host))
+        {
+            throw new ArgumentException(
+                "PostgreSQL HTTP CONNECT target host cannot be empty.",
+                nameof(host));
+        }
+
         foreach (var ch in host)
         {
             if (char.IsControl(ch) || char.IsWhiteSpace(ch))
@@ -70,6 +83,50 @@ internal static class PgProxyConnector
                     nameof(host));
             }
         }
+
+        if (host.AsSpan().ContainsAny(s_httpConnectForbiddenDelimiters))
+        {
+            throw new ArgumentException(
+                "PostgreSQL HTTP CONNECT target host cannot contain URI authority or path delimiters.",
+                nameof(host));
+        }
+
+        if (TryParseUnscopedIPv6(host, out _))
+        {
+            return;
+        }
+
+        if (host.AsSpan().ContainsAny(s_httpConnectNonHostChars))
+        {
+            throw new ArgumentException(
+                "PostgreSQL HTTP CONNECT target host cannot contain ':', '[', ']', or '%' unless it is a valid unscoped IPv6 literal.",
+                nameof(host));
+        }
+    }
+
+    private static bool TryParseUnscopedIPv6(string host, out IPAddress? address)
+    {
+        var candidate = host.AsSpan();
+        if (candidate.Length >= 2 && candidate[0] == '[' && candidate[^1] == ']')
+        {
+            candidate = candidate[1..^1];
+        }
+
+        if (candidate.IndexOfAny('[', ']', '%') >= 0)
+        {
+            address = null;
+            return false;
+        }
+
+        if (IPAddress.TryParse(candidate, out address) &&
+            address.AddressFamily == AddressFamily.InterNetworkV6 &&
+            address.ScopeId == 0)
+        {
+            return true;
+        }
+
+        address = null;
+        return false;
     }
 
     private static async ValueTask ConnectHttpAsync(
@@ -79,8 +136,15 @@ internal static class PgProxyConnector
         CancellationToken cancellationToken)
     {
         ValidateHttpConnectHost(options.Host);
-        var authority = IPAddress.TryParse(options.Host, out var httpAddress) &&
-                           httpAddress.AddressFamily == AddressFamily.InterNetworkV6
+        if (options.Port is <= 0 or > ushort.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(options),
+                options.Port,
+                "PostgreSQL HTTP CONNECT target port must be between 1 and 65535.");
+        }
+
+        var authority = TryParseUnscopedIPv6(options.Host, out var httpAddress)
           ? $"[{httpAddress}]:{options.Port}"
           : $"{options.Host}:{options.Port}";
         var request = new StringBuilder()

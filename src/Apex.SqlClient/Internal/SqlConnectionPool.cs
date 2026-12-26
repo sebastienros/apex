@@ -886,7 +886,11 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 try
                 {
                     var valueTask = connections[index].Connection.DisposeAsync();
-                    if (!valueTask.IsCompletedSuccessfully)
+                    if (valueTask.IsCompletedSuccessfully)
+                    {
+                        valueTask.GetAwaiter().GetResult();
+                    }
+                    else
                     {
                         disposals[index] = valueTask.AsTask();
                     }
@@ -1669,6 +1673,15 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
             if (innerDispose.IsCompletedSuccessfully)
             {
+                try
+                {
+                    innerDispose.GetAwaiter().GetResult();
+                }
+                catch (Exception exception)
+                {
+                    return FinishDisposeAfterThrowAsync(ExceptionDispatchInfo.Capture(exception), owner, rented);
+                }
+
                 return owner is not null && rented is not null
                     ? owner.ReturnFastOrAsync(rented)
                     : ValueTask.CompletedTask;
@@ -2390,6 +2403,15 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
                 if (innerDispose.IsCompletedSuccessfully)
                 {
+                    try
+                    {
+                        innerDispose.GetAwaiter().GetResult();
+                    }
+                    catch (Exception exception)
+                    {
+                        return FinishDisposeAfterThrowAsync(_lease, ExceptionDispatchInfo.Capture(exception));
+                    }
+
                     return _lease.EndChildFastOrAsync();
                 }
 
@@ -2540,6 +2562,15 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
                 if (innerDispose.IsCompletedSuccessfully)
                 {
+                    try
+                    {
+                        innerDispose.GetAwaiter().GetResult();
+                    }
+                    catch (Exception exception)
+                    {
+                        return FinishDisposeAfterThrowAsync(_lease, ExceptionDispatchInfo.Capture(exception));
+                    }
+
                     return _lease.EndChildFastOrAsync();
                 }
 
@@ -2618,6 +2649,15 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
 
                 if (innerDispose.IsCompletedSuccessfully)
                 {
+                    try
+                    {
+                        innerDispose.GetAwaiter().GetResult();
+                    }
+                    catch (Exception exception)
+                    {
+                        return FinishDisposeAfterThrowAsync(_lease, ExceptionDispatchInfo.Capture(exception));
+                    }
+
                     return _lease.EndChildFastOrAsync();
                 }
 
