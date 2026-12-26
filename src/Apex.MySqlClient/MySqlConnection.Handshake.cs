@@ -45,6 +45,17 @@ public sealed partial class MySqlConnection
             }
         }
 
+        return await ConnectCoreAsync(
+          options,
+          authenticationMethod,
+          timeout).ConfigureAwait(false);
+    }
+
+    private static async ValueTask<MySqlConnection> ConnectCoreAsync(
+        MySqlConnectOptions options,
+        SqlAuthenticationMethod authenticationMethod,
+        CancellationTokenSource timeout)
+    {
         var socket = CreateSocket(options);
         Stream? stream = null;
         try
@@ -100,6 +111,12 @@ public sealed partial class MySqlConnection
                 throw new AuthenticationException("The MySQL server does not support TLS.");
             }
 
+            if (!upgrade && options.AllowCleartextPassword)
+            {
+                throw new AuthenticationException(
+                  "The MySQL server does not support TLS, which is required when AllowCleartextPassword is enabled.");
+            }
+
             var capabilities = ComputeCapabilities(options, handshake, upgrade);
             var sequence = handshake.Sequence;
             if (upgrade)
@@ -119,9 +136,17 @@ public sealed partial class MySqlConnection
                     await stream.DisposeAsync().ConfigureAwait(false);
                     stream = null;
                     socket.Dispose();
-                    return await ConnectAsync(
+                    if (options.AllowCleartextPassword)
+                    {
+                        throw new AuthenticationException(
+                          "TLS negotiation failed and AllowCleartextPassword requires TLS.",
+                          exception);
+                    }
+
+                    return await ConnectCoreAsync(
                       options with { SslMode = MySqlSslMode.Disabled },
-                      cancellationToken).ConfigureAwait(false);
+                      authenticationMethod,
+                      timeout).ConfigureAwait(false);
                 }
             }
 
@@ -142,8 +167,9 @@ public sealed partial class MySqlConnection
                 await connection.ApplySessionVariablesAsync(timeout.Token).ConfigureAwait(false);
                 return connection;
             }
-            catch
+            catch (Exception exception)
             {
+                connection.Invalidate(exception);
                 await connection.DisposeAsync().ConfigureAwait(false);
                 throw;
             }
@@ -277,6 +303,8 @@ public sealed partial class MySqlConnection
           version.Minor);
     }
 
+    private const int MaxAuthenticationRounds = 8;
+
     private async ValueTask AuthenticateAsync(
         MySqlHandshake handshake,
         byte sequence,
@@ -292,6 +320,7 @@ public sealed partial class MySqlConnection
             WriteHandshakeResponse(sequence, state.Plugin, state.Response ?? []);
             await _writer.FlushAsync(cancellationToken).ConfigureAwait(false);
 
+            var rounds = 0;
             while (true)
             {
                 using var packet = await _reader.ReadAsync(
@@ -301,6 +330,12 @@ public sealed partial class MySqlConnection
                 if (state.Completed)
                 {
                     return;
+                }
+
+                if (++rounds >= MaxAuthenticationRounds)
+                {
+                    throw new AuthenticationException(
+                      $"MySQL authentication did not complete within {MaxAuthenticationRounds} rounds.");
                 }
 
                 if (state.Response is not null)
@@ -327,7 +362,12 @@ public sealed partial class MySqlConnection
             throw ReadCommandError(payload);
         }
 
-        var header = payload.Length == 0 ? (byte)0 : payload[0];
+        if (payload.IsEmpty)
+        {
+            throw new InvalidDataException("Empty MySQL authentication packet.");
+        }
+
+        var header = payload[0];
         var next = (byte)(sequence + 1);
         if (header == MySqlProtocol.OkHeader)
         {
@@ -435,12 +475,24 @@ public sealed partial class MySqlConnection
     {
         if (state.AwaitingPublicKey)
         {
+            if (state.Plugin is not (MySqlProtocol.CachingSha2PasswordPlugin or MySqlProtocol.Sha256PasswordPlugin))
+            {
+                throw new AuthenticationException(
+                  $"MySQL authentication plugin '{state.Plugin}' does not support public key retrieval.");
+            }
+
             var publicKey = s_utf8.GetString(payload[1..]).TrimEnd('\0');
             return state with
             {
                 AwaitingPublicKey = false,
                 Response = MySqlAuthentication.EncryptPassword(password, state.Nonce, publicKey),
             };
+        }
+
+        if (state.Plugin != MySqlProtocol.CachingSha2PasswordPlugin)
+        {
+            throw new AuthenticationException(
+              $"Unexpected MySQL authentication continuation packet for plugin '{state.Plugin}'.");
         }
 
         var flag = payload.Length > 1 ? payload[1] : (byte)0;
@@ -501,11 +553,25 @@ public sealed partial class MySqlConnection
     private string SelectAuthenticationPlugin(string serverPlugin) =>
       _options.AuthenticationPlugin switch
       {
+          MySqlAuthenticationPlugin.Default => ValidatePlugin(serverPlugin),
           MySqlAuthenticationPlugin.NativePassword => MySqlProtocol.NativePasswordPlugin,
           MySqlAuthenticationPlugin.CachingSha2Password => MySqlProtocol.CachingSha2PasswordPlugin,
           MySqlAuthenticationPlugin.Sha256Password => MySqlProtocol.Sha256PasswordPlugin,
           MySqlAuthenticationPlugin.ClearPassword => ValidateCleartext(),
-          _ => ValidatePlugin(serverPlugin),
+          _ => throw new NotSupportedException(
+            $"MySQL authentication plugin '{_options.AuthenticationPlugin}' is not supported."),
+      };
+
+    private string? GetPinnedAuthenticationPlugin() =>
+      _options.AuthenticationPlugin switch
+      {
+          MySqlAuthenticationPlugin.Default => null,
+          MySqlAuthenticationPlugin.NativePassword => MySqlProtocol.NativePasswordPlugin,
+          MySqlAuthenticationPlugin.CachingSha2Password => MySqlProtocol.CachingSha2PasswordPlugin,
+          MySqlAuthenticationPlugin.Sha256Password => MySqlProtocol.Sha256PasswordPlugin,
+          MySqlAuthenticationPlugin.ClearPassword => MySqlProtocol.ClearPasswordPlugin,
+          _ => throw new NotSupportedException(
+            $"MySQL authentication plugin '{_options.AuthenticationPlugin}' is not supported."),
       };
 
     private string ValidatePlugin(string plugin)
@@ -515,6 +581,13 @@ public sealed partial class MySqlConnection
         {
             throw new AuthenticationException(
               "MySQL bearer tokens require mysql_clear_password authentication.");
+        }
+
+        if (GetPinnedAuthenticationPlugin() is { } pinned &&
+            !string.Equals(plugin, pinned, StringComparison.Ordinal))
+        {
+            throw new AuthenticationException(
+              $"MySQL server requested authentication plugin '{plugin}', which is not permitted when pinned to '{pinned}'.");
         }
 
         return plugin switch
@@ -623,12 +696,7 @@ public sealed partial class MySqlConnection
         var first = true;
         foreach ((var name, var value) in _options.SessionVariables)
         {
-            if (!IsValidSessionVariableName(name))
-            {
-                throw new ArgumentException(
-                  $"MySQL session variable name '{name}' is invalid.");
-            }
-
+            ValidateSessionVariable(name, value);
             if (!first)
             {
                 builder.Append(", ");
@@ -651,16 +719,48 @@ public sealed partial class MySqlConnection
             throw ReadCommandError(payload);
         }
 
-        var completion = payload.Length > 0 && payload[0] == MySqlProtocol.EofHeader
-          ? MySqlPackets.ReadEof(payload, _capabilities)
-          : MySqlPackets.ReadOk(payload, _capabilities);
+        if (payload.IsEmpty)
+        {
+            throw new InvalidDataException("Empty MySQL completion packet.");
+        }
+
+        MySqlCompletion completion = payload[0] switch
+        {
+            MySqlProtocol.OkHeader => MySqlPackets.ReadOk(payload, _capabilities),
+            MySqlProtocol.EofHeader when payload.Length < 9 => MySqlPackets.ReadEof(payload, _capabilities),
+            _ => throw new InvalidDataException(
+              $"Unexpected MySQL completion packet header 0x{payload[0]:X2}."),
+        };
         _status = completion.Status;
         _lastCommandInfo = completion.ToCommandInfo();
     }
 
-    private static bool IsValidSessionVariableName(string name)
+    private static void ValidateSessionVariables(IReadOnlyDictionary<string, string> sessionVariables)
     {
-        if (name.Length == 0)
+        foreach ((var name, var value) in sessionVariables)
+        {
+            ValidateSessionVariable(name, value);
+        }
+    }
+
+    private static void ValidateSessionVariable(string name, string value)
+    {
+        if (!IsValidSessionVariableName(name))
+        {
+            throw new ArgumentException(
+              $"MySQL session variable name '{name}' is invalid.");
+        }
+
+        if (!IsValidSessionVariableValue(value))
+        {
+            throw new ArgumentException(
+              $"MySQL session variable '{name}' has an invalid value.");
+        }
+    }
+
+    private static bool IsValidSessionVariableName(string? name)
+    {
+        if (string.IsNullOrEmpty(name))
         {
             return false;
         }
@@ -675,5 +775,92 @@ public sealed partial class MySqlConnection
         }
 
         return true;
+    }
+
+    internal static bool IsValidSessionVariableValue(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            return false;
+        }
+
+        var quote = '\0';
+        var parenDepth = 0;
+        for (var i = 0; i < value.Length; i++)
+        {
+            var character = value[i];
+            if (char.IsControl(character) || character == '\\')
+            {
+                return false;
+            }
+
+            if (quote != '\0')
+            {
+                if (character == quote)
+                {
+                    if (i + 1 < value.Length && value[i + 1] == quote)
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    quote = '\0';
+                }
+
+                continue;
+            }
+
+            switch (character)
+            {
+                case '\'':
+                case '"':
+                    quote = character;
+                    break;
+                case '(':
+                    parenDepth++;
+                    break;
+                case ')':
+                    if (--parenDepth < 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case ',':
+                    if (parenDepth == 0)
+                    {
+                        return false;
+                    }
+
+                    break;
+                case ';':
+                case '#':
+                case '`':
+                    return false;
+                case '-':
+                    if (i + 1 < value.Length && value[i + 1] == '-')
+                    {
+                        return false;
+                    }
+
+                    break;
+                case '/':
+                    if (i + 1 < value.Length && value[i + 1] == '*')
+                    {
+                        return false;
+                    }
+
+                    break;
+                case '*':
+                    if (i + 1 < value.Length && value[i + 1] == '/')
+                    {
+                        return false;
+                    }
+
+                    break;
+            }
+        }
+
+        return quote == '\0' && parenDepth == 0;
     }
 }

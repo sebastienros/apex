@@ -134,21 +134,45 @@ internal sealed class MySqlPacketWriter
             return ValueTask.CompletedTask;
         }
 
-        var writeTask = _stream.WriteAsync(_writer.WrittenMemory, cancellationToken);
+        ValueTask writeTask;
+        try
+        {
+            writeTask = _stream.WriteAsync(_writer.WrittenMemory, cancellationToken);
+        }
+        catch
+        {
+            ResetBuffer();
+            throw;
+        }
+
         if (!writeTask.IsCompletedSuccessfully)
         {
             return AwaitFlushAsync(writeTask);
         }
 
-        ResetBuffer();
+        try
+        {
+            writeTask.GetAwaiter().GetResult();
+        }
+        finally
+        {
+            ResetBuffer();
+        }
+
         return ValueTask.CompletedTask;
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask AwaitFlushAsync(ValueTask writeTask)
     {
-        await writeTask.ConfigureAwait(false);
-        ResetBuffer();
+        try
+        {
+            await writeTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            ResetBuffer();
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

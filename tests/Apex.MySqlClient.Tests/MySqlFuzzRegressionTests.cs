@@ -247,18 +247,30 @@ public sealed class MySqlFuzzRegressionTests
                 await WriteServerPacketAsync(stream1, 4, BuildSingleTextFieldRow("2"u8.ToArray())).ConfigureAwait(false);
 
                 await cancelTriggered.Task.ConfigureAwait(false);
-                if (closeSocketMidPacket)
+                try
                 {
-                    // Partial 2-byte header followed by immediate TCP FIN -> EndOfStreamException
-                    await stream1.WriteAsync(new byte[] { 0x08, 0x00 }).ConfigureAwait(false);
-                    client1.Client.Shutdown(SocketShutdown.Send);
+                    if (closeSocketMidPacket)
+                    {
+                        // Partial 2-byte header followed by immediate TCP FIN -> EndOfStreamException
+                        await stream1.WriteAsync(new byte[] { 0x08, 0x00 }).ConfigureAwait(false);
+                        client1.Client.Shutdown(SocketShutdown.Send);
+                    }
+                    else
+                    {
+                        // Malformed row length prefix (claims 9 bytes, sends 2) + extra unread bytes on open socket
+                        await WriteServerPacketAsync(stream1, 5, [0x09, (byte)'x', (byte)'y']).ConfigureAwait(false);
+                        await WriteServerPacketAsync(stream1, 6, BuildSingleTextFieldRow("999"u8.ToArray())).ConfigureAwait(false);
+                        await WriteServerPacketAsync(stream1, 7, BuildFinalOk()).ConfigureAwait(false);
+                    }
                 }
-                else
+                catch (IOException)
                 {
-                    // Malformed row length prefix (claims 9 bytes, sends 2) + extra unread bytes on open socket
-                    await WriteServerPacketAsync(stream1, 5, [0x09, (byte)'x', (byte)'y']).ConfigureAwait(false);
-                    await WriteServerPacketAsync(stream1, 6, BuildSingleTextFieldRow("999"u8.ToArray())).ConfigureAwait(false);
-                    await WriteServerPacketAsync(stream1, 7, BuildFinalOk()).ConfigureAwait(false);
+                }
+                catch (SocketException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
                 }
 
                 await rowReceived.Task.ConfigureAwait(false);
@@ -343,9 +355,22 @@ public sealed class MySqlFuzzRegressionTests
                 readyToCancel.TrySetResult();
 
                 await cancelCompleted.Task.ConfigureAwait(false);
-                // Corrupt row packet + trailing unread packet on an otherwise open TCP socket -> InvalidDataException
-                await WriteServerPacketAsync(stream1, 3, [0x09, (byte)'a']).ConfigureAwait(false);
-                await WriteServerPacketAsync(stream1, 4, BuildFinalOk()).ConfigureAwait(false);
+                try
+                {
+                    // Corrupt row packet + trailing unread packet on an otherwise open TCP socket -> InvalidDataException
+                    await WriteServerPacketAsync(stream1, 3, [0x09, (byte)'a']).ConfigureAwait(false);
+                    await WriteServerPacketAsync(stream1, 4, BuildFinalOk()).ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                }
+                catch (SocketException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
                 await releaseServer.Task.ConfigureAwait(false);
             }
 
@@ -419,10 +444,23 @@ public sealed class MySqlFuzzRegressionTests
                 readyToCancel.TrySetResult();
                 await cancelCompleted.Task.ConfigureAwait(false);
 
-                // Malformed PREPARE_OK payload + extra trailing packet on an open socket -> InvalidDataException
-                // while _sent is still false in MySqlRowReader.SendPreparedAsync.
-                await WriteServerPacketAsync(stream1, 1, [0x00, 0x01]).ConfigureAwait(false);
-                await WriteServerPacketAsync(stream1, 2, BuildSimpleColumnDef("stale", MySqlType.Long)).ConfigureAwait(false);
+                try
+                {
+                    // Malformed PREPARE_OK payload + extra trailing packet on an open socket -> InvalidDataException
+                    // while _sent is still false in MySqlRowReader.SendPreparedAsync.
+                    await WriteServerPacketAsync(stream1, 1, [0x00, 0x01]).ConfigureAwait(false);
+                    await WriteServerPacketAsync(stream1, 2, BuildSimpleColumnDef("stale", MySqlType.Long)).ConfigureAwait(false);
+                }
+                catch (IOException)
+                {
+                }
+                catch (SocketException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+
                 await releaseServer.Task.ConfigureAwait(false);
             }
 

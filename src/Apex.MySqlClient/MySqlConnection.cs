@@ -213,7 +213,7 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (InTransaction)
+        if (InTransaction && IsUsable)
         {
             throw new InvalidOperationException("A transaction is already active.");
         }
@@ -521,5 +521,8 @@ public sealed partial class MySqlConnection : ISqlConnection, ISqlResultReaderCo
             throw new NotSupportedException(
               "TLS support is disabled because the 'Apex.SqlClient.EnableTls' feature switch is set to false.");
         }
+
+        ArgumentNullException.ThrowIfNull(options.SessionVariables);
+        ValidateSessionVariables(options.SessionVariables);
     }
 }
