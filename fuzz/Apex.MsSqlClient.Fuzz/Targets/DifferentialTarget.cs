@@ -239,8 +239,8 @@ internal static class DifferentialTarget
         }
 
         // Avoid subtle Unicode whitespace / control-character trimming differences
-        // (DbConnectionOptions trims ASCII whitespace, whereas string.Trim trims all Unicode whitespace).
-        if (ContainsNonAsciiWhitespaceOrControl(text))
+        // and DbConnectionStringBuilder's '==' key-escaping quirk.
+        if (ContainsNonAsciiWhitespaceOrControl(text) || text.Contains("==", StringComparison.Ordinal))
         {
             return;
         }

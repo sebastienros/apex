@@ -152,7 +152,7 @@ internal static class DifferentialTarget
         {
         }
 
-        if (apex is null || npgsql is null)
+        if (apex is null || npgsql is null || raw.Contains("==", StringComparison.Ordinal))
         {
             return;
         }
@@ -357,8 +357,9 @@ internal static class DifferentialTarget
         }
 
         // Compare Database when a single non-empty path segment is present
+        // (skip malformed UTF-8 percent escapes: ConnectionUriParser decodes to U+FFFD whereas System.Uri leaves them escaped).
         var rawPath = sysUri.AbsolutePath.TrimStart('/');
-        if (rawPath.Length > 0 && !rawPath.Contains('/', StringComparison.Ordinal))
+        if (rawPath.Length > 0 && !rawPath.Contains('/', StringComparison.Ordinal) && !apex.Database.Contains('\uFFFD'))
         {
             var expectedDb = Uri.UnescapeDataString(rawPath);
             if (!string.Equals(apex.Database, expectedDb, StringComparison.Ordinal))
@@ -368,8 +369,8 @@ internal static class DifferentialTarget
             }
         }
 
-        // Compare UserInfo when present (no invalid control chars)
-        if (sysUri.UserInfo.Length > 0)
+        // Compare UserInfo when present (no invalid control chars or invalid UTF-8 percent-escapes)
+        if (sysUri.UserInfo.Length > 0 && !apex.Username.Contains('\uFFFD') && !apex.Password.Contains('\uFFFD'))
         {
             var colon = sysUri.UserInfo.IndexOf(':', StringComparison.Ordinal);
             var expectedUser = Uri.UnescapeDataString(colon < 0 ? sysUri.UserInfo : sysUri.UserInfo[..colon]);
