@@ -212,9 +212,9 @@ internal static class DifferentialTarget
         }
 
         // Filter out documented/non-bug grammar differences between DbConnectionStringBuilder
-        // and MySqlConnectionStringParser (non-ASCII Unicode whitespace like NBSP and ASCII
-        // control characters in unquoted values).
-        if (ContainsNonAsciiWhitespaceOrControl(input))
+        // and MySqlConnectionStringParser (non-ASCII Unicode whitespace like NBSP, ASCII
+        // control characters in unquoted values, and DbConnectionStringBuilder's '==' key-escaping).
+        if (ContainsNonAsciiWhitespaceOrControl(input) || input.Contains("==", StringComparison.Ordinal))
         {
             return;
         }
