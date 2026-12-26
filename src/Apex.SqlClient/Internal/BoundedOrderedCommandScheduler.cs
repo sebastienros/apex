@@ -208,6 +208,9 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         }
     }
 
+    private bool IsShuttingDown =>
+      _shutdown.IsCancellationRequested || Volatile.Read(ref _disposed) != 0;
+
     public ValueTask DisposeAsync()
     {
         var disposeTask = Volatile.Read(ref _disposeTask);
@@ -221,6 +224,10 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         {
             if (_disposeTask is null)
             {
+                Interlocked.CompareExchange(
+                  ref _terminalError,
+                  new ObjectDisposedException(nameof(BoundedOrderedCommandScheduler)),
+                  null);
                 Volatile.Write(ref _disposed, 1);
                 owner = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
                 Volatile.Write(ref _disposeTask, owner.Task);
@@ -242,12 +249,11 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         ExceptionDispatchInfo? cancelError = null;
         try
         {
-            // Cancel before completing the writer: the pump waits for commands without a token,
-            // so the writer completion is what wakes it, and it must then see the shutdown.
-            Interlocked.CompareExchange(
-              ref _terminalError,
-              new ObjectDisposedException(nameof(BoundedOrderedCommandScheduler)),
-              null);
+            // Complete the writer before cancelling shutdown: once TryComplete returns, no
+            // concurrent ExecuteAsync can enqueue a command after PumpAsync's finally drain.
+            // PumpAsync checks IsShuttingDown (_shutdown or _disposed) so waking on writer
+            // completion never starts queued commands before _shutdown.Cancel() runs.
+            _commands.Writer.TryComplete();
             try
             {
                 _shutdown.Cancel();
@@ -255,11 +261,6 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
             catch (Exception exception)
             {
                 cancelError = ExceptionDispatchInfo.Capture(exception);
-            }
-            finally
-            {
-                // Even if a cancellation callback throws, the pump must still be woken.
-                _commands.Writer.TryComplete();
             }
 
             try
@@ -378,7 +379,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
                 batch.Clear();
             }
         }
-        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+        catch (OperationCanceledException) when (IsShuttingDown)
         {
         }
         catch (Exception exception)
@@ -387,6 +388,9 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         }
         finally
         {
+            // Seal the channel before draining so no concurrent ExecuteAsync that passed the
+            // _disposed/_terminalError check before shutdown can commit a command after the drain.
+            _commands.Writer.TryComplete();
             var terminalError = GetTerminalError();
             if (deferred is not null)
             {
@@ -410,7 +414,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
     {
         // Disposal leaves the commands still queued (and a deferred barrier) for the drain in
         // PumpAsync's finally, which fails them without running them.
-        if (_shutdown.IsCancellationRequested)
+        if (IsShuttingDown)
         {
             return null;
         }
@@ -424,7 +428,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         // idle. Disposal completes the writer, which ends this wait.
         while (await _commands.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false))
         {
-            if (_shutdown.IsCancellationRequested)
+            if (IsShuttingDown)
             {
                 return null;
             }
@@ -501,7 +505,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         for (var index = 0; index < batch.Count; index++)
         {
             var entry = batch[index];
-            if (_shutdown.IsCancellationRequested)
+            if (IsShuttingDown)
             {
                 // Disposal fails the unsent rest of the batch (FailBatch); sending it would only
                 // put commands on the wire that no caller will get a result for.
@@ -554,7 +558,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
             }
         }
 
-        if (flushBatch && _flushBatchAsync is not null && !_shutdown.IsCancellationRequested)
+        if (flushBatch && _flushBatchAsync is not null && !IsShuttingDown)
         {
             try
             {
@@ -577,7 +581,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
         }
         else
         {
-            if (flushBatch && _shutdown.IsCancellationRequested)
+            if (flushBatch && IsShuttingDown)
             {
                 ClearUnsignaledSentFlags(batch);
             }
@@ -605,7 +609,7 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
                 }
             }
 
-            if (_shutdown.IsCancellationRequested)
+            if (IsShuttingDown)
             {
                 // Disposal fails the rest of the batch (FailBatch) instead of reading responses
                 // that no caller will get.
@@ -643,6 +647,11 @@ internal sealed class BoundedOrderedCommandScheduler : IAsyncDisposable
                 {
                     // Left incomplete and held: FailBatch fails it with the terminal error.
                     Stop(exception);
+                    if (pipelined)
+                    {
+                        CancelShutdownQuietly();
+                    }
+
                     return false;
                 }
 
