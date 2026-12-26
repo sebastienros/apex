@@ -480,7 +480,8 @@ public abstract class ApexDbCommand : DbCommand
                         CommandText!,
                         parameters,
                         cancellation.Token).ConfigureAwait(false);
-                return _adoReaderFactory?.GetRecordsAffected(result) ?? checked((int)result.AffectedRows);
+                return _adoReaderFactory?.GetRecordsAffected(result)
+                    ?? ApexResultReaderFactory.ToRecordsAffected(result.AffectedRows);
             }
             catch (Exception exception) when (cancellation.TranslateTimeout(exception, cancellationToken) is { } timeout)
             {
@@ -1088,7 +1089,8 @@ public class ApexDbDataReader : DbDataReader, IDbColumnSchemaGenerator
         EnsureCurrentRow();
         try
         {
-            return _valueReader.GetString(ordinal);
+            return _valueReader.GetString(ordinal)
+                ?? throw new InvalidCastException($"Column {ordinal} contains NULL.");
         }
         catch (SqlClientException exception)
         {
@@ -1601,7 +1603,8 @@ public class ApexDbDataReader : DbDataReader, IDbColumnSchemaGenerator
         if (_bytes![ordinal] is { } cached) return cached;
         try
         {
-            var value = _valueReader.GetBytes(ordinal);
+            var value = _valueReader.GetBytes(ordinal)
+                ?? throw new InvalidCastException($"Column {ordinal} contains NULL.");
             _bytes[ordinal] = value;
             return value;
         }
@@ -1615,7 +1618,10 @@ public class ApexDbDataReader : DbDataReader, IDbColumnSchemaGenerator
     {
         EnsureCurrentRow();
         EnsureValueCacheCapacity();
-        return _chars![ordinal] ??= GetString(ordinal);
+        if (_chars![ordinal] is { } cached) return cached;
+        var value = GetString(ordinal);
+        _chars[ordinal] = value;
+        return value;
     }
 
     private void EnsureValueCacheCapacity()
@@ -1689,9 +1695,20 @@ internal interface IApexAdoReaderFactory
 /// <summary>Executes commands through the native result-preserving reader capabilities.</summary>
 internal class ApexResultReaderFactory(string providerName) : IApexAdoReaderFactory
 {
+    internal static int ToRecordsAffected(long affectedRows) =>
+        affectedRows is >= 0 and <= int.MaxValue ? (int)affectedRows : -1;
+
+    internal static long AccumulateRecordsAffected(long total, int current)
+    {
+        if (current < 0) return total;
+        if (total < 0) return current;
+        return current > long.MaxValue - total ? long.MaxValue : total + current;
+    }
+
     public virtual bool CanExecuteNonQuery(string sql, ApexDbParameterCollection parameters) => false;
 
-    public virtual int GetRecordsAffected(SqlCommandResult result) => checked((int)result.AffectedRows);
+    public virtual int GetRecordsAffected(SqlCommandResult result) =>
+        ToRecordsAffected(result.AffectedRows);
 
     public ValueTask<ISqlRowReader> ExecuteReaderAsync(
         ISqlConnection connection,
@@ -1722,7 +1739,12 @@ internal class ApexResultReaderFactory(string providerName) : IApexAdoReaderFact
 /// <summary>Lightweight zero-allocation SQL keyword and single-statement scanner for ADO.NET non-query routing.</summary>
 internal static class ApexSqlText
 {
-    internal static ReadOnlySpan<char> GetLeadingKeyword(string sql, bool allowHashComments)
+    internal static ReadOnlySpan<char> GetLeadingKeyword(
+        string sql,
+        bool allowHashComments,
+        bool allowNestedBlockComments = false,
+        bool requireDashCommentWhitespace = false,
+        bool rejectExecutableComments = false)
     {
         var text = sql.AsSpan();
         var i = 0;
@@ -1733,7 +1755,7 @@ internal static class ApexSqlText
             {
                 i++;
             }
-            else if (c == '-' && i + 1 < text.Length && text[i + 1] == '-')
+            else if (IsLineCommentStart(text, i, requireDashCommentWhitespace))
             {
                 i = SkipLineComment(text, i + 2);
             }
@@ -1743,7 +1765,12 @@ internal static class ApexSqlText
             }
             else if (c == '/' && i + 1 < text.Length && text[i + 1] == '*')
             {
-                i = SkipBlockComment(text, i);
+                if (rejectExecutableComments && IsMySqlExecutableComment(text, i))
+                {
+                    return ReadOnlySpan<char>.Empty;
+                }
+
+                i = SkipBlockComment(text, i, allowNestedBlockComments);
             }
             else
             {
@@ -1765,7 +1792,10 @@ internal static class ApexSqlText
         bool backslashEscapes,
         bool allowHashComments,
         bool allowBacktickIdentifiers,
-        bool allowBracketIdentifiers)
+        bool allowBracketIdentifiers,
+        bool allowNestedBlockComments = false,
+        bool requireDashCommentWhitespace = false,
+        bool rejectExecutableComments = false)
     {
         var text = sql.AsSpan();
         var count = 0;
@@ -1783,7 +1813,7 @@ internal static class ApexSqlText
                 }
                 i++;
             }
-            else if (c == '-' && i + 1 < text.Length && text[i + 1] == '-')
+            else if (IsLineCommentStart(text, i, requireDashCommentWhitespace))
             {
                 i = SkipLineComment(text, i + 2);
             }
@@ -1793,7 +1823,12 @@ internal static class ApexSqlText
             }
             else if (c == '/' && i + 1 < text.Length && text[i + 1] == '*')
             {
-                i = SkipBlockComment(text, i);
+                if (rejectExecutableComments && IsMySqlExecutableComment(text, i))
+                {
+                    return false;
+                }
+
+                i = SkipBlockComment(text, i, allowNestedBlockComments);
             }
             else if (c is '\'' or '"')
             {
@@ -1820,22 +1855,48 @@ internal static class ApexSqlText
         return (hasContent ? count + 1 : count) == 1;
     }
 
+    private static bool IsLineCommentStart(ReadOnlySpan<char> sql, int i, bool requireDashCommentWhitespace) =>
+        sql[i] == '-' &&
+        i + 1 < sql.Length &&
+        sql[i + 1] == '-' &&
+        (!requireDashCommentWhitespace ||
+            i + 2 >= sql.Length ||
+            char.IsWhiteSpace(sql[i + 2]) ||
+            char.IsControl(sql[i + 2]));
+
+    private static bool IsMySqlExecutableComment(ReadOnlySpan<char> sql, int i) =>
+        (i + 2 < sql.Length && sql[i + 2] == '!') ||
+        (i + 3 < sql.Length && sql[i + 2] == 'M' && sql[i + 3] == '!');
+
     private static int SkipLineComment(ReadOnlySpan<char> sql, int i)
     {
         var end = sql[i..].IndexOfAny('\n', '\r');
         return end < 0 ? sql.Length : i + end + 1;
     }
 
-    private static int SkipBlockComment(ReadOnlySpan<char> sql, int i)
+    private static int SkipBlockComment(ReadOnlySpan<char> sql, int i, bool allowNestedBlockComments)
     {
+        var depth = 1;
         i += 2;
         while (i + 1 < sql.Length)
         {
-            if (sql[i] == '*' && sql[i + 1] == '/')
+            if (allowNestedBlockComments && sql[i] == '/' && sql[i + 1] == '*')
             {
-                return i + 2;
+                depth++;
+                i += 2;
             }
-            i++;
+            else if (sql[i] == '*' && sql[i + 1] == '/')
+            {
+                i += 2;
+                if (--depth == 0)
+                {
+                    return i;
+                }
+            }
+            else
+            {
+                i++;
+            }
         }
         return sql.Length;
     }
@@ -2389,7 +2450,7 @@ internal sealed class ApexDbBatchDataReader : DbDataReader, IDbColumnSchemaGener
     private bool _closed;
     private bool _allCommandsDrained;
     private bool _currentReleased;
-    private int _recordsAffected = -1;
+    private long _recordsAffected = -1;
 
     private ApexDbBatchDataReader(
         int commandCount,
@@ -2447,9 +2508,10 @@ internal sealed class ApexDbBatchDataReader : DbDataReader, IDbColumnSchemaGener
     public override bool HasRows => !_closed && !_currentReleased && _reader.HasRows;
     public override bool IsClosed => _closed;
     public override int RecordsAffected =>
-        _currentReleased
-            ? _recordsAffected
-            : CombineRecordsAffected(_recordsAffected, _reader.RecordsAffected);
+        ApexResultReaderFactory.ToRecordsAffected(
+            _currentReleased
+                ? _recordsAffected
+                : ApexResultReaderFactory.AccumulateRecordsAffected(_recordsAffected, _reader.RecordsAffected));
     public override object this[int ordinal] => _reader[ordinal];
     public override object this[string name] => _reader[name];
     public override bool GetBoolean(int ordinal) => _reader.GetBoolean(ordinal);
@@ -2468,6 +2530,7 @@ internal sealed class ApexDbBatchDataReader : DbDataReader, IDbColumnSchemaGener
 #pragma warning disable IL2093
     public override Type GetFieldType(int ordinal) => _reader.GetFieldType(ordinal);
 #pragma warning restore IL2093
+    public override T GetFieldValue<T>(int ordinal) => _reader.GetFieldValue<T>(ordinal);
     public override float GetFloat(int ordinal) => _reader.GetFloat(ordinal);
     public override Guid GetGuid(int ordinal) => _reader.GetGuid(ordinal);
     public override short GetInt16(int ordinal) => _reader.GetInt16(ordinal);
@@ -2601,7 +2664,7 @@ internal sealed class ApexDbBatchDataReader : DbDataReader, IDbColumnSchemaGener
 
             var current = _reader.RecordsAffected;
             _batchCommand.SetRecordsAffected(current);
-            _recordsAffected = CombineRecordsAffected(_recordsAffected, current);
+            _recordsAffected = ApexResultReaderFactory.AccumulateRecordsAffected(_recordsAffected, current);
         }
         finally
         {
@@ -2628,12 +2691,6 @@ internal sealed class ApexDbBatchDataReader : DbDataReader, IDbColumnSchemaGener
             }
         }
         while (await reader.NextResultAsync(cancellationToken).ConfigureAwait(false));
-    }
-
-    private static int CombineRecordsAffected(int total, int current)
-    {
-        if (current < 0) return total;
-        return total < 0 ? current : checked(total + current);
     }
 }
 
@@ -2741,7 +2798,7 @@ public abstract class ApexDbBatch : DbBatch
     public override async Task<int> ExecuteNonQueryAsync(CancellationToken cancellationToken = default)
     {
         ValidateConfiguration();
-        var total = -1;
+        var total = -1L;
         _activeCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var closeWhenDone = false;
         try
@@ -2758,19 +2815,14 @@ public abstract class ApexDbBatch : DbBatch
                     dbCommand.CommandTimeout = Timeout;
                     command.SetRecordsAffected(await dbCommand.ExecuteNonQueryAsync(_activeCancellation.Token)
                         .ConfigureAwait(false));
-                    if (command.RecordsAffected >= 0)
-                    {
-                        total = total < 0
-                            ? command.RecordsAffected
-                            : checked(total + command.RecordsAffected);
-                    }
+                    total = ApexResultReaderFactory.AccumulateRecordsAffected(total, command.RecordsAffected);
                 }
                 finally
                 {
                     await ReleaseExecutionCommandAsync(dbCommand).ConfigureAwait(false);
                 }
             }
-            return total;
+            return ApexResultReaderFactory.ToRecordsAffected(total);
         }
         finally
         {

@@ -464,6 +464,47 @@ public sealed class SqlConnectionPoolTests
     }
 
     [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task NamedResultReaderForwardsParameterNamesAndPinsLease(bool prepared)
+    {
+        List<FakeConnection> created = [];
+        await using var pool = CreatePool(created);
+        string[] names = ["@id", "@name"];
+
+        await using (var poolReader = await ((ISqlResultReaderConnection)pool).ExecuteResultReaderAsync(
+            "SELECT @id, @name", default, names, default))
+        {
+            CollectionAssert.AreEqual(names, created[0].LastResultParameterNames);
+            Assert.IsTrue(await ((ISqlResultBoundaryReader)poolReader).InitializeAsync());
+        }
+
+        var lease = await pool.GetConnectionAsync();
+        var statement = prepared ? await lease.PrepareAsync("SELECT @id, @name") : null;
+        var reader = prepared
+            ? await ((ISqlResultPreparedStatement)statement!).ExecuteResultReaderAsync(default, names, default)
+            : await ((ISqlResultReaderConnection)lease).ExecuteResultReaderAsync("SELECT @id, @name", default, names, default);
+
+        if (prepared)
+        {
+            CollectionAssert.AreEqual(names, created[0].PreparedStatement!.LastResultParameterNames);
+        }
+        else
+        {
+            CollectionAssert.AreEqual(names, created[0].LastResultParameterNames);
+        }
+
+        await lease.DisposeAsync();
+        if (statement is not null) await statement.DisposeAsync();
+        var queued = pool.GetConnectionAsync().AsTask();
+        Assert.IsFalse(queued.IsCompleted);
+
+        await reader.DisposeAsync();
+        await using var next = await queued.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.HasCount(1, created);
+    }
+
+    [TestMethod]
     public async Task OrdinaryPooledReadersDoNotAdvertiseResultCapabilities()
     {
         List<FakeConnection> created = [];
@@ -704,9 +745,21 @@ public sealed class SqlConnectionPoolTests
             CancellationToken cancellationToken = default) =>
           ValueTask.FromResult<ISqlRowReader>(new FakeRowReader());
 
+        internal string[]? LastResultParameterNames { get; private set; }
+
         public ValueTask<ISqlRowReader> ExecuteResultReaderAsync(
-            string sql, SqlParameters parameters, CancellationToken cancellationToken) =>
-            ValueTask.FromResult(ResultReader);
+            string sql, SqlParameters parameters, CancellationToken cancellationToken)
+        {
+            LastResultParameterNames = null;
+            return ValueTask.FromResult(ResultReader);
+        }
+
+        public ValueTask<ISqlRowReader> ExecuteResultReaderAsync(
+            string sql, SqlParameters parameters, string[]? parameterNames, CancellationToken cancellationToken)
+        {
+            LastResultParameterNames = parameterNames;
+            return ValueTask.FromResult(ResultReader);
+        }
 
         public ValueTask<ISqlTransaction> BeginTransactionAsync(
             CancellationToken cancellationToken = default) =>
@@ -784,9 +837,21 @@ public sealed class SqlConnectionPoolTests
             CancellationToken cancellationToken = default) =>
           ValueTask.FromResult<ISqlRowReader>(new FakeRowReader());
 
+        internal string[]? LastResultParameterNames { get; private set; }
+
         public ValueTask<ISqlRowReader> ExecuteResultReaderAsync(
-            SqlParameters parameters, CancellationToken cancellationToken) =>
-            ValueTask.FromResult<ISqlRowReader>(new FakeResultRowReader());
+            SqlParameters parameters, CancellationToken cancellationToken)
+        {
+            LastResultParameterNames = null;
+            return ValueTask.FromResult<ISqlRowReader>(new FakeResultRowReader());
+        }
+
+        public ValueTask<ISqlRowReader> ExecuteResultReaderAsync(
+            SqlParameters parameters, string[]? parameterNames, CancellationToken cancellationToken)
+        {
+            LastResultParameterNames = parameterNames;
+            return ValueTask.FromResult<ISqlRowReader>(new FakeResultRowReader());
+        }
 
         public IAsyncEnumerable<SqlRow> StreamAsync(
             SqlParameters parameters = default,

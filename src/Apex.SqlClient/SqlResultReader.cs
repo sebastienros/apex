@@ -24,6 +24,13 @@ internal interface ISqlResultReaderConnection
         string sql,
         SqlParameters parameters,
         CancellationToken cancellationToken);
+
+    ValueTask<ISqlRowReader> ExecuteResultReaderAsync(
+        string sql,
+        SqlParameters parameters,
+        string[]? parameterNames,
+        CancellationToken cancellationToken) =>
+        ExecuteResultReaderAsync(sql, parameters, cancellationToken);
 }
 
 internal interface ISqlResultPreparedStatement
@@ -31,6 +38,12 @@ internal interface ISqlResultPreparedStatement
     ValueTask<ISqlRowReader> ExecuteResultReaderAsync(
         SqlParameters parameters,
         CancellationToken cancellationToken);
+
+    ValueTask<ISqlRowReader> ExecuteResultReaderAsync(
+        SqlParameters parameters,
+        string[]? parameterNames,
+        CancellationToken cancellationToken) =>
+        ExecuteResultReaderAsync(parameters, cancellationToken);
 }
 
 internal interface ISqlRecordsAffectedReader

@@ -420,6 +420,20 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
     ValueTask<ISqlRowReader> ISqlResultReaderConnection.ExecuteResultReaderAsync(
         string sql,
         SqlParameters parameters,
+        CancellationToken cancellationToken) =>
+        ExecuteResultReaderCoreAsync(sql, parameters, parameterNames: null, cancellationToken);
+
+    ValueTask<ISqlRowReader> ISqlResultReaderConnection.ExecuteResultReaderAsync(
+        string sql,
+        SqlParameters parameters,
+        string[]? parameterNames,
+        CancellationToken cancellationToken) =>
+        ExecuteResultReaderCoreAsync(sql, parameters, parameterNames, cancellationToken);
+
+    private ValueTask<ISqlRowReader> ExecuteResultReaderCoreAsync(
+        string sql,
+        SqlParameters parameters,
+        string[]? parameterNames,
         CancellationToken cancellationToken)
     {
         var rent = RentAsync(cancellationToken);
@@ -433,7 +447,9 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                     throw new NotSupportedException("The pooled provider does not support result boundaries.");
                 }
 
-                var readerTask = resultConnection.ExecuteResultReaderAsync(sql, parameters, cancellationToken);
+                var readerTask = parameterNames is null
+                    ? resultConnection.ExecuteResultReaderAsync(sql, parameters, cancellationToken)
+                    : resultConnection.ExecuteResultReaderAsync(sql, parameters, parameterNames, cancellationToken);
                 if (readerTask.IsCompletedSuccessfully)
                 {
                     var reader = readerTask.Result;
@@ -453,7 +469,7 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
             }
         }
 
-        return ExecuteResultReaderSlowAsync(rent, sql, parameters, cancellationToken);
+        return ExecuteResultReaderSlowAsync(rent, sql, parameters, parameterNames, cancellationToken);
     }
 
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
@@ -461,6 +477,7 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         ValueTask<PooledConnection> rent,
         string sql,
         SqlParameters parameters,
+        string[]? parameterNames,
         CancellationToken cancellationToken)
     {
         var pooled = await rent.ConfigureAwait(false);
@@ -471,9 +488,13 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 throw new NotSupportedException("The pooled provider does not support result boundaries.");
             }
 
-            var reader = await resultConnection
-                .ExecuteResultReaderAsync(sql, parameters, cancellationToken)
-                .ConfigureAwait(false);
+            var reader = parameterNames is null
+                ? await resultConnection
+                    .ExecuteResultReaderAsync(sql, parameters, cancellationToken)
+                    .ConfigureAwait(false)
+                : await resultConnection
+                    .ExecuteResultReaderAsync(sql, parameters, parameterNames, cancellationToken)
+                    .ConfigureAwait(false);
             if (reader is ISqlResultBoundaryReader && reader is ISqlRecordsAffectedReader)
             {
                 return new PooledResultReader(this, pooled, reader);
@@ -1604,6 +1625,20 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
         ValueTask<ISqlRowReader> ISqlResultReaderConnection.ExecuteResultReaderAsync(
             string sql,
             SqlParameters parameters,
+            CancellationToken cancellationToken) =>
+            ExecuteResultReaderCoreAsync(sql, parameters, parameterNames: null, cancellationToken);
+
+        ValueTask<ISqlRowReader> ISqlResultReaderConnection.ExecuteResultReaderAsync(
+            string sql,
+            SqlParameters parameters,
+            string[]? parameterNames,
+            CancellationToken cancellationToken) =>
+            ExecuteResultReaderCoreAsync(sql, parameters, parameterNames, cancellationToken);
+
+        private ValueTask<ISqlRowReader> ExecuteResultReaderCoreAsync(
+            string sql,
+            SqlParameters parameters,
+            string[]? parameterNames,
             CancellationToken cancellationToken)
         {
             var connection = BeginChild();
@@ -1614,10 +1649,9 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                     throw new NotSupportedException("The pooled provider does not support result boundaries.");
                 }
 
-                var readerTask = resultConnection.ExecuteResultReaderAsync(
-                    sql,
-                    parameters,
-                    cancellationToken);
+                var readerTask = parameterNames is null
+                    ? resultConnection.ExecuteResultReaderAsync(sql, parameters, cancellationToken)
+                    : resultConnection.ExecuteResultReaderAsync(sql, parameters, parameterNames, cancellationToken);
                 if (readerTask.IsCompletedSuccessfully)
                 {
                     var reader = readerTask.Result;
@@ -1854,8 +1888,20 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                 }
             }
 
-            async ValueTask<ISqlRowReader> ISqlResultPreparedStatement.ExecuteResultReaderAsync(
+            ValueTask<ISqlRowReader> ISqlResultPreparedStatement.ExecuteResultReaderAsync(
                 SqlParameters parameters,
+                CancellationToken cancellationToken) =>
+                ExecuteResultReaderCoreAsync(parameters, parameterNames: null, cancellationToken);
+
+            ValueTask<ISqlRowReader> ISqlResultPreparedStatement.ExecuteResultReaderAsync(
+                SqlParameters parameters,
+                string[]? parameterNames,
+                CancellationToken cancellationToken) =>
+                ExecuteResultReaderCoreAsync(parameters, parameterNames, cancellationToken);
+
+            private async ValueTask<ISqlRowReader> ExecuteResultReaderCoreAsync(
+                SqlParameters parameters,
+                string[]? parameterNames,
                 CancellationToken cancellationToken)
             {
                 _lease.PinChild();
@@ -1866,9 +1912,13 @@ internal sealed class SqlConnectionPool<TConnection> : ISqlPool, ISqlResultReade
                         throw new NotSupportedException("The pooled provider statement does not support result boundaries.");
                     }
 
-                    var reader = await resultStatement.ExecuteResultReaderAsync(
-                        parameters,
-                        cancellationToken).ConfigureAwait(false);
+                    var reader = parameterNames is null
+                        ? await resultStatement
+                            .ExecuteResultReaderAsync(parameters, cancellationToken)
+                            .ConfigureAwait(false)
+                        : await resultStatement
+                            .ExecuteResultReaderAsync(parameters, parameterNames, cancellationToken)
+                            .ConfigureAwait(false);
                     return await WrapResultReaderAsync(_lease, reader).ConfigureAwait(false);
                 }
                 catch

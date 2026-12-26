@@ -162,6 +162,12 @@ internal sealed class MsSqlPreparedStatement : ISqlPreparedStatement, ISqlResult
         CancellationToken cancellationToken) =>
         ExecuteResultReaderAsync(parameters, cancellationToken);
 
+    ValueTask<ISqlRowReader> ISqlResultPreparedStatement.ExecuteResultReaderAsync(
+        SqlParameters parameters,
+        string[]? parameterNames,
+        CancellationToken cancellationToken) =>
+        ExecuteResultReaderAsync(parameters, parameterNames, cancellationToken);
+
     public IAsyncEnumerable<SqlRow> StreamAsync(
         SqlParameters parameters = default,
         int fetchSize = 50,

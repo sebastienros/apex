@@ -251,14 +251,22 @@ internal sealed class MySqlAdoReaderFactory : ApexResultReaderFactory
     private MySqlAdoReaderFactory() : base("MySQL") { }
 
     public override bool CanExecuteNonQuery(string sql, ApexDbParameterCollection parameters) =>
-        IsNonQueryKeyword(ApexSqlText.GetLeadingKeyword(sql, allowHashComments: true)) &&
+        IsNonQueryKeyword(ApexSqlText.GetLeadingKeyword(
+            sql,
+            allowHashComments: true,
+            allowNestedBlockComments: false,
+            requireDashCommentWhitespace: true,
+            rejectExecutableComments: true)) &&
         !sql.Contains("RETURNING", StringComparison.OrdinalIgnoreCase) &&
         ApexSqlText.IsSingleStatement(
             sql,
             backslashEscapes: true,
             allowHashComments: true,
             allowBacktickIdentifiers: true,
-            allowBracketIdentifiers: false);
+            allowBracketIdentifiers: false,
+            allowNestedBlockComments: false,
+            requireDashCommentWhitespace: true,
+            rejectExecutableComments: true);
 
     private static bool IsNonQueryKeyword(ReadOnlySpan<char> keyword) =>
         keyword.Equals("INSERT", StringComparison.OrdinalIgnoreCase) ||

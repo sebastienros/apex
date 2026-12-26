@@ -400,6 +400,13 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         CancellationToken cancellationToken) =>
         ExecuteResultReaderAsync(sql, parameters, cancellationToken);
 
+    ValueTask<ISqlRowReader> ISqlResultReaderConnection.ExecuteResultReaderAsync(
+        string sql,
+        SqlParameters parameters,
+        string[]? parameterNames,
+        CancellationToken cancellationToken) =>
+        ExecuteResultReaderAsync(sql, parameters, parameterNames, cancellationToken);
+
     internal ValueTask<ISqlRowReader> StartReaderAsInterfaceAsync(
         string sql,
         in SqlParameters parameters,
