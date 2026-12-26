@@ -120,6 +120,96 @@ public sealed class SqlRowPageTests
         }
     }
 
+    [TestMethod]
+    public void RowPageBuilderValidatesCapacitiesAndCapsDoublingAtArrayMaxLength()
+    {
+        TestRowDecoder decoder = new();
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new SqlRowPageBuilder(decoder, rowCapacity: 0));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new SqlRowPageBuilder(decoder, rowCapacity: -1));
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(
+            () => new SqlRowPageBuilder(decoder, rowCapacity: 1, byteCapacity: -1));
+
+        // byteCapacity == 0 grows cleanly on Add.
+        SqlRowPageBuilder zeroBytes = new(decoder, rowCapacity: 1, byteCapacity: 0);
+        SqlColumn[] columns = [new("value", 23, 4, -1, SqlDataFormat.Binary)];
+        zeroBytes.Add(TestRowDecoder.Encode(7));
+        zeroBytes.Add(TestRowDecoder.Encode(9));
+        var rows = zeroBytes.Build(columns);
+        Assert.HasCount(2, rows);
+        Assert.AreEqual(7, rows[0].GetInt32(0));
+        Assert.AreEqual(9, rows[1].GetInt32(0));
+
+        // Doubling past int.MaxValue / 2 caps at Array.MaxLength without OverflowException.
+        Assert.AreEqual(
+            Array.MaxLength,
+            SqlRowPageBuilder.ComputeNextCapacity(1_200_000_000, 1_300_000_000));
+        Assert.AreEqual(
+            Array.MaxLength,
+            SqlRowPageBuilder.ComputeNextCapacity(Array.MaxLength, Array.MaxLength));
+        Assert.ThrowsExactly<InvalidOperationException>(
+            () => SqlRowPageBuilder.ComputeNextCapacity(Array.MaxLength, Array.MaxLength + 1));
+    }
+
+    [TestMethod]
+    public void RowPageCollectionBuilderGetScratchSpanAndReleaseEnforceBoundaries()
+    {
+        TestRowDecoder decoder = new();
+        SqlColumn[] columns = [new("value", 23, 4, -1, SqlDataFormat.Binary)];
+        SqlRowPageCollectionBuilder builder = new(decoder);
+
+        Assert.ThrowsExactly<ArgumentOutOfRangeException>(() => builder.GetScratchSpan(-1));
+
+        builder.Add(TestRowDecoder.Encode(10));
+        builder.Add(TestRowDecoder.Encode(20));
+        Assert.AreEqual(2, builder.Count);
+
+        builder.Release();
+        Assert.AreEqual(0, builder.Count);
+
+        // After Release, builder can be reused cleanly without stale counts or offsets.
+        builder.Add(TestRowDecoder.Encode(99));
+        var rows = builder.Build(columns);
+        Assert.HasCount(1, rows);
+        Assert.AreEqual(99, rows[0].GetInt32(0));
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => builder.GetScratchSpan(4));
+    }
+
+    [TestMethod]
+    public void SqlColumnOrdinalMapHandlesNullColumnNamesSafely()
+    {
+        SqlColumn[] withNull =
+        [
+            new(null!, 23, 4, -1, SqlDataFormat.Binary),
+            new("id", 23, 4, -1, SqlDataFormat.Binary),
+        ];
+        SqlColumn[] withEmpty =
+        [
+            new(string.Empty, 23, 4, -1, SqlDataFormat.Binary),
+            new("id", 23, 4, -1, SqlDataFormat.Binary),
+        ];
+
+        SqlColumnOrdinalMap arrayMap = new(withNull);
+        SqlColumnOrdinalMap listMap = new((IReadOnlyList<SqlColumn>)new List<SqlColumn>(withNull));
+
+        Assert.IsTrue(arrayMap.TryGetValue("id", out var ordinal));
+        Assert.AreEqual(1, ordinal);
+        Assert.IsFalse(arrayMap.TryGetValue(null, out _));
+        Assert.IsFalse(arrayMap.TryGetValue(string.Empty, out _));
+        Assert.IsTrue(arrayMap.Matches(withNull));
+        Assert.IsFalse(arrayMap.Matches(withEmpty));
+        Assert.IsTrue(listMap.TryGetValue("id", out ordinal));
+        Assert.AreEqual(1, ordinal);
+
+        var cachedNull = SqlColumnOrdinalMapCache.GetOrAdd(withNull);
+        var cachedNullAgain = SqlColumnOrdinalMapCache.GetOrAdd((IReadOnlyList<SqlColumn>)new List<SqlColumn>(withNull));
+        var cachedEmpty = SqlColumnOrdinalMapCache.GetOrAdd(withEmpty);
+        Assert.AreSame(cachedNull, cachedNullAgain);
+        Assert.AreNotSame(cachedNull, cachedEmpty);
+    }
+
     private static byte[] Filled(int length, byte value)
     {
         var bytes = new byte[length];

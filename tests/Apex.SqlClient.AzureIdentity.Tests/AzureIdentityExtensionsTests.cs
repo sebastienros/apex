@@ -165,6 +165,113 @@ public sealed class AzureIdentityExtensionsTests
             new MySqlConnectOptions().UseAzureIdentity(credential, new AzureIdentityOptions { Username = "   " }));
     }
 
+    [TestMethod]
+    public async Task WhitespaceClaimsDoNotPoisonUsernameOrShadowValidFallbacks()
+    {
+        var header = Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(new { alg = "none" }));
+        var payloadWithWhitespaceXms = Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(
+            new Dictionary<string, string>
+            {
+                ["xms_mirid"] = "/subscriptions/sub/providers/Microsoft.ManagedIdentity/userAssignedIdentities/%20%20",
+                ["upn"] = "   ",
+                ["preferred_username"] = "valid@contoso.com",
+            }));
+        var credential1 = new RecordingCredential(
+            new AccessToken($"{header}.{payloadWithWhitespaceXms}.sig", DateTimeOffset.UtcNow.AddHours(1)));
+        var options1 = new PgConnectOptions().UseAzureIdentity(credential1);
+
+        var resolved1 = await options1.AuthenticationProvider!(CancellationToken.None);
+        Assert.AreEqual("valid@contoso.com", resolved1.Username);
+        Assert.HasCount(1, credential1.Requests);
+
+        var payloadAllWhitespace = Base64UrlEncode(JsonSerializer.SerializeToUtf8Bytes(
+            new Dictionary<string, string>
+            {
+                ["xms_mirid"] = "   ",
+                ["upn"] = " \t ",
+                ["preferred_username"] = "  ",
+                ["unique_name"] = "\r\n",
+            }));
+        var credential2 = new RecordingCredential(
+            new AccessToken($"{header}.{payloadAllWhitespace}.sig", DateTimeOffset.UtcNow.AddHours(1)),
+            CreateToken("management", "unique_name", "fallback@contoso.com"));
+        var options2 = new PgConnectOptions().UseAzureIdentity(credential2);
+
+        var resolved2 = await options2.AuthenticationProvider!(CancellationToken.None);
+        Assert.AreEqual("fallback@contoso.com", resolved2.Username);
+        Assert.HasCount(2, credential2.Requests);
+    }
+
+    [TestMethod]
+    public async Task NullOrWhitespaceAccessTokenThrowsInvalidOperationException()
+    {
+        AccessToken[] emptyTokens =
+        [
+            default,
+            new AccessToken(string.Empty, DateTimeOffset.UtcNow.AddHours(1)),
+            new AccessToken("   ", DateTimeOffset.UtcNow.AddHours(1)),
+        ];
+
+        foreach (var emptyToken in emptyTokens)
+        {
+            var pgOptions = new PgConnectOptions().UseAzureIdentity(new RecordingCredential(emptyToken));
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => pgOptions.AuthenticationProvider!(CancellationToken.None).AsTask());
+
+            var msSqlOptions = new MsSqlConnectOptions().UseAzureIdentity(new RecordingCredential(emptyToken));
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+                () => msSqlOptions.AuthenticationProvider!(CancellationToken.None).AsTask());
+        }
+
+        // Valid database token without username claims + empty management token must not NRE.
+        var pgManagementEmpty = new PgConnectOptions().UseAzureIdentity(
+            new RecordingCredential(CreateToken("database"), default));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => pgManagementEmpty.AuthenticationProvider!(CancellationToken.None).AsTask());
+    }
+
+    [TestMethod]
+    public async Task ConcurrentUsernameInferenceResolvesOnceAndPublishesConsistently()
+    {
+        var managementCalls = 0;
+        var credential = new ConcurrentManagementCredential(
+            CreateToken("database"),
+            CreateToken("management", "upn", "concurrent@contoso.com"),
+            () => Interlocked.Increment(ref managementCalls));
+        var options = new PgConnectOptions().UseAzureIdentity(credential);
+
+        var tasks = Enumerable.Range(0, 16)
+            .Select(_ => Task.Run(() => options.AuthenticationProvider!(CancellationToken.None).AsTask()))
+            .ToArray();
+        var results = await Task.WhenAll(tasks);
+
+        Assert.AreEqual(1, Volatile.Read(ref managementCalls));
+        Assert.IsTrue(results.All(static r => r.Username == "concurrent@contoso.com"));
+    }
+
+    private sealed class ConcurrentManagementCredential(
+        AccessToken databaseToken,
+        AccessToken managementToken,
+        Action onManagementRequest) : TokenCredential
+    {
+        public override AccessToken GetToken(TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public override async ValueTask<AccessToken> GetTokenAsync(
+            TokenRequestContext requestContext,
+            CancellationToken cancellationToken)
+        {
+            if (requestContext.Scopes.Contains("https://management.azure.com/.default"))
+            {
+                onManagementRequest();
+                await Task.Delay(20, cancellationToken);
+                return managementToken;
+            }
+
+            return databaseToken;
+        }
+    }
+
     private sealed class RecordingCredential(params AccessToken[] tokens) : TokenCredential
     {
         private readonly Queue<AccessToken> _tokens = new(tokens);

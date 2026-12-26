@@ -68,12 +68,28 @@ internal sealed class LowLevelTlsStream : Stream
                 TargetHost = authenticationOptions.TargetHost,
             };
         }
-        _context = TlsContext.CreateClient(contextOptions);
-        _session = new TlsBufferSession();
-        _session.SetContext(_context);
-        _cipherInput = ArrayPool<byte>.Shared.Rent(CipherBufferSize);
-        _cipherOutput = ArrayPool<byte>.Shared.Rent(CipherBufferSize);
-        _plainInput = ArrayPool<byte>.Shared.Rent(CipherBufferSize);
+        TlsContext? context = null;
+        TlsBufferSession? session = null;
+        try
+        {
+            context = TlsContext.CreateClient(contextOptions);
+            session = new TlsBufferSession();
+            session.SetContext(context);
+            _cipherInput = ArrayPool<byte>.Shared.Rent(CipherBufferSize);
+            _cipherOutput = ArrayPool<byte>.Shared.Rent(CipherBufferSize);
+            _plainInput = ArrayPool<byte>.Shared.Rent(CipherBufferSize);
+            _context = context;
+            _session = session;
+        }
+        catch
+        {
+            session?.Dispose();
+            context?.Dispose();
+            ReturnBuffer(ref _cipherInput);
+            ReturnBuffer(ref _cipherOutput);
+            ReturnBuffer(ref _plainInput);
+            throw;
+        }
     }
 
     internal SslApplicationProtocol NegotiatedApplicationProtocol =>
@@ -166,7 +182,20 @@ internal sealed class LowLevelTlsStream : Stream
                         _plainStart = 0;
                         _plainEnd = written;
                     }
-                    DrainPendingOutput();
+
+                    try
+                    {
+                        DrainPendingOutput();
+                    }
+                    catch
+                    {
+                        if (!usePlainBuffer && written > 0)
+                        {
+                            SavePlaintext(buffer[..written]);
+                        }
+
+                        throw;
+                    }
                 }
                 finally
                 {
@@ -263,7 +292,20 @@ internal sealed class LowLevelTlsStream : Stream
                         _plainStart = 0;
                         _plainEnd = written;
                     }
-                    await DrainPendingOutputAsync(cancellationToken).ConfigureAwait(false);
+
+                    try
+                    {
+                        await DrainPendingOutputAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        if (!usePlainBuffer && written > 0)
+                        {
+                            SavePlaintext(buffer.Span[..written]);
+                        }
+
+                        throw;
+                    }
                 }
                 finally
                 {
@@ -353,10 +395,11 @@ internal sealed class LowLevelTlsStream : Stream
                         GetCipherOutput(),
                         out var consumed,
                         out var written);
+                    var hadPendingOutput = _session.HasPendingOutput;
                     WriteCiphertext(written);
                     DrainPendingOutput();
                     buffer = buffer[consumed..];
-                    HandleWriteStatus(status, consumed, written);
+                    HandleWriteStatus(status, consumed, written, hadPendingOutput);
                 }
                 finally
                 {
@@ -395,12 +438,13 @@ internal sealed class LowLevelTlsStream : Stream
                         GetCipherOutput(),
                         out var consumed,
                         out var written);
+                    var hadPendingOutput = _session.HasPendingOutput;
                     await WriteCiphertextAsync(written, cancellationToken)
                       .ConfigureAwait(false);
                     await DrainPendingOutputAsync(cancellationToken)
                       .ConfigureAwait(false);
                     position += consumed;
-                    HandleWriteStatus(status, consumed, written);
+                    HandleWriteStatus(status, consumed, written, hadPendingOutput);
                 }
                 finally
                 {
@@ -482,6 +526,7 @@ internal sealed class LowLevelTlsStream : Stream
                 GetCipherOutput(),
                 out var consumed,
                 out var written);
+            var hadPendingOutput = _session.HasPendingOutput;
             ConsumeCiphertext(consumed);
             await WriteCiphertextAsync(written, cancellationToken).ConfigureAwait(false);
             await DrainPendingOutputAsync(cancellationToken).ConfigureAwait(false);
@@ -495,9 +540,9 @@ internal sealed class LowLevelTlsStream : Stream
                     break;
                 case TlsOperationStatus.DestinationTooSmall:
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (consumed == 0 && written == 0 && !_session.HasPendingOutput)
+                    if (consumed == 0 && written == 0 && !hadPendingOutput)
                     {
-                        GrowCipherOutput();
+                        GrowCipherOutput(isHandshake: true);
                     }
                     break;
                 case TlsOperationStatus.NeedsCertificateValidation:
@@ -561,31 +606,58 @@ internal sealed class LowLevelTlsStream : Stream
         }
     }
 
-    private static void HandleBufferedReadStatus(TlsOperationStatus status, int written)
+    private void HandleBufferedReadStatus(TlsOperationStatus status, int written)
     {
-        if (written > 0 ||
-            status is TlsOperationStatus.NeedMoreData or TlsOperationStatus.Complete)
+        if (written > 0)
         {
             return;
         }
 
-        if (status == TlsOperationStatus.Closed)
+        switch (status)
         {
-            return;
+            case TlsOperationStatus.NeedMoreData:
+            case TlsOperationStatus.Complete:
+            case TlsOperationStatus.Closed:
+                return;
+            case TlsOperationStatus.NeedsCertificateValidation:
+                ResolveCertificateValidation();
+                return;
+            case TlsOperationStatus.CertificateRequested:
+                ResolveClientCertificate();
+                return;
+            default:
+                throw UnexpectedStatus(status, "buffered read");
         }
-
-        throw UnexpectedStatus(status, "buffered read");
     }
 
-    private void HandleWriteStatus(TlsOperationStatus status, int consumed, int written)
+    internal void HandleWriteStatusForTest(
+        TlsOperationStatus status,
+        int consumed,
+        int written,
+        bool hadPendingOutput) =>
+        HandleWriteStatus(status, consumed, written, hadPendingOutput);
+
+    internal void HandleBufferedReadStatusForTest(TlsOperationStatus status, int written) =>
+        HandleBufferedReadStatus(status, written);
+
+    private void HandleWriteStatus(
+        TlsOperationStatus status,
+        int consumed,
+        int written,
+        bool hadPendingOutput)
     {
         switch (status)
         {
             case TlsOperationStatus.Complete:
-            case TlsOperationStatus.DestinationTooSmall:
-                if (consumed == 0 && written == 0 && !_session.HasPendingOutput)
+                if (consumed == 0 && written == 0 && !hadPendingOutput)
                 {
                     throw new IOException("TLS write made no forward progress.");
+                }
+                break;
+            case TlsOperationStatus.DestinationTooSmall:
+                if (consumed == 0 && written == 0 && !hadPendingOutput)
+                {
+                    GrowCipherOutput(isHandshake: false);
                 }
                 break;
             case TlsOperationStatus.NeedsCertificateValidation:
@@ -613,11 +685,12 @@ internal sealed class LowLevelTlsStream : Stream
         X509Certificate? selected;
         if (_authenticationOptions.LocalCertificateSelectionCallback is { } callback)
         {
+            using var remoteCertificate = _session.GetRemoteCertificate();
             selected = callback(
                 this,
                 _authenticationOptions.TargetHost ?? string.Empty,
                 certificates,
-                _session.GetRemoteCertificate(),
+                remoteCertificate,
                 _session.GetAcceptableIssuers()?.ToArray() ?? []);
         }
         else
@@ -636,16 +709,24 @@ internal sealed class LowLevelTlsStream : Stream
             return;
         }
 
-        var certificate = selected as X509Certificate2 ??
-          X509CertificateLoader.LoadCertificate(selected.GetRawCertData());
-        if (!certificate.HasPrivateKey)
+        X509Certificate2? loadedCertificate = null;
+        try
         {
-            throw new AuthenticationException(
-              "The selected TLS client certificate does not have a private key.");
-        }
+            var certificate = selected as X509Certificate2 ??
+              (loadedCertificate = X509CertificateLoader.LoadCertificate(selected.GetRawCertData()));
+            if (!certificate.HasPrivateKey)
+            {
+                throw new AuthenticationException(
+                  "The selected TLS client certificate does not have a private key.");
+            }
 
-        _session.SetClientCertificateContext(
-          SslStreamCertificateContext.Create(certificate, additionalCertificates: null));
+            _session.SetClientCertificateContext(
+              SslStreamCertificateContext.Create(certificate, additionalCertificates: null));
+        }
+        finally
+        {
+            loadedCertificate?.Dispose();
+        }
     }
 
     private static bool IsAcceptedClientCertificate(
@@ -734,14 +815,19 @@ internal sealed class LowLevelTlsStream : Stream
     private Span<byte> GetCipherOutput() =>
       _cipherOutput ?? throw new ObjectDisposedException(nameof(LowLevelTlsStream));
 
-    private void GrowCipherOutput()
+    internal int CipherOutputCapacityForTest => _cipherOutput?.Length ?? 0;
+
+    private void GrowCipherOutput(bool isHandshake = false)
     {
         var buffer = _cipherOutput ??
           throw new ObjectDisposedException(nameof(LowLevelTlsStream));
         if (buffer.Length >= MaximumCipherBufferSize)
         {
-            throw new AuthenticationException(
-              $"TLS handshake output exceeded {MaximumCipherBufferSize} bytes without making progress.");
+            throw isHandshake
+                ? new AuthenticationException(
+                    $"TLS handshake output exceeded {MaximumCipherBufferSize} bytes without making progress.")
+                : new IOException(
+                    $"TLS write output exceeded {MaximumCipherBufferSize} bytes without making progress.");
         }
 
         var grown = ArrayPool<byte>.Shared.Rent(
@@ -752,6 +838,25 @@ internal sealed class LowLevelTlsStream : Stream
 
     private Span<byte> GetPlainInput() =>
       _plainInput ?? throw new ObjectDisposedException(nameof(LowLevelTlsStream));
+
+    internal void SavePlaintextForTest(ReadOnlySpan<byte> plaintext) =>
+      SavePlaintext(plaintext);
+
+    private void SavePlaintext(ReadOnlySpan<byte> plaintext)
+    {
+        var destination = _plainInput ??
+          throw new ObjectDisposedException(nameof(LowLevelTlsStream));
+        if (plaintext.Length > destination.Length)
+        {
+            var grown = ArrayPool<byte>.Shared.Rent(plaintext.Length);
+            ArrayPool<byte>.Shared.Return(destination);
+            _plainInput = destination = grown;
+        }
+
+        plaintext.CopyTo(destination);
+        _plainStart = 0;
+        _plainEnd = plaintext.Length;
+    }
 
     private void ConsumeCiphertext(int consumed)
     {
@@ -883,9 +988,15 @@ internal sealed class LowLevelTlsStream : Stream
     {
         while (_session.HasPendingOutput)
         {
-            _ = _session.DrainPendingOutput(GetCipherOutput(), out var written);
+            var status = _session.DrainPendingOutput(GetCipherOutput(), out var written);
             if (written == 0)
             {
+                if (status == TlsOperationStatus.DestinationTooSmall)
+                {
+                    GrowCipherOutput();
+                    continue;
+                }
+
                 throw new IOException("TLS pending output could not be drained.");
             }
             _inner.Write(_cipherOutput!.AsSpan(0, written));
@@ -897,9 +1008,15 @@ internal sealed class LowLevelTlsStream : Stream
     {
         while (_session.HasPendingOutput)
         {
-            _ = _session.DrainPendingOutput(GetCipherOutput(), out var written);
+            var status = _session.DrainPendingOutput(GetCipherOutput(), out var written);
             if (written == 0)
             {
+                if (status == TlsOperationStatus.DestinationTooSmall)
+                {
+                    GrowCipherOutput();
+                    continue;
+                }
+
                 throw new IOException("TLS pending output could not be drained.");
             }
             await _inner.WriteAsync(
@@ -1035,8 +1152,14 @@ internal sealed class LowLevelTlsStream : Stream
         _cipherEnd = 0;
         try
         {
-            _session.Dispose();
-            _context.Dispose();
+            try
+            {
+                _session.Dispose();
+            }
+            finally
+            {
+                _context.Dispose();
+            }
         }
         finally
         {

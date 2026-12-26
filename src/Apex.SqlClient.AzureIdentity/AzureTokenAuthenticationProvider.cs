@@ -33,6 +33,12 @@ internal sealed class AzureTokenAuthenticationProvider
     {
         var token = await _credential.GetTokenAsync(_databaseRequest, cancellationToken)
           .ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token.Token))
+        {
+            throw new InvalidOperationException(
+                "The Microsoft Entra credential returned an empty access token.");
+        }
+
         var username = _inferUsername
             ? await GetUsernameAsync(token.Token, cancellationToken).ConfigureAwait(false)
             : null;
@@ -47,31 +53,45 @@ internal sealed class AzureTokenAuthenticationProvider
         string databaseToken,
         CancellationToken cancellationToken)
     {
-        if (_username is not null)
+        var cached = Volatile.Read(ref _username);
+        if (cached is not null)
         {
-            return _username;
+            return cached;
         }
 
         await _usernameGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_username is not null)
+            cached = Volatile.Read(ref _username);
+            if (cached is not null)
             {
-                return _username;
+                return cached;
             }
 
-            _username = ReadUsername(databaseToken);
-            if (_username is null)
+            var resolved = ReadUsername(databaseToken);
+            if (resolved is null)
             {
                 var managementToken = await _credential.GetTokenAsync(
                     _managementRequest,
                     cancellationToken).ConfigureAwait(false);
-                _username = ReadUsername(managementToken.Token);
+                if (string.IsNullOrWhiteSpace(managementToken.Token))
+                {
+                    throw new InvalidOperationException(
+                        "The Microsoft Entra credential returned an empty management access token.");
+                }
+
+                resolved = ReadUsername(managementToken.Token);
             }
 
-            return _username ?? throw new InvalidOperationException(
-                "The Microsoft Entra token does not contain a supported username claim. " +
-                "Specify AzureIdentityOptions.Username explicitly.");
+            if (resolved is null)
+            {
+                throw new InvalidOperationException(
+                    "The Microsoft Entra token does not contain a supported username claim. " +
+                    "Specify AzureIdentityOptions.Username explicitly.");
+            }
+
+            Volatile.Write(ref _username, resolved);
+            return resolved;
         }
         finally
         {
@@ -81,6 +101,11 @@ internal sealed class AzureTokenAuthenticationProvider
 
     private static string? ReadUsername(string token)
     {
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return null;
+        }
+
         var firstSeparator = token.IndexOf('.');
         var secondSeparator = firstSeparator < 0
             ? -1
@@ -115,9 +140,13 @@ internal sealed class AzureTokenAuthenticationProvider
                 var resourceName = separator < 0
                     ? managedIdentityResource
                     : managedIdentityResource[(separator + 1)..];
-                if (resourceName.Length > 0)
+                if (!string.IsNullOrWhiteSpace(resourceName))
                 {
-                    return Uri.UnescapeDataString(resourceName);
+                    var unescaped = Uri.UnescapeDataString(resourceName);
+                    if (!string.IsNullOrWhiteSpace(unescaped))
+                    {
+                        return unescaped;
+                    }
                 }
             }
 
@@ -134,7 +163,8 @@ internal sealed class AzureTokenAuthenticationProvider
     private static string? ReadStringClaim(JsonElement root, string name) =>
         root.TryGetProperty(name, out var claim) &&
         claim.ValueKind == JsonValueKind.String &&
-        claim.GetString() is { Length: > 0 } value
+        claim.GetString() is { } value &&
+        !string.IsNullOrWhiteSpace(value)
             ? value
             : null;
 

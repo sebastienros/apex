@@ -1143,6 +1143,187 @@ public sealed class BoundedOrderedCommandSchedulerTests
         }
     }
 
+    [TestMethod]
+    public async Task PipelinedAsyncFlushFailureDoesNotDeadlockReceiveBatch()
+    {
+        var flushStarted = NewGate();
+        var flushGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receiveStarted = NewGate();
+        IOException flushFailure = new("async flush failed");
+
+        await using BoundedOrderedCommandScheduler scheduler = new(
+            2,
+            4,
+            isFatal: static ex => ex is IOException,
+            flushBatchAsync: async _ =>
+            {
+                flushStarted.SetResult();
+                await flushGate.Task;
+            });
+        (var blocker, var releasePump) = await HoldPumpAsync(scheduler);
+
+        var first = scheduler.ExecuteAsync(
+            static _ => ValueTask.CompletedTask,
+            async cancellationToken =>
+            {
+                receiveStarted.SetResult();
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+                return 1;
+            },
+            flushBatch: true);
+        var second = Execute(scheduler, 2, flushBatch: true);
+
+        releasePump.SetResult();
+        await blocker;
+        await flushStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await receiveStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        flushGate.SetException(flushFailure);
+
+        Assert.AreSame(
+            flushFailure,
+            await AssertValueTaskThrowsExactlyAsync<IOException, int>(first)
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreSame(
+            flushFailure,
+            await AssertValueTaskThrowsExactlyAsync<IOException, int>(second)
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
+    [TestMethod]
+    public async Task PipelinedAsyncFlushFailureAbortsTransportWhenReceiveIgnoresShutdown()
+    {
+        var flushStarted = NewGate();
+        var flushGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receiveStarted = NewGate();
+        var transport = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var aborts = 0;
+        IOException flushFailure = new("async flush broken pipe");
+
+        await using BoundedOrderedCommandScheduler scheduler = new(
+            2,
+            4,
+            isFatal: static ex => ex is IOException,
+            flushBatchAsync: async _ =>
+            {
+                flushStarted.SetResult();
+                await flushGate.Task;
+            },
+            abortTransport: () =>
+            {
+                Interlocked.Increment(ref aborts);
+                transport.TrySetException(new IOException("transport aborted"));
+            },
+            abortGracePeriod: TimeSpan.FromMilliseconds(50));
+        (var blocker, var releasePump) = await HoldPumpAsync(scheduler);
+
+        var first = scheduler.ExecuteAsync(
+            static _ => ValueTask.CompletedTask,
+            _ =>
+            {
+                receiveStarted.SetResult();
+                return new ValueTask<int>(transport.Task);
+            },
+            flushBatch: true);
+        var second = Execute(scheduler, 2, flushBatch: true);
+
+        releasePump.SetResult();
+        await blocker;
+        await flushStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await receiveStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        flushGate.SetException(flushFailure);
+
+        Assert.AreSame(
+            flushFailure,
+            await AssertValueTaskThrowsExactlyAsync<IOException, int>(first)
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreSame(
+            flushFailure,
+            await AssertValueTaskThrowsExactlyAsync<IOException, int>(second)
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(1, Volatile.Read(ref aborts));
+    }
+
+    [TestMethod]
+    public async Task PipelinedFaultedFlushValueTaskDoesNotInvokeReceive()
+    {
+        var receiveCalls = 0;
+        IOException flushFailure = new("faulted flush value task");
+        await using BoundedOrderedCommandScheduler scheduler = new(
+            2,
+            4,
+            isFatal: static ex => ex is IOException,
+            flushBatchAsync: _ => ValueTask.FromException(flushFailure));
+        (var blocker, var releasePump) = await HoldPumpAsync(scheduler);
+
+        var first = scheduler.ExecuteAsync(
+            static _ => ValueTask.CompletedTask,
+            _ =>
+            {
+                Interlocked.Increment(ref receiveCalls);
+                return ValueTask.FromResult(1);
+            },
+            flushBatch: true);
+        var second = scheduler.ExecuteAsync(
+            static _ => ValueTask.CompletedTask,
+            _ =>
+            {
+                Interlocked.Increment(ref receiveCalls);
+                return ValueTask.FromResult(2);
+            },
+            flushBatch: true);
+
+        releasePump.SetResult();
+        await blocker;
+
+        Assert.AreSame(
+            flushFailure,
+            await AssertValueTaskThrowsExactlyAsync<IOException, int>(first)
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreSame(
+            flushFailure,
+            await AssertValueTaskThrowsExactlyAsync<IOException, int>(second)
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.AreEqual(0, Volatile.Read(ref receiveCalls));
+    }
+
+    [TestMethod]
+    public async Task DisposeAsyncCompletesPumpAbortAndCleanupWhenShutdownCallbackThrows()
+    {
+        var transport = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var receiveStarted = NewGate();
+        var aborts = 0;
+        BoundedOrderedCommandScheduler scheduler = new(
+            1,
+            4,
+            isFatal: static ex => ex is IOException,
+            abortTransport: () =>
+            {
+                Interlocked.Increment(ref aborts);
+                transport.TrySetException(new IOException("aborted"));
+            },
+            abortGracePeriod: TimeSpan.FromMilliseconds(50));
+
+        var inFlight = scheduler.ExecuteAsync(
+            static _ => ValueTask.CompletedTask,
+            async cancellationToken =>
+            {
+                using var registration = cancellationToken.Register(
+                    static () => throw new InvalidOperationException("callback failed"));
+                receiveStarted.SetResult();
+                return await transport.Task;
+            });
+        await receiveStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await Assert.ThrowsExactlyAsync<AggregateException>(
+            () => scheduler.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.AreEqual(1, Volatile.Read(ref aborts));
+        await AssertValueTaskThrowsExactlyAsync<ObjectDisposedException, int>(inFlight);
+        await scheduler.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private static ValueTask<int> Execute(
         BoundedOrderedCommandScheduler scheduler,
         int value,
