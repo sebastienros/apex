@@ -121,6 +121,62 @@ public sealed class MySqlPacketWriterTests
         await pipe.Writer.CompleteAsync();
     }
 
+    [TestMethod]
+    public async Task FlushAsyncInvokesGetResultOnSynchronouslyCompletedValueTaskSource()
+    {
+        TrackingValueTaskSourceStream stream = new();
+        MySqlPacketWriter writer = new(stream);
+
+        writer.WritePacket(sequence: 0, [1, 2, 3]);
+        await writer.FlushAsync(CancellationToken.None);
+
+        Assert.AreEqual(1, stream.GetResultCallCount);
+        CollectionAssert.AreEqual(new byte[] { 3, 0, 0, 0, 1, 2, 3 }, stream.WrittenBytes);
+
+        // Reuse the same IValueTaskSource on a second flush to verify reset/recycling succeeded.
+        writer.WritePacket(sequence: 1, [4, 5]);
+        await writer.FlushAsync(CancellationToken.None);
+
+        Assert.AreEqual(2, stream.GetResultCallCount);
+        CollectionAssert.AreEqual(new byte[] { 3, 0, 0, 0, 1, 2, 3, 2, 0, 0, 1, 4, 5 }, stream.WrittenBytes);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task FlushAsyncResetsBufferWhenWriteFails(bool failSynchronously)
+    {
+        FailOnceWriteStream stream = new(failSynchronously);
+        MySqlPacketWriter writer = new(stream);
+
+        writer.WritePacket(sequence: 0, "STALE"u8);
+        await Assert.ThrowsExactlyAsync<IOException>(() => writer.FlushAsync(CancellationToken.None).AsTask());
+
+        // Subsequent flush must not resend stale bytes left over from the failed write.
+        writer.WritePacket(sequence: 1, "FRESH"u8);
+        await writer.FlushAsync(CancellationToken.None);
+
+        CollectionAssert.AreEqual(
+          new byte[] { 5, 0, 0, 1, (byte)'F', (byte)'R', (byte)'E', (byte)'S', (byte)'H' },
+          stream.WrittenBytes);
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task FlushAsyncReleasesOversizedBufferWhenWriteFails(bool failSynchronously)
+    {
+        FailOnceWriteStream stream = new(failSynchronously);
+        MySqlPacketWriter writer = new(stream);
+        var oversized = new byte[2 * 1024 * 1024];
+
+        writer.WritePacket(sequence: 0, oversized);
+        Assert.IsTrue(writer.RetainedCapacity > oversized.Length);
+
+        await Assert.ThrowsExactlyAsync<IOException>(() => writer.FlushAsync(CancellationToken.None).AsTask());
+        Assert.IsTrue(writer.RetainedCapacity <= 16 * 1024);
+    }
+
     private static int ReadLength(ReadOnlySpan<byte> header) =>
       header[0] | (header[1] << 8) | (header[2] << 16);
 
@@ -139,5 +195,126 @@ public sealed class MySqlPacketWriterTests
         }
 
         return result;
+    }
+
+    private sealed class TrackingValueTaskSourceStream : Stream, System.Threading.Tasks.Sources.IValueTaskSource
+    {
+        private readonly MemoryStream _written = new();
+        private short _token;
+        private bool _inUse;
+
+        public int GetResultCallCount { get; private set; }
+
+        public byte[] WrittenBytes => _written.ToArray();
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _written.Length;
+        public override long Position
+        {
+            get => _written.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_inUse)
+            {
+                throw new InvalidOperationException("Previous IValueTaskSource operation was never consumed via GetResult().");
+            }
+
+            _written.Write(buffer.Span);
+            _inUse = true;
+            _token++;
+            return new ValueTask(this, _token);
+        }
+
+        public System.Threading.Tasks.Sources.ValueTaskSourceStatus GetStatus(short token)
+        {
+            if (token != _token)
+            {
+                throw new InvalidOperationException("Mismatched IValueTaskSource token.");
+            }
+
+            return System.Threading.Tasks.Sources.ValueTaskSourceStatus.Succeeded;
+        }
+
+        public void GetResult(short token)
+        {
+            if (token != _token || !_inUse)
+            {
+                throw new InvalidOperationException("Invalid GetResult invocation.");
+            }
+
+            _inUse = false;
+            GetResultCallCount++;
+        }
+
+        public void OnCompleted(
+            Action<object?> continuation,
+            object? state,
+            short token,
+            System.Threading.Tasks.Sources.ValueTaskSourceOnCompletedFlags flags) =>
+          continuation(state);
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _written.Write(buffer, offset, count);
+    }
+
+    private sealed class FailOnceWriteStream(bool failSynchronously) : Stream
+    {
+        private readonly MemoryStream _written = new();
+        private bool _failed;
+
+        public byte[] WrittenBytes => _written.ToArray();
+
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => _written.Length;
+        public override long Position
+        {
+            get => _written.Position;
+            set => throw new NotSupportedException();
+        }
+
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (!_failed)
+            {
+                _failed = true;
+                if (failSynchronously)
+                {
+                    throw new IOException("Simulated synchronous write failure.");
+                }
+
+                return FailAsynchronouslyAsync();
+            }
+
+            _written.Write(buffer.Span);
+            return ValueTask.CompletedTask;
+        }
+
+        private static async ValueTask FailAsynchronouslyAsync()
+        {
+            await Task.Yield();
+            throw new IOException("Simulated asynchronous write failure.");
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => _written.Write(buffer, offset, count);
     }
 }
