@@ -98,7 +98,7 @@ public sealed class MsSqlReviewBugFixTests
         wire.Write(payload);
 
         wire.Position = 0;
-        using (TdsTlsHandshakeStream asyncStream = new(wire, 512))
+        using (TdsTlsHandshakeStream asyncStream = new(wire, 512, leaveInnerStreamOpen: true))
         {
             var read = new byte[payload.Length];
             var count = await asyncStream.ReadAsync(read);

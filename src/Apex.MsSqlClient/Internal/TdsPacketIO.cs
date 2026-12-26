@@ -771,6 +771,8 @@ internal sealed class TdsPacketWriter : IDisposable
                 return AwaitWriteAndFlushHoldingLockAsync(writeTask, cancellationToken);
             }
 
+            writeTask.GetAwaiter().GetResult();
+
             if (!_skipFlush)
             {
                 var flushTask = _stream.FlushAsync(cancellationToken);

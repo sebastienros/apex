@@ -81,7 +81,7 @@ public sealed class TdsHandshakeTests
     public async Task TlsHandshakeBytesAreEncapsulatedInPreLoginPackets()
     {
         using MemoryStream output = new();
-        using (TdsTlsHandshakeStream handshake = new(output, 512))
+        using (TdsTlsHandshakeStream handshake = new(output, 512, leaveInnerStreamOpen: true))
         {
             await handshake.WriteAsync("client hello"u8.ToArray());
         }

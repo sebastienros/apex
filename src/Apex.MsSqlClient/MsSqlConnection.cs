@@ -424,6 +424,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 var sendTask = WriteRequestAsync(sql, in parameters, CancellationToken.None, parameterNames);
                 if (sendTask.IsCompletedSuccessfully)
                 {
+                    sendTask.GetAwaiter().GetResult();
                     var attention = BeginCommandAttention(cancellationToken);
                     MsSqlRowReader reader = preserveResultBoundaries
                         ? new MsSqlResultReader(this, null, false, cancellationToken, attention)
@@ -491,6 +492,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 var sendTask = SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None);
                 if (sendTask.IsCompletedSuccessfully)
                 {
+                    sendTask.GetAwaiter().GetResult();
                     var attention = BeginCommandAttention(cancellationToken);
                     MsSqlRowReader reader = preserveResultBoundaries
                         ? new MsSqlResultReader(this, statement, preparesHandle, cancellationToken, attention)
@@ -639,7 +641,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
         CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (Interlocked.Read(ref _transactionDescriptor) != 0)
+        if (HasActiveTransaction && IsUsable)
         {
             throw new InvalidOperationException("A transaction is already active.");
         }
@@ -796,6 +798,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 var sendTask = SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None);
                 if (sendTask.IsCompletedSuccessfully)
                 {
+                    sendTask.GetAwaiter().GetResult();
                     return ReceiveQueryAsync(
                         cancellationToken,
                         preparesHandle ? statement : null,
@@ -850,11 +853,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                   payload,
                   parameters,
                   Interlocked.Read(ref _transactionDescriptor));
-                var sendTask = SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None);
-                if (!sendTask.IsCompletedSuccessfully)
-                {
-                    await sendTask.ConfigureAwait(false);
-                }
+                await SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None).ConfigureAwait(false);
 
                 return await ReceiveQueryAsync(
                     cancellationToken,
@@ -935,11 +934,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                         payload,
                         batch[i],
                         Interlocked.Read(ref _transactionDescriptor));
-                    var sendTask = SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None);
-                    if (!sendTask.IsCompletedSuccessfully)
-                    {
-                        await sendTask.ConfigureAwait(false);
-                    }
+                    await SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None).ConfigureAwait(false);
 
                     results[i] = await ReceiveNonQueryAsync(
                         cancellationToken,
@@ -1006,6 +1001,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 var sendTask = SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None);
                 if (sendTask.IsCompletedSuccessfully)
                 {
+                    sendTask.GetAwaiter().GetResult();
                     return ReceiveNonQueryAsync(
                         cancellationToken,
                         preparesHandle ? statement : null,
@@ -1060,11 +1056,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                   payload,
                   parameters,
                   Interlocked.Read(ref _transactionDescriptor));
-                var sendTask = SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None);
-                if (!sendTask.IsCompletedSuccessfully)
-                {
-                    await sendTask.ConfigureAwait(false);
-                }
+                await SendRequestAsync(TdsMessageType.Rpc, CancellationToken.None).ConfigureAwait(false);
 
                 return await ReceiveNonQueryAsync(
                     cancellationToken,
@@ -1958,6 +1950,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 var sendTask = WriteSqlBatchRequestAsync(sql, CancellationToken.None);
                 if (sendTask.IsCompletedSuccessfully)
                 {
+                    sendTask.GetAwaiter().GetResult();
                     return ReceiveQueryAsync(cancellationToken, preparingStatement: null, releaseGate: true);
                 }
 
@@ -2040,11 +2033,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
             try
             {
-                var sendTask = WriteSqlBatchRequestAsync(sql, CancellationToken.None);
-                if (!sendTask.IsCompletedSuccessfully)
-                {
-                    await sendTask.ConfigureAwait(false);
-                }
+                await WriteSqlBatchRequestAsync(sql, CancellationToken.None).ConfigureAwait(false);
 
                 return await ReceiveQueryAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -2111,11 +2100,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
             try
             {
-                var sendTask = WriteRequestAsync(sql, in parameters, CancellationToken.None);
-                if (!sendTask.IsCompletedSuccessfully)
-                {
-                    await sendTask.ConfigureAwait(false);
-                }
+                await WriteRequestAsync(sql, in parameters, CancellationToken.None).ConfigureAwait(false);
 
                 return await ReceiveQueryAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -2168,6 +2153,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
                 var sendTask = WriteSqlBatchRequestAsync(sql, CancellationToken.None);
                 if (sendTask.IsCompletedSuccessfully)
                 {
+                    sendTask.GetAwaiter().GetResult();
                     return ReceiveNonQueryAsync(cancellationToken, preparingStatement: null, releaseGate: true);
                 }
 
@@ -2210,11 +2196,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
             try
             {
-                var sendTask = WriteSqlBatchRequestAsync(sql, CancellationToken.None);
-                if (!sendTask.IsCompletedSuccessfully)
-                {
-                    await sendTask.ConfigureAwait(false);
-                }
+                await WriteSqlBatchRequestAsync(sql, CancellationToken.None).ConfigureAwait(false);
 
                 return await ReceiveNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -2281,11 +2263,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
             try
             {
-                var sendTask = WriteRequestAsync(sql, in parameters, CancellationToken.None);
-                if (!sendTask.IsCompletedSuccessfully)
-                {
-                    await sendTask.ConfigureAwait(false);
-                }
+                await WriteRequestAsync(sql, in parameters, CancellationToken.None).ConfigureAwait(false);
 
                 return await ReceiveNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
@@ -2657,6 +2635,7 @@ public sealed class MsSqlConnection : ISqlConnection, ISqlResultReaderConnection
 
         if (sendTask.IsCompletedSuccessfully)
         {
+            sendTask.GetAwaiter().GetResult();
             TrimRequestBuffer();
             return ValueTask.CompletedTask;
         }
