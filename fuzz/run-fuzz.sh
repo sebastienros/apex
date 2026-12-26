@@ -70,6 +70,7 @@ run_driver() {
         "Apex.MsSqlClient.AdoNet.dll"
         "Apex.SqlClient.dll"
         "Apex.SqlClient.AdoNet.dll"
+        "Apex.SqlClient.AzureIdentity.dll"
       )
       ;;
     *)

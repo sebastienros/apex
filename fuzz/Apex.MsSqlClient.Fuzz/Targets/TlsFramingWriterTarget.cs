@@ -761,6 +761,12 @@ internal static class TlsFramingWriterTarget
         AssertPostDisposeThrow(
             () => _ = stream.ReadAsync(Memory<byte>.Empty, CancellationToken.None).AsTask().GetAwaiter().GetResult(),
             "ReadAsync(Memory.Empty)");
+        AssertPostDisposeThrow(
+            () => _ = stream.ReadAsync(buf, 0, buf.Length, CancellationToken.None).GetAwaiter().GetResult(),
+            "ReadAsync(byte[],full)");
+        AssertPostDisposeThrow(
+            () => _ = stream.ReadAsync(buf, 0, 0, CancellationToken.None).GetAwaiter().GetResult(),
+            "ReadAsync(byte[],0)");
         AssertPostDisposeThrow(() => stream.Write(buf.AsSpan()), "Write(Span)");
         AssertPostDisposeThrow(() => stream.Write(ReadOnlySpan<byte>.Empty), "Write(Span.Empty)");
         AssertPostDisposeThrow(() => stream.Write(buf, 0, buf.Length), "Write(byte[])");
@@ -770,6 +776,12 @@ internal static class TlsFramingWriterTarget
         AssertPostDisposeThrow(
             () => stream.WriteAsync(ReadOnlyMemory<byte>.Empty, CancellationToken.None).AsTask().GetAwaiter().GetResult(),
             "WriteAsync(Memory.Empty)");
+        AssertPostDisposeThrow(
+            () => stream.WriteAsync(buf, 0, buf.Length, CancellationToken.None).GetAwaiter().GetResult(),
+            "WriteAsync(byte[],full)");
+        AssertPostDisposeThrow(
+            () => stream.WriteAsync(buf, 0, 0, CancellationToken.None).GetAwaiter().GetResult(),
+            "WriteAsync(byte[],0)");
         AssertPostDisposeThrow(() => stream.Flush(), "Flush");
         AssertPostDisposeThrow(
             () => stream.FlushAsync(CancellationToken.None).GetAwaiter().GetResult(),
