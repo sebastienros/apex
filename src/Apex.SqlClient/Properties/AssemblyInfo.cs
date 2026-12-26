@@ -12,3 +12,6 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("Apex.PgClient.Tests")]
 [assembly: InternalsVisibleTo("Apex.MySqlClient.Tests")]
 [assembly: InternalsVisibleTo("Apex.MsSqlClient.Tests")]
+[assembly: InternalsVisibleTo("Apex.PgClient.Fuzz")]
+[assembly: InternalsVisibleTo("Apex.MySqlClient.Fuzz")]
+[assembly: InternalsVisibleTo("Apex.MsSqlClient.Fuzz")]

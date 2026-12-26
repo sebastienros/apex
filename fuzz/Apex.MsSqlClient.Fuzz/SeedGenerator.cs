@@ -1,0 +1,911 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Text;
+using Apex.MsSqlClient.Internal;
+
+namespace Apex.MsSqlClient.Fuzz;
+
+internal static class SeedGenerator
+{
+    internal static void GenerateAll(string rootDir)
+    {
+        GenerateConnectionStringSeeds(Path.Combine(rootDir, "connection-string"));
+        GeneratePacketIoSeeds(Path.Combine(rootDir, "packet-io"));
+        GeneratePreLoginFedAuthSeeds(Path.Combine(rootDir, "prelogin-fedauth"));
+        GenerateTokenReaderSeeds(Path.Combine(rootDir, "token-reader"));
+        GenerateStreamingTokenReaderSeeds(Path.Combine(rootDir, "streaming-token-reader"));
+        GenerateTypeRowCodecSeeds(Path.Combine(rootDir, "type-row-codec"));
+        GenerateQueryParserSeeds(Path.Combine(rootDir, "query-parser"));
+        GenerateWireSessionSeeds(Path.Combine(rootDir, "wire-session"));
+    }
+
+    private static void WriteSeed(string dir, string name, ReadOnlySpan<byte> content)
+    {
+        Directory.CreateDirectory(dir);
+        File.WriteAllBytes(Path.Combine(dir, name), content.ToArray());
+    }
+
+    private static void WriteTextSeed(string dir, string name, string text) =>
+        WriteSeed(dir, name, Encoding.UTF8.GetBytes(text));
+
+    private static void GenerateConnectionStringSeeds(string dir)
+    {
+        string[] seeds =
+        [
+            "Server=localhost;Database=master;User Id=sa;Password=TestPass123!;Encrypt=false",
+            "Server=tcp:db.example.com,1433;Initial Catalog=app;UID=user;PWD=pass;Encrypt=true;TrustServerCertificate=false",
+            "Data Source=[::1],14330;Initial Catalog={my;db};User ID='app''s user';Password=\"p\"\"w\";Encrypt=strict",
+            "Address=127.0.0.1,1433;Application Name=apex;Workstation ID=ws01;Packet Size=8192;Connect Timeout=15",
+            "Network Address=tcp:sql.internal;Encrypt=optional;Trust Server Certificate=yes;String Cache Capacity=128;String Cache Maximum Byte Length=512",
+            "Addr=host;HostNameInCertificate=cert.example.com;TLS HostName=tls.example.com;Use Experimental Low Level Tls=false",
+            "sqlserver://sa:p%40ss%3Aword@localhost:1433/mydb?encrypt=require&trustServerCertificate=false&applicationName=my+app",
+            "sqlserver://user:pass@[::1]:1444/app%20db?encrypt=strict&packetSize=4096&connectTimeout=10",
+            "sqlserver://localhost/master?encrypt=disable&workstationId=node%2B1",
+            "sqlserver://useronly@db.local",
+            "Server=localhost;Password={a}}b;c};Database=db",
+            "Server=tcp:localhost,65535;Packet Size=32767;Connect Timeout=0",
+            "Server=localhost;Packet Size=512;String Cache Capacity=0;String Cache Maximum Byte Length=0",
+            "   ; ; Server = localhost ; ; ",
+            "Server;Database=app",
+            "Server=[],1433;User ID=sa",
+            "Server=localhost,99999",
+            "Server=localhost;Password='unterminated",
+            "Server=localhost;Password='abc'trailing",
+            "sqlserver://user:pass@host1@host2:1433/db",
+            "sqlserver://[::1]/db?unknownKey=1",
+            "",
+        ];
+
+        for (var i = 0; i < seeds.Length; i++)
+        {
+            WriteTextSeed(dir, $"seed_{i:D2}.txt", seeds[i]);
+        }
+    }
+
+    private static void GeneratePacketIoSeeds(string dir)
+    {
+        var simpleDone = BuildDoneOnly();
+        var multiResult = BuildRichTokenStream();
+        var singlePacket = TdsPacketFramer.Frame(simpleDone, TdsMessageType.TabularResult, 4096);
+        var multiPacket = TdsPacketFramer.Frame(multiResult, TdsMessageType.TabularResult, 16);
+        var tinyPackets = TdsPacketFramer.Frame(multiResult, TdsMessageType.TabularResult, 9);
+        var preLoginTls = TdsPacketFramer.Frame("hello-tls-handshake-record-data"u8, TdsMessageType.PreLogin, 16);
+        var emptyPreLogin = TdsPacketFramer.Frame([], TdsMessageType.PreLogin, 512);
+
+        WriteSeed(dir, "exact_single.bin", Prepend(0x07, singlePacket));
+        WriteSeed(dir, "exact_multi_1byte.bin", Prepend(0x00, multiPacket));
+        WriteSeed(dir, "exact_tiny_limit.bin", Prepend(0x01, tinyPackets));
+        WriteSeed(dir, "exact_two_msgs.bin", Prepend(0x37, [.. singlePacket, .. multiPacket]));
+        WriteSeed(dir, "buffered_single.bin", Prepend(0x47, singlePacket));
+        WriteSeed(dir, "buffered_multi_3byte.bin", Prepend(0x42, multiPacket));
+        WriteSeed(dir, "buffered_smallbuf_tiny.bin", Prepend(0x48, tinyPackets));
+        WriteSeed(dir, "buffered_two_msgs.bin", Prepend(0x77, [.. singlePacket, .. multiPacket]));
+        WriteSeed(dir, "incremental_multi.bin", Prepend(0x82, multiPacket));
+        WriteSeed(dir, "incremental_tiny_512.bin", Prepend(0x88, tinyPackets));
+        WriteSeed(dir, "incremental_coalesce.bin", Prepend(0x87, [.. tinyPackets, .. singlePacket]));
+        WriteSeed(dir, "tls_valid.bin", Prepend(0xC2, preLoginTls));
+        WriteSeed(dir, "tls_empty_then_data.bin", Prepend(0xC0, [.. emptyPreLogin, .. emptyPreLogin, .. preLoginTls]));
+        WriteSeed(dir, "tls_many_empty.bin", Prepend(0xC7, Repeat(emptyPreLogin, 12)));
+        WriteSeed(dir, "bad_header_len.bin", Prepend(0x47, [0x04, 0x01, 0x00, 0x04, 0x00, 0x00, 0x01, 0x00]));
+        WriteSeed(dir, "type_change.bin", Prepend(0x07, [0x04, 0x00, 0x00, 0x09, 0x00, 0x00, 0x01, 0x00, 0xAA, 0x01, 0x01, 0x00, 0x09, 0x00, 0x00, 0x02, 0x00, 0xBB]));
+        WriteSeed(dir, "truncated_header.bin", Prepend(0x40, [0x04, 0x01, 0x00]));
+    }
+
+    private static void GeneratePreLoginFedAuthSeeds(string dir)
+    {
+        WriteSeed(dir, "prelogin_on.bin", Prepend(0x00, TdsPreLogin.Encode(TdsEncryptionLevel.On)));
+        WriteSeed(dir, "prelogin_off.bin", Prepend(0x00, TdsPreLogin.Encode(TdsEncryptionLevel.Off)));
+        WriteSeed(dir, "prelogin_notsup.bin", Prepend(0x00, TdsPreLogin.Encode(TdsEncryptionLevel.NotSupported)));
+        WriteSeed(dir, "prelogin_fedauth.bin", Prepend(0x00, TdsPreLogin.Encode(TdsEncryptionLevel.Required, requestFederatedAuthentication: true)));
+        WriteSeed(dir, "prelogin_with_nonce.bin", Prepend(0x00, BuildPreLoginWithNonce()));
+        WriteSeed(dir, "prelogin_truncated.bin", Prepend(0x00, [0x00, 0x00, 0x06, 0x00, 0x06, 0xFF]));
+
+        WriteSeed(dir, "fedauth_valid.bin", Prepend(0x01, BuildFedAuthInfo("https://login.microsoftonline.com/tenant", "https://database.windows.net/")));
+        WriteSeed(dir, "fedauth_empty.bin", Prepend(0x01, [0x00, 0x00, 0x00, 0x00]));
+        WriteSeed(dir, "fedauth_huge_count.bin", Prepend(0x01, [0xFF, 0xFF, 0xFF, 0x7F, 0x01, 0x00, 0x00, 0x00, 0x00]));
+
+        // Collation mode (control = 0x02 non-unicode, 0x06 unicode)
+        WriteSeed(dir, "coll_utf16.bin", Prepend(0x06, [0x09, 0x04, 0xD0, 0x00, 0x34, .. Encoding.Unicode.GetBytes("Hello SQL Server")]));
+        WriteSeed(dir, "coll_cp1252.bin", Prepend(0x02, [0x09, 0x04, 0x00, 0x00, 0x00, 0x41, 0x80, 0x93, 0x94, 0xFF]));
+        WriteSeed(dir, "coll_utf8.bin", Prepend(0x02, [0x09, 0x04, 0x00, 0x04, 0x00, .. Encoding.UTF8.GetBytes("Hello € UTF-8")]));
+        WriteSeed(dir, "coll_sortid_437.bin", Prepend(0x02, [0x00, 0x00, 0x00, 0x00, 32, 0x41, 0x80, 0x9C, 0xFE]));
+        WriteSeed(dir, "coll_sortid_850.bin", Prepend(0x02, [0x00, 0x00, 0x00, 0x00, 42, 0x41, 0x80, 0xA5]));
+        WriteSeed(dir, "coll_lcid_1251.bin", Prepend(0x02, [0x19, 0x04, 0x00, 0x00, 0x00, 0xC0, 0xC1, 0xD0]));
+        WriteSeed(dir, "coll_lcid_932.bin", Prepend(0x02, [0x11, 0x04, 0x00, 0x00, 0x00, 0x41, 0x42, 0x43]));
+        WriteSeed(dir, "coll_unknown_lcid.bin", Prepend(0x02, [0xFF, 0x0F, 0x00, 0x00, 0x00, 0x41]));
+
+        // Direct code page decode (control & 3 == 3)
+        WriteSeed(dir, "cp_utf16_valid.bin", Prepend(0x03, Encoding.Unicode.GetBytes("Unicode text")));
+        WriteSeed(dir, "cp_utf8_valid.bin", Prepend(0x07, Encoding.UTF8.GetBytes("UTF-8 café")));
+        WriteSeed(dir, "cp_1252_long.bin", Prepend(0x1B, Repeat([0x41, 0x80, 0xE9, 0xFF], 80)));
+    }
+
+    private static void GenerateTokenReaderSeeds(string dir)
+    {
+        WriteSeed(dir, "rich_stream.bin", Prepend(0x00, BuildRichTokenStream()));
+        WriteSeed(dir, "login_ack_stream.bin", Prepend(0x00, BuildLoginResponseStream(includeRouting: false, includeFedAuthAck: false)));
+        WriteSeed(dir, "login_routing_stream.bin", Prepend(0x00, BuildLoginResponseStream(includeRouting: true, includeFedAuthAck: true)));
+        WriteSeed(dir, "nbc_plp_stream.bin", Prepend(0x00, BuildNbcAndPlpStream()));
+        WriteSeed(dir, "all_types_stream.bin", Prepend(0x00, BuildAllScalarTypesStream()));
+        WriteSeed(dir, "return_value_stream.bin", Prepend(0x00, BuildPreparedReturnValueStream(73)));
+        WriteSeed(dir, "error_info_stream.bin", Prepend(0x00, BuildErrorAndInfoStream()));
+        WriteSeed(dir, "fedauth_info_token.bin", Prepend(0x00, BuildFedAuthInfoToken()));
+        WriteSeed(dir, "skip_tokens_stream.bin", Prepend(0x00, BuildSkippableTokensStream()));
+        WriteSeed(dir, "done_proc_inproc.bin", Prepend(0x01, BuildMultiDoneStream()));
+        WriteSeed(dir, "tx_envchanges.bin", Prepend(0x01, BuildTransactionEnvChangeStream()));
+
+        // Mode 2: raw ERROR/INFO message body
+        WriteSeed(dir, "raw_msg_32bit_line.bin", Prepend(0x02, BuildInfoBody(5701, 1, 10, "Changed database", "srv", "proc", line32: true)));
+        WriteSeed(dir, "raw_msg_16bit_line.bin", Prepend(0x02, BuildInfoBody(102, 1, 15, "Syntax error", "srv", "", line32: false)));
+
+        // Mode 3: raw ENVCHANGE body
+        WriteSeed(dir, "raw_env_db.bin", Prepend(0x03, BuildEnvChangeBody(TdsEnvironmentChange.Database, "appdb", "master")));
+        WriteSeed(dir, "raw_env_pktsize.bin", Prepend(0x03, BuildEnvChangeBody(TdsEnvironmentChange.PacketSize, "8192", "4096")));
+        WriteSeed(dir, "raw_env_begintx.bin", Prepend(0x03, [TdsEnvironmentChange.BeginTransaction, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0]));
+        WriteSeed(dir, "raw_env_committx.bin", Prepend(0x03, [TdsEnvironmentChange.CommitTransaction, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8]));
+        WriteSeed(dir, "raw_env_routing.bin", Prepend(0x03, BuildRoutingEnvChangeBody("sql2.example.com", 1433)));
+    }
+
+    private static void GenerateStreamingTokenReaderSeeds(string dir)
+    {
+        var rich = BuildRichTokenStream();
+        var allTypes = BuildAllScalarTypesStream();
+        var nbcPlp = BuildNbcAndPlpStream();
+        var retVal = BuildPreparedReturnValueStream(42);
+        var skippable = BuildSkippableTokensStream();
+        var errInfo = BuildErrorAndInfoStream();
+
+        WriteSeed(dir, "query_rich_full.bin", Prepend(0x07, rich));
+        WriteSeed(dir, "query_rich_1byte_pkt9.bin", Prepend(0x00, rich));
+        WriteSeed(dir, "query_rich_7byte_smallbuf.bin", Prepend(0x43, rich));
+        WriteSeed(dir, "query_alltypes_pkt11.bin", Prepend(0x0A, allTypes));
+        WriteSeed(dir, "query_nbc_plp_1byte.bin", Prepend(0x00, nbcPlp));
+        WriteSeed(dir, "query_nbc_plp_pkt16.bin", Prepend(0x12, nbcPlp));
+        WriteSeed(dir, "query_retval.bin", Prepend(0x05, retVal));
+        WriteSeed(dir, "query_skippable.bin", Prepend(0x03, skippable));
+        WriteSeed(dir, "query_error_info.bin", Prepend(0x04, errInfo));
+        WriteSeed(dir, "nonquery_rich.bin", Prepend(0x12, rich));
+        WriteSeed(dir, "nonquery_nbc_plp.bin", Prepend(0x10, nbcPlp));
+        WriteSeed(dir, "direct_rich_1byte.bin", Prepend(0x80, rich));
+        WriteSeed(dir, "direct_nbc_plp.bin", Prepend(0x82, nbcPlp));
+        WriteSeed(dir, "direct_alltypes_full.bin", Prepend(0x87, allTypes));
+        WriteSeed(dir, "direct_retval.bin", Prepend(0x83, retVal));
+        WriteSeed(dir, "raw_framed_rich.bin", Prepend(0x22, TdsPacketFramer.Frame(rich, TdsMessageType.TabularResult, 16)));
+        WriteSeed(dir, "raw_framed_direct.bin", Prepend(0xA1, TdsPacketFramer.Frame(nbcPlp, TdsMessageType.TabularResult, 11)));
+    }
+
+    private static void GenerateTypeRowCodecSeeds(string dir)
+    {
+        // Mode 0: COLMETADATA + ROW (or NBCROW if bit 2 set)
+        WriteSeed(dir, "meta_row_all_scalars.bin", Prepend(0x00, BuildAllScalarMetadataAndRow()));
+        WriteSeed(dir, "meta_nbcrow_plp.bin", Prepend(0x04, BuildNbcPlpMetadataAndRow()));
+        WriteSeed(dir, "meta_row_legacy_lobs.bin", Prepend(0x00, BuildLegacyLobMetadataAndRow()));
+        WriteSeed(dir, "meta_row_xml_json_udt.bin", Prepend(0x00, BuildXmlJsonUdtMetadataAndRow()));
+        WriteSeed(dir, "meta_row_nullable_nums.bin", Prepend(0x00, BuildNullableNumsMetadataAndRow()));
+        WriteSeed(dir, "meta_row_money_dates.bin", Prepend(0x00, BuildMoneyAndLegacyDatesMetadataAndRow()));
+        WriteSeed(dir, "meta_row_strings_collations.bin", Prepend(0x00, BuildCollatedStringsMetadataAndRow()));
+
+        // Mode 1: Single TdsTypeInfo + value
+        WriteSeed(dir, "single_int4.bin", Prepend(0x01, [TdsDataType.Int4, 0x2A, 0x00, 0x00, 0x00]));
+        WriteSeed(dir, "single_intn_null.bin", Prepend(0x01, [TdsDataType.IntN, 4, 0]));
+        WriteSeed(dir, "single_decimaln.bin", Prepend(0x01, [TdsDataType.DecimalN, 17, 38, 2, 13, 1, 0x39, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        WriteSeed(dir, "single_guid.bin", Prepend(0x01, [TdsDataType.Guid, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+        WriteSeed(dir, "single_date.bin", Prepend(0x01, [TdsDataType.Date, 3, 0x01, 0x02, 0x03]));
+        WriteSeed(dir, "single_time.bin", Prepend(0x01, [TdsDataType.Time, 7, 5, 0x00, 0x10, 0x20, 0x00, 0x00]));
+        WriteSeed(dir, "single_datetime2.bin", Prepend(0x01, [TdsDataType.DateTime2, 7, 8, 0, 0, 0, 0, 0, 0x01, 0x02, 0x03]));
+        WriteSeed(dir, "single_dto.bin", Prepend(0x01, [TdsDataType.DateTimeOffset, 7, 10, 0, 0, 0, 0, 0, 0x01, 0x02, 0x03, 0x00, 0x00]));
+        WriteSeed(dir, "single_datetime.bin", Prepend(0x01, [TdsDataType.DateTime, 0, 0, 0, 0, 0x2B, 0x01, 0, 0]));
+        WriteSeed(dir, "single_smalldatetime.bin", Prepend(0x01, [TdsDataType.DateTime4, 100, 0, 60, 0]));
+        WriteSeed(dir, "single_money.bin", Prepend(0x01, [TdsDataType.Money, 0, 0, 0, 0, 0x10, 0x27, 0, 0]));
+        WriteSeed(dir, "single_json_plp.bin", Prepend(0x01, [TdsDataType.Json, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, (byte)'{', (byte)'}', 0, 0, 0, 0]));
+        WriteSeed(dir, "single_nulltype.bin", Prepend(0x01, [TdsDataType.Null]));
+
+        // Mode 2: Raw row memory directly into MsSqlRowDecoder
+        WriteSeed(dir, "raw_decoder_int4.bin", Prepend(0x02, [TdsDataType.Int4, 4, 0, 0, 0, 0, 0, 0, 1, 0, 4, 0, 0, 0, 42, 0, 0, 0]));
+        WriteSeed(dir, "raw_decoder_null.bin", Prepend(0x02, [TdsDataType.Int4, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0x80]));
+
+        // Mode 3: Shape cache + RETURNVALUE
+        WriteSeed(dir, "shape_cache.bin", Prepend(0x03, BuildAllScalarMetadataAndRow()));
+        WriteSeed(dir, "return_value.bin", Prepend(0x03, BuildRawReturnValueBody(99)));
+    }
+
+    private static void GenerateQueryParserSeeds(string dir)
+    {
+        string[] seeds =
+        [
+            "SELECT 1",
+            "SELECT @P1, @P2 FROM [dbo].[Users] WHERE [Name] = N'O''Brien' -- comment",
+            "/* leading block comment */ INSERT INTO [t] ([a;b]) VALUES ('x;y')",
+            "-- line comment\nUPDATE [orders] SET [status] = 'done' WHERE id = @id",
+            "DELETE FROM [items] OUTPUT deleted.id WHERE id = @P1",
+            "MERGE INTO target USING source ON target.id = source.id WHEN MATCHED THEN DELETE;",
+            "SELECT 1; SELECT 2",
+            "INSERT INTO t VALUES (1); DELETE FROM t",
+            "SELECT \"quoted \"\"ident\"\"\", [bracket ]] ident] FROM t",
+            "/* unterminated block comment",
+            "SELECT 'unterminated string",
+            "SELECT [unterminated bracket",
+            "@P1 int,@P2 nvarchar(4000),@P3 numeric(38,2)",
+            "@P1 varbinary(8000),@P2 varbinary(max),@P3 int",
+            "@user_name",
+            "@@invalid_or_valid",
+            "@123invalid",
+            "  \t\r\n  ",
+            "",
+        ];
+
+        for (var i = 0; i < seeds.Length; i++)
+        {
+            WriteTextSeed(dir, $"seed_{i:D2}.sql", seeds[i]);
+        }
+    }
+
+    private static void GenerateWireSessionSeeds(string dir)
+    {
+        var preLoginPkt = TdsPacketFramer.Frame(TdsPreLogin.Encode(TdsEncryptionLevel.NotSupported), TdsMessageType.TabularResult, 512);
+        var preLoginFedAuthPkt = TdsPacketFramer.Frame(TdsPreLogin.Encode(TdsEncryptionLevel.NotSupported, requestFederatedAuthentication: true), TdsMessageType.TabularResult, 512);
+        var loginAckPkt = TdsPacketFramer.Frame(BuildLoginResponseStream(includeRouting: false, includeFedAuthAck: false), TdsMessageType.TabularResult, 512);
+        var loginRoutingPkt = TdsPacketFramer.Frame(BuildLoginResponseStream(includeRouting: true, includeFedAuthAck: false), TdsMessageType.TabularResult, 512);
+        var fedAuthInfoPkt = TdsPacketFramer.Frame(BuildFedAuthInfoToken(), TdsMessageType.TabularResult, 512);
+        var loginFedAuthAckPkt = TdsPacketFramer.Frame(BuildLoginResponseStream(includeRouting: false, includeFedAuthAck: true), TdsMessageType.TabularResult, 512);
+
+        var richTokens = BuildRichTokenStream();
+        var richPkt = TdsPacketFramer.Frame(richTokens, TdsMessageType.TabularResult, 512);
+        var allTypesTokens = BuildAllScalarTypesStream();
+        var nbcPlpTokens = BuildNbcAndPlpStream();
+        var prepTokens = BuildPreparedReturnValueStream(7);
+        var txBeginTokens = BuildTransactionEnvChangeStream();
+        var errTokens = BuildErrorAndInfoStream();
+
+        // Scenario 0 (bits 3..5 == 0): Full PreLogin + Login7 + QueryAsync
+        WriteSeed(dir, "s0_full_handshake_query.bin", Prepend(0x07, [.. preLoginPkt, .. loginAckPkt, .. richPkt]));
+        WriteSeed(dir, "s0_handshake_routing.bin", Prepend(0x03, [.. preLoginPkt, .. loginRoutingPkt]));
+        WriteSeed(dir, "s0_handshake_chunked1.bin", Prepend(0x00, [.. preLoginPkt, .. loginAckPkt, .. richPkt]));
+
+        // Scenario 1 (bits 3..5 == 1 => 0x08): PreLogin + FedAuth Login7 + RPC QueryAsync
+        WriteSeed(dir, "s1_fedauth_flow.bin", Prepend(0x0F, [.. preLoginFedAuthPkt, .. fedAuthInfoPkt, .. loginFedAuthAckPkt, .. richPkt]));
+
+        // Scenario 2 (0x10 raw, 0x50 auto-framed): SqlBatch QueryAsync
+        WriteSeed(dir, "s2_batch_auto_rich.bin", Prepend(0x57, richTokens));
+        WriteSeed(dir, "s2_batch_auto_alltypes.bin", Prepend(0x52, allTypesTokens));
+        WriteSeed(dir, "s2_batch_auto_nbcplp.bin", Prepend(0x50, nbcPlpTokens));
+        WriteSeed(dir, "s2_batch_auto_error.bin", Prepend(0x57, errTokens));
+
+        // Scenario 3 (0x18 raw, 0x58 auto-framed): ExecuteAsync + RPC QueryAsync
+        WriteSeed(dir, "s3_exec_rpc.bin", Prepend(0x1F, [.. TdsPacketFramer.Frame(BuildDoneOnly(rowCount: 3), TdsMessageType.TabularResult, 512), .. richPkt]));
+
+        // Scenario 4 (0x20 raw, 0x60 auto-framed): ExecuteReaderAsync (zero-copy MsSqlRowReader)
+        WriteSeed(dir, "s4_reader_rich.bin", Prepend(0x67, richTokens));
+        WriteSeed(dir, "s4_reader_nbcplp_chunk2.bin", Prepend(0x61, nbcPlpTokens));
+        WriteSeed(dir, "s4_reader_alltypes.bin", Prepend(0x65, allTypesTokens));
+
+        // Scenario 5 (0x28 raw, 0x68 auto-framed): ExecuteResultReaderAsync (multi-result boundaries)
+        WriteSeed(dir, "s5_result_reader_multi.bin", Prepend(0x6F, richTokens));
+        WriteSeed(dir, "s5_result_reader_error.bin", Prepend(0x6F, errTokens));
+
+        // Scenario 6 (0x30 raw, 0x70 auto-framed): PreparedStatement (sp_prepexec + sp_execute + sp_unprepare)
+        WriteSeed(dir, "s6_prepared_cycle.bin", Prepend(0x37, [.. TdsPacketFramer.Frame(prepTokens, TdsMessageType.TabularResult, 512), .. richPkt, .. TdsPacketFramer.Frame(BuildDoneOnly(), TdsMessageType.TabularResult, 512)]));
+
+        // Scenario 7 (0x38 raw, 0x78 auto-framed): StreamAsync + BeginTransactionAsync
+        WriteSeed(dir, "s7_stream_and_tx.bin", Prepend(0x3F, [.. richPkt, .. TdsPacketFramer.Frame(txBeginTokens, TdsMessageType.TabularResult, 512), .. TdsPacketFramer.Frame(BuildDoneOnly(), TdsMessageType.TabularResult, 512)]));
+        WriteSeed(dir, "s7_stream_auto_nbc.bin", Prepend(0x7A, nbcPlpTokens));
+    }
+
+    // --- Wire payload builders ---
+
+    private static byte[] Prepend(byte control, ReadOnlySpan<byte> payload)
+    {
+        var result = new byte[1 + payload.Length];
+        result[0] = control;
+        payload.CopyTo(result.AsSpan(1));
+        return result;
+    }
+
+    private static byte[] Repeat(byte[] chunk, int count)
+    {
+        var result = new byte[chunk.Length * count];
+        for (var i = 0; i < count; i++)
+        {
+            chunk.CopyTo(result, i * chunk.Length);
+        }
+
+        return result;
+    }
+
+    private static byte[] BuildDoneOnly(ushort status = 0, long rowCount = 0)
+    {
+        ArrayBufferWriter<byte> w = new();
+        WriteDone(w, status, 0xC1, rowCount);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static void WriteDone(ArrayBufferWriter<byte> w, ushort status, ushort cmd, long count, byte token = TdsTokenType.Done)
+    {
+        w.WriteByte(token);
+        w.WriteUInt16LittleEndian(status);
+        w.WriteUInt16LittleEndian(cmd);
+        w.WriteInt64LittleEndian(count);
+    }
+
+    private static void WriteColumn(ArrayBufferWriter<byte> w, string name, byte type, ReadOnlySpan<byte> typeInfo = default)
+    {
+        w.WriteUInt32LittleEndian(0);
+        w.WriteUInt16LittleEndian(1);
+        w.WriteByte(type);
+        w.Write(typeInfo);
+        w.WriteBVarChar(name);
+    }
+
+    private static byte[] CharInfo(ushort maxLen, uint collationInfo = 0x00D0_0409, byte sortId = 0x34)
+    {
+        var b = new byte[7];
+        BinaryPrimitives.WriteUInt16LittleEndian(b, maxLen);
+        BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(2), collationInfo);
+        b[6] = sortId;
+        return b;
+    }
+
+    private static byte[] BuildInfoBody(int number, byte state, byte severity, string message, string server, string proc, bool line32)
+    {
+        ArrayBufferWriter<byte> b = new();
+        b.WriteInt32LittleEndian(number);
+        b.WriteByte(state);
+        b.WriteByte(severity);
+        b.WriteUInt16LittleEndian(checked((ushort)message.Length));
+        b.WriteUtf16(message);
+        b.WriteBVarChar(server);
+        b.WriteBVarChar(proc);
+        if (line32)
+        {
+            b.WriteInt32LittleEndian(12);
+        }
+        else
+        {
+            b.WriteUInt16LittleEndian(12);
+        }
+
+        return b.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildEnvChangeBody(byte type, string newVal, string oldVal)
+    {
+        ArrayBufferWriter<byte> b = new();
+        b.WriteByte(type);
+        b.WriteBVarChar(newVal);
+        b.WriteBVarChar(oldVal);
+        return b.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildRoutingEnvChangeBody(string host, ushort port)
+    {
+        ArrayBufferWriter<byte> routing = new();
+        routing.WriteByte(0); // TCP
+        routing.WriteUInt16LittleEndian(port);
+        routing.WriteUInt16LittleEndian(checked((ushort)host.Length));
+        routing.WriteUtf16(host);
+
+        ArrayBufferWriter<byte> b = new();
+        b.WriteByte(TdsEnvironmentChange.Routing);
+        b.WriteUInt16LittleEndian(checked((ushort)routing.WrittenCount));
+        b.Write(routing.WrittenSpan);
+        b.WriteUInt16LittleEndian(0);
+        return b.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildRichTokenStream()
+    {
+        ArrayBufferWriter<byte> w = new();
+        var infoBody = BuildInfoBody(5701, 2, 0, "Changed database context to 'app'.", "sql1", "", line32: true);
+        w.WriteByte(TdsTokenType.Info);
+        w.WriteUInt16LittleEndian(checked((ushort)infoBody.Length));
+        w.Write(infoBody);
+
+        var envBody = BuildEnvChangeBody(TdsEnvironmentChange.Database, "app", "master");
+        w.WriteByte(TdsTokenType.EnvironmentChange);
+        w.WriteUInt16LittleEndian(checked((ushort)envBody.Length));
+        w.Write(envBody);
+
+        // Result set 1: 2 columns, 3 rows
+        w.WriteByte(TdsTokenType.ColumnMetadata);
+        w.WriteUInt16LittleEndian(2);
+        WriteColumn(w, "id", TdsDataType.Int4);
+        WriteColumn(w, "name", TdsDataType.NVarChar, CharInfo(200));
+
+        for (var i = 1; i <= 3; i++)
+        {
+            w.WriteByte(TdsTokenType.Row);
+            w.WriteInt32LittleEndian(i);
+            var s = Encoding.Unicode.GetBytes($"row_{i}");
+            w.WriteUInt16LittleEndian(checked((ushort)s.Length));
+            w.Write(s);
+        }
+
+        WriteDone(w, (ushort)(TdsDoneStatus.More | TdsDoneStatus.Count), 0xC1, 3);
+
+        // Result set 2: 1 column, 1 row
+        w.WriteByte(TdsTokenType.ColumnMetadata);
+        w.WriteUInt16LittleEndian(1);
+        WriteColumn(w, "flag", TdsDataType.BitN, [1]);
+        w.WriteByte(TdsTokenType.Row);
+        w.WriteByte(1);
+        w.WriteByte(1);
+        WriteDone(w, (ushort)TdsDoneStatus.Count, 0xC1, 1);
+
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildNbcAndPlpStream()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteByte(TdsTokenType.ColumnMetadata);
+        w.Write(BuildNbcPlpMetadataAndRow(includeRowToken: true));
+        WriteDone(w, (ushort)TdsDoneStatus.Count, 0xC1, 1);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildNbcPlpMetadataAndRow(bool includeRowToken = false)
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteUInt16LittleEndian(3);
+        WriteColumn(w, "c0", TdsDataType.IntN, [4]);
+        WriteColumn(w, "c1", TdsDataType.NVarChar, CharInfo(ushort.MaxValue));
+        WriteColumn(w, "c2", TdsDataType.BigVarBinary, [0xFF, 0xFF]);
+
+        if (includeRowToken)
+        {
+            w.WriteByte(TdsTokenType.NbcRow);
+        }
+
+        // NBCROW body: bitmap = 0x01 (c0 is NULL)
+        w.WriteByte(0x01);
+        // c1: known-length 2-chunk PLP
+        var p1 = Encoding.Unicode.GetBytes("hello ");
+        var p2 = Encoding.Unicode.GetBytes("world");
+        w.WriteUInt64LittleEndian(checked((ulong)(p1.Length + p2.Length)));
+        w.WriteUInt32LittleEndian(checked((uint)p1.Length));
+        w.Write(p1);
+        w.WriteUInt32LittleEndian(checked((uint)p2.Length));
+        w.Write(p2);
+        w.WriteUInt32LittleEndian(0);
+        // c2: unknown-length PLP
+        w.WriteUInt64LittleEndian(TdsRowCodec.UnknownPlpLength);
+        w.WriteUInt32LittleEndian(4);
+        w.Write((ReadOnlySpan<byte>)[0xDE, 0xAD, 0xBE, 0xEF]);
+        w.WriteUInt32LittleEndian(0);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildAllScalarTypesStream()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteByte(TdsTokenType.ColumnMetadata);
+        var metaAndRow = BuildAllScalarMetadataAndRow();
+        // BuildAllScalarMetadataAndRow has COLMETADATA body followed directly by raw ROW body (without 0xD1 token)
+        TdsPayloadReader r = new(metaAndRow);
+        _ = TdsTypeCodec.ReadColumns(ref r);
+        w.Write(metaAndRow.AsSpan(0, r.Position));
+        w.WriteByte(TdsTokenType.Row);
+        w.Write(metaAndRow.AsSpan(r.Position));
+        WriteDone(w, (ushort)TdsDoneStatus.Count, 0xC1, 1);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildAllScalarMetadataAndRow()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteUInt16LittleEndian(15);
+        WriteColumn(w, "b", TdsDataType.BitN, [1]);
+        WriteColumn(w, "i1", TdsDataType.Int1);
+        WriteColumn(w, "i2", TdsDataType.Int2);
+        WriteColumn(w, "i4", TdsDataType.Int4);
+        WriteColumn(w, "i8", TdsDataType.Int8);
+        WriteColumn(w, "f4", TdsDataType.Float4);
+        WriteColumn(w, "f8", TdsDataType.Float8);
+        WriteColumn(w, "dec", TdsDataType.DecimalN, [17, 38, 2]);
+        WriteColumn(w, "str", TdsDataType.NVarChar, CharInfo(8000));
+        WriteColumn(w, "bin", TdsDataType.BigVarBinary, [0x40, 0x1F]);
+        WriteColumn(w, "gid", TdsDataType.Guid, [16]);
+        WriteColumn(w, "dt", TdsDataType.Date);
+        WriteColumn(w, "tm", TdsDataType.Time, [7]);
+        WriteColumn(w, "dt2", TdsDataType.DateTime2, [7]);
+        WriteColumn(w, "dto", TdsDataType.DateTimeOffset, [7]);
+
+        // Row body (no 0xD1 prefix)
+        w.WriteByte(1);
+        w.WriteByte(1);
+        w.WriteByte(200);
+        w.WriteInt16LittleEndian(-42);
+        w.WriteInt32LittleEndian(12345);
+        w.WriteInt64LittleEndian(9876543210L);
+        w.WriteInt32LittleEndian(BitConverter.SingleToInt32Bits(1.5f));
+        w.WriteInt64LittleEndian(BitConverter.DoubleToInt64Bits(-3.25));
+        w.WriteByte(13);
+        w.WriteByte(1);
+        w.WriteInt32LittleEndian(12345);
+        w.WriteInt32LittleEndian(0);
+        w.WriteInt32LittleEndian(0);
+        var txt = Encoding.Unicode.GetBytes("abc");
+        w.WriteUInt16LittleEndian(checked((ushort)txt.Length));
+        w.Write(txt);
+        w.WriteUInt16LittleEndian(3);
+        w.Write((ReadOnlySpan<byte>)[1, 2, 3]);
+        w.WriteByte(16);
+        w.Write((ReadOnlySpan<byte>)[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        w.WriteByte(3);
+        w.WriteUInt24LittleEndian(new DateOnly(2026, 12, 26).DayNumber);
+        w.WriteByte(5);
+        w.WriteUInt40LittleEndian(new TimeOnly(12, 30, 0).Ticks);
+        w.WriteByte(8);
+        w.WriteUInt40LittleEndian(new TimeOnly(12, 30, 0).Ticks);
+        w.WriteUInt24LittleEndian(new DateOnly(2026, 12, 26).DayNumber);
+        w.WriteByte(10);
+        w.WriteUInt40LittleEndian(new TimeOnly(12, 30, 0).Ticks);
+        w.WriteUInt24LittleEndian(new DateOnly(2026, 12, 26).DayNumber);
+        w.WriteInt16LittleEndian(-300);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildLegacyLobMetadataAndRow()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteUInt16LittleEndian(3);
+        // TEXT: maxLen(4) + collation(5) + tableName(1 part)
+        ArrayBufferWriter<byte> textInfo = new();
+        textInfo.WriteInt32LittleEndian(1000);
+        textInfo.Write((ReadOnlySpan<byte>)[0x09, 0x04, 0x00, 0x00, 0x00]);
+        textInfo.WriteByte(1);
+        textInfo.WriteUInt16LittleEndian(1);
+        textInfo.WriteUtf16("t");
+        WriteColumn(w, "txt", TdsDataType.Text, textInfo.WrittenSpan);
+
+        // NTEXT
+        WriteColumn(w, "ntxt", TdsDataType.NText, textInfo.WrittenSpan);
+
+        // IMAGE: maxLen(4) + tableName(1 part)
+        ArrayBufferWriter<byte> imgInfo = new();
+        imgInfo.WriteInt32LittleEndian(1000);
+        imgInfo.WriteByte(1);
+        imgInfo.WriteUInt16LittleEndian(1);
+        imgInfo.WriteUtf16("t");
+        WriteColumn(w, "img", TdsDataType.Image, imgInfo.WrittenSpan);
+
+        // Row body
+        w.WriteByte(16); // pointer length
+        w.Write(new byte[16]); // pointer
+        w.Write(new byte[8]); // timestamp
+        w.WriteInt32LittleEndian(4);
+        w.Write("test"u8);
+
+        w.WriteByte(0); // null ntext
+
+        w.WriteByte(16);
+        w.Write(new byte[16]);
+        w.Write(new byte[8]);
+        w.WriteInt32LittleEndian(3);
+        w.Write((ReadOnlySpan<byte>)[0xAA, 0xBB, 0xCC]);
+
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildXmlJsonUdtMetadataAndRow()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteUInt16LittleEndian(3);
+        WriteColumn(w, "x", TdsDataType.Xml, [0]);
+        WriteColumn(w, "j", TdsDataType.Json);
+
+        ArrayBufferWriter<byte> udtInfo = new();
+        udtInfo.WriteUInt16LittleEndian(100);
+        udtInfo.WriteBVarChar("db");
+        udtInfo.WriteBVarChar("dbo");
+        udtInfo.WriteBVarChar("MyType");
+        udtInfo.WriteUInt16LittleEndian(4);
+        udtInfo.WriteUtf16("Asm1");
+        WriteColumn(w, "u", TdsDataType.Udt, udtInfo.WrittenSpan);
+
+        // XML PLP
+        var xml = Encoding.Unicode.GetBytes("<a/>");
+        w.WriteUInt64LittleEndian((ulong)xml.Length);
+        w.WriteUInt32LittleEndian((uint)xml.Length);
+        w.Write(xml);
+        w.WriteUInt32LittleEndian(0);
+
+        // JSON PLP
+        var json = "{\"k\":1}"u8;
+        w.WriteUInt64LittleEndian((ulong)json.Length);
+        w.WriteUInt32LittleEndian((uint)json.Length);
+        w.Write(json);
+        w.WriteUInt32LittleEndian(0);
+
+        // UDT PLP NULL
+        w.WriteUInt64LittleEndian(ulong.MaxValue);
+
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildNullableNumsMetadataAndRow()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteUInt16LittleEndian(6);
+        WriteColumn(w, "i1", TdsDataType.IntN, [1]);
+        WriteColumn(w, "i2", TdsDataType.IntN, [2]);
+        WriteColumn(w, "i4", TdsDataType.IntN, [4]);
+        WriteColumn(w, "i8", TdsDataType.IntN, [8]);
+        WriteColumn(w, "f4", TdsDataType.FloatN, [4]);
+        WriteColumn(w, "f8", TdsDataType.FloatN, [8]);
+
+        w.WriteByte(1);
+        w.WriteByte(7);
+        w.WriteByte(2);
+        w.WriteInt16LittleEndian(-7);
+        w.WriteByte(4);
+        w.WriteInt32LittleEndian(70000);
+        w.WriteByte(8);
+        w.WriteInt64LittleEndian(-7000000000L);
+        w.WriteByte(4);
+        w.WriteInt32LittleEndian(BitConverter.SingleToInt32Bits(3.5f));
+        w.WriteByte(8);
+        w.WriteInt64LittleEndian(BitConverter.DoubleToInt64Bits(9.25));
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildMoneyAndLegacyDatesMetadataAndRow()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteUInt16LittleEndian(6);
+        WriteColumn(w, "m8", TdsDataType.Money);
+        WriteColumn(w, "m4", TdsDataType.Money4);
+        WriteColumn(w, "mn", TdsDataType.MoneyN, [8]);
+        WriteColumn(w, "d8", TdsDataType.DateTime);
+        WriteColumn(w, "d4", TdsDataType.DateTime4);
+        WriteColumn(w, "dn", TdsDataType.DateTimeN, [4]);
+
+        w.WriteInt32LittleEndian(0);
+        w.WriteUInt32LittleEndian(10000);
+        w.WriteInt32LittleEndian(50000);
+        w.WriteByte(8);
+        w.WriteInt32LittleEndian(0);
+        w.WriteUInt32LittleEndian(25000);
+        w.WriteInt32LittleEndian(100);
+        w.WriteUInt32LittleEndian(300);
+        w.WriteUInt16LittleEndian(100);
+        w.WriteUInt16LittleEndian(90);
+        w.WriteByte(4);
+        w.WriteUInt16LittleEndian(200);
+        w.WriteUInt16LittleEndian(120);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildCollatedStringsMetadataAndRow()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteUInt16LittleEndian(3);
+        WriteColumn(w, "v1", TdsDataType.BigVarChar, CharInfo(50, 0x0409, 0));
+        WriteColumn(w, "v2", TdsDataType.BigVarChar, CharInfo(50, TdsCollation.Utf8Flag | 0x0409, 0));
+        WriteColumn(w, "v3", TdsDataType.NChar, CharInfo(10));
+
+        w.WriteUInt16LittleEndian(3);
+        w.Write((ReadOnlySpan<byte>)[0x80, 0x93, 0x94]);
+        var u8 = Encoding.UTF8.GetBytes("hello €");
+        w.WriteUInt16LittleEndian(checked((ushort)u8.Length));
+        w.Write(u8);
+        var u16 = Encoding.Unicode.GetBytes("hi");
+        w.WriteUInt16LittleEndian(checked((ushort)u16.Length));
+        w.Write(u16);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildLoginResponseStream(bool includeRouting, bool includeFedAuthAck)
+    {
+        ArrayBufferWriter<byte> w = new();
+
+        var envDb = BuildEnvChangeBody(TdsEnvironmentChange.Database, "master", "master");
+        w.WriteByte(TdsTokenType.EnvironmentChange);
+        w.WriteUInt16LittleEndian(checked((ushort)envDb.Length));
+        w.Write(envDb);
+
+        var envPkt = BuildEnvChangeBody(TdsEnvironmentChange.PacketSize, "4096", "4096");
+        w.WriteByte(TdsTokenType.EnvironmentChange);
+        w.WriteUInt16LittleEndian(checked((ushort)envPkt.Length));
+        w.Write(envPkt);
+
+        if (includeRouting)
+        {
+            var route = BuildRoutingEnvChangeBody("redirect.example.com", 1434);
+            w.WriteByte(TdsTokenType.EnvironmentChange);
+            w.WriteUInt16LittleEndian(checked((ushort)route.Length));
+            w.Write(route);
+        }
+
+        // LOGINACK
+        ArrayBufferWriter<byte> ack = new();
+        ack.WriteByte(1); // interface = TSQL
+        ack.Write((ReadOnlySpan<byte>)[0x74, 0x00, 0x00, 0x04]); // TDS 7.4
+        ack.WriteBVarChar("Microsoft SQL Server");
+        ack.WriteByte(16);
+        ack.WriteByte(0);
+        ack.WriteUInt16BigEndian(1000);
+        w.WriteByte(TdsTokenType.LoginAck);
+        w.WriteUInt16LittleEndian(checked((ushort)ack.WrittenCount));
+        w.Write(ack.WrittenSpan);
+
+        if (includeFedAuthAck)
+        {
+            w.WriteByte(TdsTokenType.FeatureExtAck);
+            w.WriteByte(TdsFeatureId.FedAuth);
+            w.WriteUInt32LittleEndian(0);
+            w.WriteByte(TdsFeatureId.JsonSupport);
+            w.WriteUInt32LittleEndian(1);
+            w.WriteByte(1);
+            w.WriteByte(TdsFeatureId.Terminator);
+        }
+
+        WriteDone(w, 0, 0, 0);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildPreparedReturnValueStream(int handle)
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteByte(TdsTokenType.ReturnStatus);
+        w.WriteInt32LittleEndian(0);
+        w.WriteByte(TdsTokenType.ReturnValue);
+        w.Write(BuildRawReturnValueBody(handle));
+        WriteDone(w, 0, 0xE0, 0, TdsTokenType.DoneProc);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildRawReturnValueBody(int handle)
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteUInt16LittleEndian(0); // ordinal
+        w.WriteBVarChar(string.Empty); // unnamed handle output param
+        w.WriteByte(1); // output
+        w.WriteUInt32LittleEndian(0);
+        w.WriteUInt16LittleEndian(0);
+        w.WriteByte(TdsDataType.IntN);
+        w.WriteByte(4);
+        w.WriteByte(4);
+        w.WriteInt32LittleEndian(handle);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildErrorAndInfoStream()
+    {
+        ArrayBufferWriter<byte> w = new();
+        var info = BuildInfoBody(50000, 1, 0, "Diagnostic info", "srv", "sp_test", line32: true);
+        w.WriteByte(TdsTokenType.Info);
+        w.WriteUInt16LittleEndian(checked((ushort)info.Length));
+        w.Write(info);
+
+        var err = BuildInfoBody(208, 1, 16, "Invalid object name 'missing'.", "srv", "sp_test", line32: true);
+        w.WriteByte(TdsTokenType.Error);
+        w.WriteUInt16LittleEndian(checked((ushort)err.Length));
+        w.Write(err);
+
+        WriteDone(w, (ushort)TdsDoneStatus.Error, 0xC1, 0);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildFedAuthInfo(string stsUrl, string spn)
+    {
+        var stsBytes = Encoding.Unicode.GetBytes(stsUrl);
+        var spnBytes = Encoding.Unicode.GetBytes(spn);
+        const uint headerSize = 4 + (2 * 9);
+        ArrayBufferWriter<byte> b = new();
+        b.WriteUInt32LittleEndian(2);
+        b.WriteByte(0x01);
+        b.WriteUInt32LittleEndian((uint)stsBytes.Length);
+        b.WriteUInt32LittleEndian(headerSize);
+        b.WriteByte(0x02);
+        b.WriteUInt32LittleEndian((uint)spnBytes.Length);
+        b.WriteUInt32LittleEndian(headerSize + (uint)stsBytes.Length);
+        b.Write(stsBytes);
+        b.Write(spnBytes);
+        return b.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildFedAuthInfoToken()
+    {
+        var body = BuildFedAuthInfo("https://login.microsoftonline.com/common", "https://database.windows.net/");
+        ArrayBufferWriter<byte> w = new();
+        w.WriteByte(TdsTokenType.FedAuthInfo);
+        w.WriteUInt32LittleEndian((uint)body.Length);
+        w.Write(body);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildSkippableTokensStream()
+    {
+        ArrayBufferWriter<byte> w = new();
+        w.WriteByte(TdsTokenType.Order);
+        w.WriteUInt16LittleEndian(2);
+        w.WriteUInt16LittleEndian(1);
+
+        w.WriteByte(TdsTokenType.TableName);
+        w.WriteUInt16LittleEndian(3);
+        w.Write((ReadOnlySpan<byte>)[1, 2, 3]);
+
+        w.WriteByte(TdsTokenType.ColumnInfo);
+        w.WriteUInt16LittleEndian(2);
+        w.Write((ReadOnlySpan<byte>)[0, 0]);
+
+        w.WriteByte(TdsTokenType.SessionState);
+        w.WriteUInt32LittleEndian(4);
+        w.Write((ReadOnlySpan<byte>)[1, 2, 3, 4]);
+
+        w.WriteByte(TdsTokenType.FeatureExtAck);
+        w.WriteByte(TdsFeatureId.JsonSupport);
+        w.WriteUInt32LittleEndian(1);
+        w.WriteByte(1);
+        w.WriteByte(TdsFeatureId.Terminator);
+
+        WriteDone(w, 0, 0, 0);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildMultiDoneStream()
+    {
+        ArrayBufferWriter<byte> w = new();
+        WriteDone(w, (ushort)(TdsDoneStatus.More | TdsDoneStatus.Count), 0xC1, 1, TdsTokenType.DoneInProc);
+        WriteDone(w, (ushort)(TdsDoneStatus.More | TdsDoneStatus.Count), 0xC5, 5, TdsTokenType.DoneProc);
+        WriteDone(w, (ushort)TdsDoneStatus.Count, 0xC4, 2, TdsTokenType.Done);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildTransactionEnvChangeStream()
+    {
+        ArrayBufferWriter<byte> w = new();
+        byte[] beginBody = [TdsEnvironmentChange.BeginTransaction, 8, 1, 2, 3, 4, 5, 6, 7, 8, 0];
+        w.WriteByte(TdsTokenType.EnvironmentChange);
+        w.WriteUInt16LittleEndian((ushort)beginBody.Length);
+        w.Write(beginBody);
+        WriteDone(w, (ushort)TdsDoneStatus.InTransaction, 0xD4, 0);
+        return w.WrittenSpan.ToArray();
+    }
+
+    private static byte[] BuildPreLoginWithNonce()
+    {
+        const int optionCount = 5;
+        const int tableLen = optionCount * 5 + 1;
+        var payload = new byte[tableLen + 6 + 1 + 1 + 1 + 32];
+        var t = 0;
+        var d = tableLen;
+
+        void WriteOpt(byte id, int len)
+        {
+            payload[t++] = id;
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(t), (ushort)d);
+            t += 2;
+            BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(t), (ushort)len);
+            t += 2;
+            d += len;
+        }
+
+        var vPos = d;
+        WriteOpt(0x00, 6);
+        payload[vPos] = 16;
+
+        var ePos = d;
+        WriteOpt(0x01, 1);
+        payload[ePos] = (byte)TdsEncryptionLevel.On;
+
+        var mPos = d;
+        WriteOpt(0x04, 1);
+        payload[mPos] = 1;
+
+        var fPos = d;
+        WriteOpt(0x06, 1);
+        payload[fPos] = 1;
+
+        var nPos = d;
+        WriteOpt(0x07, 32);
+        for (var i = 0; i < 32; i++)
+        {
+            payload[nPos + i] = (byte)i;
+        }
+
+        payload[t] = 0xFF;
+        return payload;
+    }
+}
