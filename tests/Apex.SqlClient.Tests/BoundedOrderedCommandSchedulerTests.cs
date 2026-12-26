@@ -1324,6 +1324,58 @@ public sealed class BoundedOrderedCommandSchedulerTests
         await scheduler.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [TestMethod]
+    public async Task ConcurrentDisposeAsyncNeverRacesShutdownCancellationAgainstDisposal()
+    {
+        for (var iteration = 0; iteration < 200; iteration++)
+        {
+            var scheduler = new BoundedOrderedCommandScheduler(1, 4);
+            var start = NewGate();
+            var started = NewGate();
+
+            if ((iteration & 1) == 0)
+            {
+                // Pre-fault the scheduler so _pump completes quickly while concurrent DisposeAsync
+                // calls race to cancel and dispose _shutdown.
+                scheduler.Fault(new IOException("fault"));
+            }
+            else
+            {
+                // Register a brief shutdown callback so one DisposeAsync is inside _shutdown.Cancel()
+                // while concurrent DisposeAsync calls arrive.
+                var inFlight = scheduler.ExecuteAsync(
+                    static _ => ValueTask.CompletedTask,
+                    async ct =>
+                    {
+                        using var reg = ct.Register(static () => Thread.SpinWait(5_000));
+                        started.TrySetResult();
+                        await Task.Delay(Timeout.Infinite, ct);
+                        return 1;
+                    });
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                _ = inFlight.AsTask().ContinueWith(
+                    static t => _ = t.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
+
+            var disposers = new Task[4];
+            for (var i = 0; i < disposers.Length; i++)
+            {
+                disposers[i] = Task.Run(async () =>
+                {
+                    await start.Task;
+                    await scheduler.DisposeAsync();
+                });
+            }
+
+            start.TrySetResult();
+            await Task.WhenAll(disposers).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.IsTrue(scheduler.IsStopped);
+        }
+    }
+
     private static ValueTask<int> Execute(
         BoundedOrderedCommandScheduler scheduler,
         int value,
