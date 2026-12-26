@@ -72,4 +72,7 @@ internal static class MySqlWireAccessors
     internal static extern ValueTask InitializeAdoReaderAsync(
         ApexDbDataReader reader,
         CancellationToken cancellationToken);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "ToSqlValue")]
+    internal static extern SqlValue ParameterToSqlValue(ApexDbParameter parameter);
 }

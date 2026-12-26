@@ -19,6 +19,9 @@ internal static class Program
         ("wire-session", WireSessionTarget.Run),
         ("stateful-pool", StatefulPoolTarget.Run),
         ("differential", DifferentialTarget.Run),
+        ("adonet", AdoNetTarget.Run),
+        ("submachines", SubmachinesTarget.Run),
+        ("pool-chaos", PoolChaosTarget.Run),
     ];
 
     public static int Main(string[] args)

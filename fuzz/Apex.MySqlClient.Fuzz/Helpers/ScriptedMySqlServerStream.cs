@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Globalization;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using Apex.MySqlClient.Internal;
@@ -22,6 +23,11 @@ internal enum ScriptedResponseKind : byte
     TruncateMidRow = 11,
     CorruptPacket = 12,
     RichTypedRows = 13,
+    OkLargeAffectedRows = 14,
+    AdoAllTypesRows = 15,
+    MultiResultMixedOkAndRows = 16,
+    OkMaxIntAffectedRows = 17,
+    MultiResultLargeRows = 18,
 }
 
 internal readonly record struct ScriptedResponse(
@@ -160,9 +166,12 @@ internal sealed class ScriptedMySqlServerStream : Stream
 {
     private const string SentinelPrefix = "SELECT /*APEX_SENTINEL:";
 
+    private readonly Lock _ioGate = new();
     private readonly ScriptedServerCoordinator _coordinator;
     private readonly bool _deprecateEof;
     private readonly int[] _chunkPattern;
+    private readonly bool _yieldOnAsyncIo;
+    private readonly Socket? _socket;
     private readonly List<byte> _rxBuffer = new(256);
     private readonly List<byte> _txBuffer = new(1024);
     private readonly Dictionary<uint, (int ParamCount, int ColCount)> _statements = [];
@@ -179,22 +188,44 @@ internal sealed class ScriptedMySqlServerStream : Stream
     internal ScriptedMySqlServerStream(
         ScriptedServerCoordinator coordinator,
         bool deprecateEof,
-        int[] chunkPattern)
+        int[] chunkPattern,
+        bool yieldOnAsyncIo = false,
+        Socket? socket = null)
     {
         _coordinator = coordinator;
         _deprecateEof = deprecateEof;
         _chunkPattern = chunkPattern.Length > 0 ? chunkPattern : [4096];
+        _yieldOnAsyncIo = yieldOnAsyncIo;
+        _socket = socket;
     }
 
-    internal int UnreadBytes => _txBuffer.Count - _txOffset;
+    internal int UnreadBytes
+    {
+        get
+        {
+            lock (_ioGate)
+            {
+                return _txBuffer.Count - _txOffset;
+            }
+        }
+    }
 
-    internal bool IsDisposed => _disposed;
+    internal bool IsDisposed => Volatile.Read(ref _disposed);
 
-    internal bool IsAborted => _aborted;
+    internal bool IsAborted => Volatile.Read(ref _aborted);
 
     internal int CommandsHandled { get; private set; }
 
-    internal int ActiveServerStatements => _statements.Count;
+    internal int ActiveServerStatements
+    {
+        get
+        {
+            lock (_ioGate)
+            {
+                return _statements.Count;
+            }
+        }
+    }
 
     public override bool CanRead => true;
 
@@ -225,7 +256,7 @@ internal sealed class ScriptedMySqlServerStream : Stream
 
     public override int Read(Span<byte> buffer)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         if (buffer.IsEmpty)
         {
             return 0;
@@ -233,19 +264,7 @@ internal sealed class ScriptedMySqlServerStream : Stream
 
         if (_coordinator.TryTriggerReadCancel(out var eofAfterCancel) && eofAfterCancel)
         {
-            _aborted = true;
-            return 0;
-        }
-
-        if (_aborted)
-        {
-            return 0;
-        }
-
-        var available = _txBuffer.Count - _txOffset;
-        if (available <= 0)
-        {
-            if (_abortOnDrain)
+            lock (_ioGate)
             {
                 _aborted = true;
             }
@@ -253,18 +272,39 @@ internal sealed class ScriptedMySqlServerStream : Stream
             return 0;
         }
 
-        var chunk = _chunkPattern[_chunkPatternIndex % _chunkPattern.Length];
-        _chunkPatternIndex++;
-        var toCopy = Math.Min(buffer.Length, Math.Min(chunk, available));
-        CollectionsMarshal.AsSpan(_txBuffer).Slice(_txOffset, toCopy).CopyTo(buffer);
-        _txOffset += toCopy;
-        if (_txOffset == _txBuffer.Count)
+        lock (_ioGate)
         {
-            _txBuffer.Clear();
-            _txOffset = 0;
-        }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_aborted || (_socket is not null && !_socket.Connected))
+            {
+                _aborted = true;
+                return 0;
+            }
 
-        return toCopy;
+            var available = _txBuffer.Count - _txOffset;
+            if (available <= 0)
+            {
+                if (_abortOnDrain)
+                {
+                    _aborted = true;
+                }
+
+                return 0;
+            }
+
+            var chunk = _chunkPattern[_chunkPatternIndex % _chunkPattern.Length];
+            _chunkPatternIndex++;
+            var toCopy = Math.Min(buffer.Length, Math.Min(chunk, available));
+            CollectionsMarshal.AsSpan(_txBuffer).Slice(_txOffset, toCopy).CopyTo(buffer);
+            _txOffset += toCopy;
+            if (_txOffset == _txBuffer.Count)
+            {
+                _txBuffer.Clear();
+                _txOffset = 0;
+            }
+
+            return toCopy;
+        }
     }
 
     public override Task<int> ReadAsync(
@@ -274,6 +314,11 @@ internal sealed class ScriptedMySqlServerStream : Stream
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (_yieldOnAsyncIo)
+        {
+            return ReadAsyncYielding(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        }
+
         return Task.FromResult(Read(buffer.AsSpan(offset, count)));
     }
 
@@ -282,7 +327,19 @@ internal sealed class ScriptedMySqlServerStream : Stream
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        if (_yieldOnAsyncIo)
+        {
+            return ReadAsyncYielding(buffer, cancellationToken);
+        }
+
         return ValueTask.FromResult(Read(buffer.Span));
+    }
+
+    private async ValueTask<int> ReadAsyncYielding(Memory<byte> buffer, CancellationToken cancellationToken)
+    {
+        await Task.Yield();
+        cancellationToken.ThrowIfCancellationRequested();
+        return Read(buffer.Span);
     }
 
     public override void Write(byte[] buffer, int offset, int count) =>
@@ -290,19 +347,23 @@ internal sealed class ScriptedMySqlServerStream : Stream
 
     public override void Write(ReadOnlySpan<byte> buffer)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_aborted)
+        lock (_ioGate)
         {
-            throw new IOException("Simulated MySQL server transport abort.");
-        }
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_aborted || (_socket is not null && !_socket.Connected))
+            {
+                _aborted = true;
+                throw new IOException("Simulated MySQL server transport abort.");
+            }
 
-        if (buffer.IsEmpty)
-        {
-            return;
-        }
+            if (buffer.IsEmpty)
+            {
+                return;
+            }
 
-        _rxBuffer.AddRange(buffer);
-        ProcessIncomingFrames();
+            _rxBuffer.AddRange(buffer);
+            ProcessIncomingFrames();
+        }
     }
 
     public override Task WriteAsync(
@@ -313,7 +374,7 @@ internal sealed class ScriptedMySqlServerStream : Stream
     {
         cancellationToken.ThrowIfCancellationRequested();
         Write(buffer.AsSpan(offset, count));
-        return Task.CompletedTask;
+        return _yieldOnAsyncIo ? YieldAsync(cancellationToken).AsTask() : Task.CompletedTask;
     }
 
     public override ValueTask WriteAsync(
@@ -322,7 +383,13 @@ internal sealed class ScriptedMySqlServerStream : Stream
     {
         cancellationToken.ThrowIfCancellationRequested();
         Write(buffer.Span);
-        return ValueTask.CompletedTask;
+        return _yieldOnAsyncIo ? YieldAsync(cancellationToken) : ValueTask.CompletedTask;
+    }
+
+    private static async ValueTask YieldAsync(CancellationToken cancellationToken)
+    {
+        await Task.Yield();
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
@@ -331,7 +398,11 @@ internal sealed class ScriptedMySqlServerStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        _disposed = true;
+        lock (_ioGate)
+        {
+            _disposed = true;
+        }
+
         base.Dispose(disposing);
     }
 
@@ -496,6 +567,17 @@ internal sealed class ScriptedMySqlServerStream : Stream
         if (string.Equals(sql, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
         {
             _inTransaction = false;
+            EnqueueFrame(1, BuildOk(0, 0, CurrentStatus, 0, string.Empty));
+            return;
+        }
+
+        if (sql.StartsWith("SET TRANSACTION ", StringComparison.OrdinalIgnoreCase))
+        {
+            if (_coordinator.TakeTxControlFault() is { } fault && TryEmitControlFaultOrError(fault))
+            {
+                return;
+            }
+
             EnqueueFrame(1, BuildOk(0, 0, CurrentStatus, 0, string.Empty));
             return;
         }
@@ -706,10 +788,228 @@ internal sealed class ScriptedMySqlServerStream : Stream
                 EmitRichResultSet(ref seq, binary, Math.Clamp(plan.RowCount, 1, 3), plan.Variant);
                 return;
 
+            case ScriptedResponseKind.OkLargeAffectedRows:
+                {
+                    var affected = (plan.Variant & 0x03) switch
+                    {
+                        0 => (ulong)int.MaxValue + 1UL,
+                        1 => (ulong)int.MaxValue + 10_000UL + plan.Variant,
+                        2 => 1UL << 40,
+                        _ => (ulong)long.MaxValue,
+                    };
+                    EnqueueFrame(seq, BuildOk(affected, 1, CurrentStatus, 0, "large affected"));
+                    return;
+                }
+
+            case ScriptedResponseKind.AdoAllTypesRows:
+                EmitAdoAllTypesResultSet(ref seq, binary, Math.Clamp(plan.RowCount, 1, 3), plan.Variant, moreResults: false);
+                return;
+
+            case ScriptedResponseKind.MultiResultMixedOkAndRows:
+                EmitMultiResultMixedOkAndRows(ref seq, binary, plan.RowCount, plan.Variant);
+                return;
+
+            case ScriptedResponseKind.OkMaxIntAffectedRows:
+                EnqueueFrame(seq, BuildOk((ulong)int.MaxValue, 1, CurrentStatus, 0, string.Empty));
+                return;
+
+            case ScriptedResponseKind.MultiResultLargeRows:
+                EmitMultiResultLargeRows(ref seq, binary, plan.RowCount, plan.Variant);
+                return;
+
             default:
                 EnqueueFrame(seq, BuildOk(0, 0, CurrentStatus, 0, string.Empty));
                 return;
         }
+    }
+
+    private void EmitMultiResultMixedOkAndRows(ref byte seq, bool binary, int rowCount, byte variant)
+    {
+        var r1 = Math.Clamp(rowCount, 1, 3);
+        switch (variant & 0x03)
+        {
+            case 0:
+                EnqueueFrame(seq++, BuildOk(3, 1, CurrentStatus | MySqlServerStatus.MoreResultsExist, 0, string.Empty));
+                EmitAdoAllTypesResultSet(ref seq, binary, r1, variant, moreResults: true);
+                EnqueueFrame(seq++, BuildOk(5, 2, CurrentStatus, 0, string.Empty));
+                break;
+            case 1:
+                EmitResultSet(ref seq, binary, 0, 2, variant, moreResults: true);
+                EmitAdoAllTypesResultSet(ref seq, binary, r1, variant, moreResults: false);
+                break;
+            case 2:
+                EnqueueFrame(seq++, BuildOk((ulong)int.MaxValue, 1, CurrentStatus | MySqlServerStatus.MoreResultsExist, 0, string.Empty));
+                EnqueueFrame(seq++, BuildOk(2, 2, CurrentStatus, 0, string.Empty));
+                break;
+            default:
+                EmitAdoAllTypesResultSet(ref seq, binary, r1, variant, moreResults: true);
+                EmitResultSet(ref seq, binary, Math.Clamp(r1, 1, 2), 3, (byte)(variant + 1), moreResults: false);
+                break;
+        }
+    }
+
+    private void EmitMultiResultLargeRows(ref byte seq, bool binary, int rowCount, byte variant)
+    {
+        var r1 = Math.Clamp(rowCount + 2, 2, 7);
+        var r2 = Math.Clamp((rowCount ^ 2) + 2, 2, 6);
+        switch (variant & 0x03)
+        {
+            case 0:
+                EmitResultSet(ref seq, binary, r1, 2, variant, moreResults: true);
+                EmitResultSet(ref seq, binary, r2, 3, (byte)(variant + 1), moreResults: false);
+                break;
+            case 1:
+                EmitResultSet(ref seq, binary, 0, 2, variant, moreResults: true);
+                EmitResultSet(ref seq, binary, r1, 1, variant, moreResults: true);
+                EmitResultSet(ref seq, binary, r2, 3, (byte)(variant + 2), moreResults: false);
+                break;
+            case 2:
+                EmitResultSet(ref seq, binary, r1, 1, variant, moreResults: true);
+                EmitResultSet(ref seq, binary, 0, 2, variant, moreResults: true);
+                EmitResultSet(ref seq, binary, r2, 2, variant, moreResults: false);
+                break;
+            default:
+                EmitAdoAllTypesResultSet(ref seq, binary, Math.Clamp(rowCount, 2, 4), variant, moreResults: true);
+                EmitResultSet(ref seq, binary, r2, 1, variant, moreResults: false);
+                break;
+        }
+    }
+
+    private void EmitAdoAllTypesResultSet(ref byte seq, bool binary, int rowCount, byte variant, bool moreResults)
+    {
+        const int colCount = 16;
+        var status = moreResults
+            ? CurrentStatus | MySqlServerStatus.MoreResultsExist
+            : CurrentStatus;
+        EnqueueFrame(seq++, [colCount]);
+        EnqueueFrame(seq++, BuildColumnDef("b_bool", MySqlType.Tiny, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 1, 0));
+        EnqueueFrame(seq++, BuildColumnDef("u_byte", MySqlType.Tiny, MySqlColumnFlags.Unsigned, MySqlProtocol.Utf8Mb4Collation, 3, 0));
+        EnqueueFrame(seq++, BuildColumnDef("i_short", MySqlType.Short, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 6, 0));
+        EnqueueFrame(seq++, BuildColumnDef("i_int", MySqlType.Long, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 11, 0));
+        EnqueueFrame(seq++, BuildColumnDef("i_long", MySqlType.LongLong, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 20, 0));
+        EnqueueFrame(seq++, BuildColumnDef("f_single", MySqlType.Float, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 12, 31));
+        EnqueueFrame(seq++, BuildColumnDef("f_double", MySqlType.Double, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 22, 31));
+        EnqueueFrame(seq++, BuildColumnDef("n_dec", MySqlType.NewDecimal, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 16, 4));
+        EnqueueFrame(seq++, BuildColumnDef("d_dt", MySqlType.DateTime, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 19, 0));
+        EnqueueFrame(seq++, BuildColumnDef("g_guid", MySqlType.VarString, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 36, 0));
+        EnqueueFrame(seq++, BuildColumnDef("c_char", MySqlType.VarString, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 4, 0));
+        EnqueueFrame(seq++, BuildColumnDef("bin_blob", MySqlType.Blob, MySqlColumnFlags.Binary, 63, 255, 0));
+        EnqueueFrame(seq++, BuildColumnDef("s_nullable", MySqlType.VarString, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 64, 0));
+        EnqueueFrame(seq++, BuildColumnDef("b_nullable", MySqlType.Blob, MySqlColumnFlags.Binary, 63, 64, 0));
+        EnqueueFrame(seq++, BuildColumnDef("d_date", MySqlType.Date, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 10, 0));
+        EnqueueFrame(seq++, BuildColumnDef("t_time", MySqlType.Time, MySqlColumnFlags.None, MySqlProtocol.Utf8Mb4Collation, 10, 0));
+
+        if (!_deprecateEof)
+        {
+            EnqueueFrame(seq++, BuildEof(CurrentStatus, 0));
+        }
+
+        byte[] blobData = [0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, (byte)(variant & 0xFF)];
+        byte[] optBlobData = [0x10, 0x20, 0x30, 0x40];
+        var strData = $"hello-world-{(variant & 0x0F).ToString(CultureInfo.InvariantCulture)}";
+        var charStr = ((char)('A' + (variant % 26))).ToString();
+
+        Span<byte> bitmap = stackalloc byte[3];
+        for (var r = 0; r < rowCount; r++)
+        {
+            var nullStr = ((r + variant) & 1) == 1;
+            var nullBlob = ((r + (variant >> 1)) & 1) == 1;
+            var boolVal = (r & 1) == 0;
+            if (binary)
+            {
+                var w = new MySqlPayloadWriter();
+                try
+                {
+                    w.WriteByte(0x00);
+                    // 16 columns -> (16 + 9) / 8 = 3 null-bitmap bytes
+                    bitmap.Clear();
+                    if (nullStr)
+                    {
+                        bitmap[(12 + 2) >> 3] |= (byte)(1 << ((12 + 2) & 7));
+                    }
+
+                    if (nullBlob)
+                    {
+                        bitmap[(13 + 2) >> 3] |= (byte)(1 << ((13 + 2) & 7));
+                    }
+
+                    w.WriteBytes(bitmap);
+                    w.WriteByte(boolVal ? (byte)1 : (byte)0); // b_bool (Tiny)
+                    w.WriteByte((byte)(42 + r)); // u_byte (Tiny unsigned)
+                    w.WriteUInt16((ushort)(1200 + r)); // i_short
+                    w.WriteInt32(100_000 + r); // i_int
+                    w.WriteInt64(9_000_000_000L + r); // i_long
+                    w.WriteInt32(BitConverter.SingleToInt32Bits(1.5f + r)); // f_single
+                    w.WriteInt64(BitConverter.DoubleToInt64Bits(2.25d + r)); // f_double
+                    w.WriteLengthEncodedString("123.4500"); // n_dec
+                    // d_dt (7 bytes)
+                    w.WriteByte(7);
+                    w.WriteUInt16(2025);
+                    w.WriteByte(6);
+                    w.WriteByte((byte)(15 + r));
+                    w.WriteByte(10);
+                    w.WriteByte(20);
+                    w.WriteByte(30);
+                    w.WriteLengthEncodedString("12345678-1234-1234-1234-123456789abc"); // g_guid
+                    w.WriteLengthEncodedString(charStr); // c_char
+                    w.WriteLengthEncodedBytes(blobData); // bin_blob
+                    if (!nullStr)
+                    {
+                        w.WriteLengthEncodedString(strData); // s_nullable
+                    }
+
+                    if (!nullBlob)
+                    {
+                        w.WriteLengthEncodedBytes(optBlobData); // b_nullable
+                    }
+
+                    // d_date (4 bytes)
+                    w.WriteByte(4);
+                    w.WriteUInt16(2025);
+                    w.WriteByte(6);
+                    w.WriteByte((byte)(15 + r));
+                    // t_time (8 bytes)
+                    w.WriteByte(8);
+                    w.WriteByte(0);
+                    w.WriteUInt32(0);
+                    w.WriteByte(1);
+                    w.WriteByte(2);
+                    w.WriteByte(3);
+
+                    EnqueueFrame(seq++, w.WrittenSpan);
+                }
+                finally
+                {
+                    w.Release();
+                }
+            }
+            else
+            {
+                EnqueueFrame(
+                    seq++,
+                    BuildTextRow(
+                    [
+                        boolVal ? "1"u8.ToArray() : "0"u8.ToArray(),
+                        Encoding.UTF8.GetBytes((42 + r).ToString(CultureInfo.InvariantCulture)),
+                        Encoding.UTF8.GetBytes((1200 + r).ToString(CultureInfo.InvariantCulture)),
+                        Encoding.UTF8.GetBytes((100_000 + r).ToString(CultureInfo.InvariantCulture)),
+                        Encoding.UTF8.GetBytes((9_000_000_000L + r).ToString(CultureInfo.InvariantCulture)),
+                        Encoding.UTF8.GetBytes((1.5f + r).ToString(CultureInfo.InvariantCulture)),
+                        Encoding.UTF8.GetBytes((2.25d + r).ToString(CultureInfo.InvariantCulture)),
+                        "123.4500"u8.ToArray(),
+                        Encoding.UTF8.GetBytes($"2025-06-{(15 + r).ToString(CultureInfo.InvariantCulture)} 10:20:30"),
+                        "12345678-1234-1234-1234-123456789abc"u8.ToArray(),
+                        Encoding.UTF8.GetBytes(charStr),
+                        blobData,
+                        nullStr ? null : Encoding.UTF8.GetBytes(strData),
+                        nullBlob ? null : optBlobData,
+                        Encoding.UTF8.GetBytes($"2025-06-{(15 + r).ToString(CultureInfo.InvariantCulture)}"),
+                        "01:02:03"u8.ToArray(),
+                    ]));
+            }
+        }
+
+        EnqueueResultTerminator(seq++, status, 0);
     }
 
     private void EmitMultiResult2(ref byte seq, bool binary, int rowCount, byte variant)

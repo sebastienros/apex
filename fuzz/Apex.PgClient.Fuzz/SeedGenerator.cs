@@ -19,6 +19,9 @@ internal static class SeedGenerator
         GenerateWireSessionSeeds(Path.Combine(rootDir, "wire-session"));
         GenerateStatefulPoolSeeds(Path.Combine(rootDir, "stateful-pool"));
         GenerateDifferentialSeeds(Path.Combine(rootDir, "differential"));
+        GenerateAdoNetSeeds(Path.Combine(rootDir, "adonet"));
+        GenerateSubmachinesSeeds(Path.Combine(rootDir, "submachines"));
+        GeneratePoolChaosSeeds(Path.Combine(rootDir, "pool-chaos"));
     }
 
     private static void WriteSeeds(string dir, IReadOnlyList<byte[]> seeds)
@@ -588,6 +591,153 @@ internal static class SeedGenerator
             [5, 8, 4, 0, 1, 5, 0xAA, 13, 1, 2, 3, 9, 0xDE, 0xAD],
             J([5, 12, 3], [1], I64(820_000_000_000_000L), I64(820_000_000_000_000L), I16(900), [0], [1], I64(100_000_000_000_000L), I64(100_000_000_000_000L), I16(300)),
             J([5, 13, 2], [1], I64(BitConverter.DoubleToInt64Bits(1)), I64(BitConverter.DoubleToInt64Bits(2)), I64(BitConverter.DoubleToInt64Bits(3)), I64(BitConverter.DoubleToInt64Bits(4)), [0]),
+        ];
+
+        WriteSeeds(dir, seeds);
+    }
+
+    private static void GenerateAdoNetSeeds(string dir)
+    {
+        var J = FuzzHelpers.Join;
+
+        List<byte[]> seeds =
+        [
+            // Mode 0-2: Full ADO.NET pool mode: [selector(0..2), flags, opCountByte, (op, arg1, arg2)*, script...]
+            // 0: Explicit open/close, rich text reader + scalar + non-query + metadata + schema
+            J([0, 0x40, 2], [0, 0x10, 0x0f, 1, 0x00, 0x02, 2, 0x00, 0x00, 2, 0x03, 0x00, 10, 0x00, 0x00], [1, 2, 3, 0]),
+            // 1: autoOpenForCommands=true, binary rich reader, CloseConnection / SingleRow / SingleResult
+            J([0, 0x68, 2], [0, 0x11, 0x0e, 0, 0x15, 0x0d, 0, 0x17, 0x0f, 1, 0x01, 0x00, 11, 0x00, 0x03], [2, 3, 1, 4]),
+            // 2: PrepareAsync + reuse + invalidation + close with open reader (explicit & autoOpen)
+            J([0, 0x50, 2], [3, 0x00, 0x00, 3, 0x04, 0x00, 3, 0x08, 0x80, 3, 0x12, 0x80, 3, 0x02, 0x00], [1, 2, 3, 4]),
+            // 3: Cancel() + CommandTimeout (idle, mid-read hook, pre-canceled)
+            J([0, 0x41, 1], [4, 0x01, 0x00, 4, 0x05, 0x00, 4, 0x09, 0x00, 4, 0x14, 0x00], [3, 3, 3, 3]),
+            // 4: PgDbBatch PrepareAsync + mutation invalidation + ExecuteReaderAsync (multi-command, SingleResult, early close)
+            J([0, 0x40, 2], [5, 0x02, 0x00, 5, 0x1a, 0x18, 5, 0x2b, 0x22, 5, 0x3b, 0x04, 6, 0x0b, 0x00], [1, 2, 7, 1, 2]),
+            // 5: PgDbBatch ExecuteNonQueryAsync & ExecuteScalarAsync (empty, multi-command, prepared, autoOpen)
+            J([0, 0x48, 2], [6, 0x00, 0x00, 6, 0x0a, 0x00, 6, 0x0e, 0x00, 6, 0x03, 0x00, 5, 0x09, 0x00], [1, 1, 1, 7]),
+            // 6: PgDbTransaction (Unspecified, ReadCommitted, Serializable unsupported, Commit, Rollback, uncommitted Dispose)
+            J([0, 0x00, 2], [7, 0x00, 0x00, 7, 0x15, 0x00, 7, 0x29, 0x00, 7, 0x03, 0x00, 7, 0x0d, 0x80], [1, 1, 7, 1]),
+            // 7: ExecuteNonQueryAsync routing: DML, DDL, RETURNING, multi-stmt, DO $$, and large AffectedRows!
+            J([0, 0x00, 3], [2, 0x00, 0x00, 2, 0x03, 0x00, 2, 0x06, 0x00, 2, 0x08, 0x00, 2, 0x0a, 0x00, 2, 0x00, 0x01], [0, 1, 0, 1]),
+            // 8: PgDbParameter + PgDbParameterCollection + ApexDbTypeConverter through PgDbCommand
+            J([0, 0x10, 2], [8, 0x02, 0x03, 8, 0x07, 0x07, 8, 0x10, 0x05, 8, 0x15, 0x03, 8, 0x18, 0x01], [1, 2, 3, 4, 5, 6, 7, 8]),
+            // 9: GetBytes & GetChars boundary/offset/overflow probes (text & binary)
+            J([0, 0x60, 1], [9, 0x00, 0x00, 9, 0x03, 0x00, 9, 0x07, 0x80, 9, 0x09, 0x00], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 128, 255]),
+            // 10: Startup + errors (recoverable, mid-stream, FATAL, EOF) -> exception translation + pool probe recovery
+            J([0, 0xc2, 2], [0, 0x10, 0x0f, 1, 0x00, 0x00, 2, 0x01, 0x00, 5, 0x02, 0x00, 7, 0x05, 0x00], [7, 8, 9, 10, 7, 1]),
+            // 11: Multi-statement simple query + SingleResult + NextResultAsync + GetSchemaTable
+            J([0, 0x40, 1], [11, 0x00, 0x03, 11, 0x02, 0x02, 11, 0x01, 0x01, 0, 0x40, 0x00], [0, 1, 13, 16]),
+            // Mode 1 (selector=3): Intensive PgDbParameter / ApexDbTypeConverter matrix
+            J([3], [3, 2, 0x20, 1, 2, 3, 4, 11, 7, 0x20, 0, 0, 0, 42, 16, 16, 0x20, 65, 66, 67, 68, 1, 17, 0x20, 1, 2, 3, 4]),
+            J([3], [9, 21, 0x21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 26, 24, 0x20, 0, 0, 0, 1, 5, 22, 0x60, 0, 0, 0, 2]),
+            J([3], [27, 29, 0xa2, 0, 0, 0, 3, 13, 30, 0x20, 0, 0, 0, 9, 1, 20, 0x20, 1, 2, 12, 10, 0x20, 0x7f, 0xff, 0xff, 0xff]),
+            // Mode 2 (selector=4): Direct rich PgDbDataReader GetBytes/GetChars/typed getters (text & binary)
+            J([4, 0x00], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 128, 130, 255]),
+            J([4, 0x09], [1, 4, 7, 9, 0, 2, 5, 8, 129, 135, 254]),
+            J([4, 0x98], [7, 8, 2, 3, 0, 1, 9, 132]),
+        ];
+
+        WriteSeeds(dir, seeds);
+    }
+
+    private static void GenerateSubmachinesSeeds(string dir)
+    {
+        var F = FuzzHelpers.Frame;
+        var J = FuzzHelpers.Join;
+
+        List<byte[]> seeds =
+        [
+            // Mode 0: PgCursor & LeaseCursor: [0, flags, openFetchIdx, readSteps, readCountIdxs..., script...]
+            // 0: Normal multi-page cursor with fetchSize=2, PortalSuspended -> CommandComplete -> Commit
+            J([0, 0x00, 3, 3], [2, 3, 3], [5, 0, 0, 0]),
+            // 1: Early cursor dispose while HasMore=true + lease-before-cursor pinning + startup + 1-byte chunk
+            J([0, 0x51, 2, 1], [2], [6, 0, 0]),
+            // 2: Invalid fetchSize (0 / -1) + int.MaxValue + no-transaction guard
+            J([0, 0x08, 1, 2], [0, 6], [4, 0]),
+            // 3: Cursor with recoverable error, EmptyQueryResponse, malformed missing 'C'/'s', FATAL, EOF
+            J([0, 0x20, 3, 3], [2, 3, 4], [5, 10, 14, 12, 11, 15]),
+            // 4: Cursor with uncommitted tx auto-rollback (flags bits 6-7 = 2)
+            J([0, 0x80, 2, 2], [2, 2], [4, 0, 0]),
+
+            // Mode 1: PgSubscriber & WaitForNotificationAsync
+            // 5: Direct WaitForNotificationAsync with Notice + ParamStatus + NotificationResponse
+            J([1, 0x08],
+                F((byte)'N', Utf8("SNOTICE\0C00000\0Mhi\0\0")),
+                F((byte)'S', J(FuzzHelpers.CString("TimeZone"), FuzzHelpers.CString("UTC"))),
+                F((byte)'A', J(FuzzHelpers.Int32BE(42), FuzzHelpers.CString("events"), FuzzHelpers.CString("hello")))),
+            // 6: Direct WaitForNotificationAsync with ErrorResponse & pre-canceled token
+            J([1, 0x19], F((byte)'E', Utf8("SERROR\0VERROR\0C42601\0Mbad\0\0"))),
+            // 7: PgSubscriber full lifecycle: Subscribe, push Notification/Notice/ParamStatus, Unsubscribe, Dispose
+            J([1, 0x00, 4], [0, 0, 2, 1, 3, 0, 0, 1, 1, 0, 2, 2], [0x20, 0x00, 0x00]),
+            // 8: PgSubscriber edge channels (quotes, 62B/64B UTF-8, empty, NUL) + error + EOF + concurrent Dispose
+            J([1, 0x02, 5], [0, 1, 0, 3, 0, 4, 0, 6, 0, 8, 4, 0, 7, 0], [0x0d, 0x00, 0x0e]),
+            // 9: PgSubscriber fatal error + unexpected frame + concurrent Dispose
+            J([1, 0x01, 3], [0, 0, 2, 0, 4, 1, 5, 0, 7, 0], [0x00, 0x00]),
+
+            // Mode 2: PgBinaryImporter (COPY FROM STDIN BINARY): [2, flags, rowCount, script/paramBytes...]
+            // 10: Clean binary COPY 3 cols, 2 rows, CompleteAsync + post-COPY sentinel probe
+            J([2, 0x50, 2], [3, 0, 2, 7, 8, 1, 6, 9, 0]),
+            // 11: Binary COPY 0 cols, 1 row, CompleteAsync
+            J([2, 0x10, 1], [0, 0, 0]),
+            // 12: Early DisposeAsync (AbortCopyAsync) without CompleteAsync + mid-COPY guard
+            J([2, 0x41, 1], [2, 2, 3, 0, 0]),
+            // 13: CompleteAsync receives recoverable ErrorResponse + ReadyForQuery, followed by DisposeAsync!
+            J([2, 0x10, 1], [2, 2, 3, 3, 0]),
+            // 14: CompleteAsync receives FATAL ErrorResponse + ReadyForQuery + EOF!
+            J([2, 0x10, 1], [2, 2, 3, 4, 0]),
+            // 15: COPY inside transaction + incomplete row + unsupported type (Money / custom OID) + canceled CompleteAsync
+            J([2, 0x38, 2], [3, 17, 18, 14, 0, 1]),
+            // 16: Malformed CopyInResponse (format=0, negative cols, non-binary col, truncated 32767 cols, ErrorResponse, EOF)
+            J([2, 0x10, 0], [7]),
+            J([2, 0x10, 0], [8]),
+            J([2, 0x10, 0], [9]),
+            J([2, 0x10, 0], [10]),
+            J([2, 0x10, 0], [11]),
+            J([2, 0x10, 0], [13]),
+
+            // Mode 3: PgSqlText & PgAdoReaderFactory.CanExecuteNonQuery lexer
+            // 22..26: Raw + structured SQL oracle inputs
+            J([3, 0x01, 0, 2, 1, 2, 0, 1, 4, 5, 6, 7]),
+            J([3, 0x07, 1, 3, 0, 1, 2, 3, 8, 9, 10]),
+            J([3, 0x00, 0, 1, 2, 4, 5, 6, 1, 2]),
+            J([3], Utf8("/* outer /* nested ; */ */ UPDATE t SET s = $tag$ a;b; $$ c $tag$ WHERE e = E'x\\';y'")),
+            J([3], Utf8("INSERT INTO t VALUES ('a;b') RETURNING id")),
+            J([3], Utf8("UPDATE t SET v = 1; SELECT 2")),
+            J([3], Utf8("DO $$ BEGIN PERFORM 1; PERFORM 2; END $$;")),
+        ];
+
+        WriteSeeds(dir, seeds);
+    }
+
+    private static void GeneratePoolChaosSeeds(string dir)
+    {
+        var J = FuzzHelpers.Join;
+
+        List<byte[]> seeds =
+        [
+            // Mode 0: SqlConnectionPool<PgConnection> concurrent chaos: [0, cfg0, cfg1, cfg2, acqMs, opData...]
+            // 0: maxSize=1, 4 workers, asyncYield=true, pipelining=4, mixed queries/readers/leases/pinning
+            J([0, 0x00, 0x98, 0x12, 0x05], [0, 1, 3, 2, 6, 1, 6, 3, 7, 5, 8, 2, 9, 0, 10, 2, 1, 1, 4, 3]),
+            // 1: maxSize=2, waitQueue=2, AcquisitionTimeout=5ms, ChaosTimeProvider expiration + CleanAsync
+            J([0, 0x6d, 0x19, 0x1a, 0x05], [0, 0, 11, 10, 6, 3, 9, 1, 7, 1, 5, 2, 11, 20, 3, 1, 8, 1, 2, 1]),
+            // 2: maxSize=1, waitQueue=0 (rejects waiters!), factory failures + fatal faults + slot recovery
+            J([0, 0x04, 0x2a, 0x19, 0x05], [0, 0, 3, 2, 6, 1, 7, 5, 9, 0, 0, 8, 1, 9, 2, 10, 8, 2, 6, 3]),
+            // 3: maxSize=3, real TimeProvider.System with short 5ms AcquisitionTimeout + expiration + 5 workers
+            J([0, 0x62, 0x48, 0x53, 0x05], [0, 1, 1, 2, 3, 2, 4, 3, 5, 2, 6, 3, 7, 5, 8, 2, 9, 1, 11, 5]),
+            // 4: Mid-storm pool.DisposeAsync() racing against 5 concurrent workers + active leases & waiters!
+            J([0, 0xe1, 0x38, 0x14, 0x05], [6, 3, 7, 1, 8, 2, 9, 1, 3, 2, 5, 2, 0, 1, 11, 10]),
+            // 5: Heavy fatal/EOF/corrupt fault storm on maxSize=2 pool -> post-storm full slot acquisition + probe
+            J([0, 0x01, 0x29, 0x1a, 0x05], [7, 8, 8, 9, 9, 10, 0, 8, 3, 9, 6, 7, 1, 8, 4, 10, 5, 7, 2, 9]),
+
+            // Mode 1: SqlPipelinePool concurrent chaos: [1, cfg0, cfg1, cfg2, opData...]
+            // 6: 2 slots, 4 workers, concurrent tagged queries + shared PipelinePreparedStatement + StreamAsync
+            J([1, 0x19, 0x18, 0x12], [0, 1, 4, 0, 5, 0, 5, 4, 5, 8, 5, 12, 5, 16, 5, 20, 3, 2, 1, 1]),
+            // 7: 3 slots, asyncYield=true, fatal slot death + factory failure + background ReplaceAsync + statement hole RepairAsync
+            J([1, 0x32, 0x11, 0x16], [4, 8, 0, 8, 5, 0, 5, 4, 1, 9, 4, 9, 5, 8, 6, 0, 0, 7, 7, 0]),
+            // 8: 1 slot, heavy faults + prepared statement disposal racing with execution and replacement
+            J([1, 0x30, 0x09, 0x11], [4, 0, 5, 0, 0, 8, 5, 12, 6, 0, 4, 8, 5, 16, 3, 2, 7, 0, 0, 9]),
+            // 9: Mid-storm SqlPipelinePool.DisposeAsync() racing with PrepareAsync, ReplaceAsync, RepairAsync, and workers!
+            J([1, 0x71, 0x18, 0x10], [4, 8, 5, 0, 0, 8, 5, 4, 3, 2, 6, 0, 4, 0, 5, 12, 7, 0]),
         ];
 
         WriteSeeds(dir, seeds);

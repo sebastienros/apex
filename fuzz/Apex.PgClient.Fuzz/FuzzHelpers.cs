@@ -350,6 +350,12 @@ internal static class PgInternals
     internal static readonly Func<PgConnectOptions, Socket, Stream, bool, byte[]?, SqlAuthenticationMethod, PgConnection> CreateConnection =
         CompilePgConnectionCtor();
 
+    internal static readonly Func<PgConnectOptions, PgConnection, Func<int, TimeSpan?>, PgSubscriber> CreateSubscriber =
+        CompilePgSubscriberCtor();
+
+    internal static readonly Func<ApexDbParameter, SqlValue> ConvertAdoParameter =
+        CreateInstanceDelegate<Func<ApexDbParameter, SqlValue>>(typeof(ApexDbParameter), "ToSqlValue");
+
     // Shared already-disposed dummy socket so wire-session never allocates/leaks OS socket FDs.
     private static readonly Socket s_dummySocket = CreateDisposedSocket();
 
@@ -438,5 +444,27 @@ internal static class PgInternals
         var newExpr = Expression.New(ctor, p0, p1, p2, p3, p4, p5);
         return Expression.Lambda<Func<PgConnectOptions, Socket, Stream, bool, byte[]?, SqlAuthenticationMethod, PgConnection>>(
             newExpr, p0, p1, p2, p3, p4, p5).Compile();
+    }
+
+    private static Func<PgConnectOptions, PgConnection, Func<int, TimeSpan?>, PgSubscriber> CompilePgSubscriberCtor()
+    {
+        var ctor = typeof(PgSubscriber).GetConstructor(
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            null,
+            [
+                typeof(PgConnectOptions),
+                typeof(PgConnection),
+                typeof(Func<int, TimeSpan?>),
+            ],
+            null)
+            ?? throw new MissingMethodException(typeof(PgSubscriber).FullName, ".ctor");
+
+        var p0 = Expression.Parameter(typeof(PgConnectOptions), "options");
+        var p1 = Expression.Parameter(typeof(PgConnection), "connection");
+        var p2 = Expression.Parameter(typeof(Func<int, TimeSpan?>), "reconnectPolicy");
+
+        var newExpr = Expression.New(ctor, p0, p1, p2);
+        return Expression.Lambda<Func<PgConnectOptions, PgConnection, Func<int, TimeSpan?>, PgSubscriber>>(
+            newExpr, p0, p1, p2).Compile();
     }
 }
