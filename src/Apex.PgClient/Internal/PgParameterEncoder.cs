@@ -211,9 +211,10 @@ internal static class PgParameterEncoder
         var elements = new byte[]?[array.Length];
         var length = headerLength;
         var hasNull = false;
+        var lowerBound = array.GetLowerBound(0);
         for (var i = 0; i < array.Length; i++)
         {
-            var element = array.GetValue(i);
+            var element = array.GetValue(lowerBound + i);
             if (element is null)
             {
                 hasNull = true;

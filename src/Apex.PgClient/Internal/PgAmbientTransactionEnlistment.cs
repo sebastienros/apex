@@ -9,25 +9,47 @@ namespace Apex.PgClient.Internal;
 /// the only enlistment, otherwise in <see cref="Prepare"/>.
 /// </summary>
 internal sealed class PgAmbientTransactionEnlistment(
-    PgTransaction transaction) : ISinglePhaseNotification
+    PgTransaction transaction,
+    TimeSpan? rollbackTimeout = null) : ISinglePhaseNotification
 {
-    private bool _committedInPrepare;
+    internal static readonly TimeSpan DefaultRollbackTimeout = TimeSpan.FromSeconds(5);
+
+    private const int StateActive = 0;
+    private const int StateCommitting = 1;
+    private const int StateRollbackRequested = 2;
+    private const int StateCommitted = 3;
+    private const int StateEnded = 4;
+
+    private readonly TimeSpan _rollbackTimeout = rollbackTimeout ?? DefaultRollbackTimeout;
+    private int _state = StateActive;
 
     public void SinglePhaseCommit(SinglePhaseEnlistment singlePhaseEnlistment)
     {
         ArgumentNullException.ThrowIfNull(singlePhaseEnlistment);
+        if (Interlocked.CompareExchange(ref _state, StateCommitting, StateActive) != StateActive)
+        {
+            singlePhaseEnlistment.Aborted(
+                new TransactionAbortedException("The PostgreSQL ambient transaction has already ended."));
+            return;
+        }
+
         var error = TryCommit(out var inDoubt);
         if (error is null)
         {
+            Volatile.Write(ref _state, StateCommitted);
             singlePhaseEnlistment.Committed();
-        }
-        else if (inDoubt)
-        {
-            singlePhaseEnlistment.InDoubt(error);
         }
         else
         {
-            singlePhaseEnlistment.Aborted(error);
+            Volatile.Write(ref _state, StateEnded);
+            if (inDoubt)
+            {
+                singlePhaseEnlistment.InDoubt(error);
+            }
+            else
+            {
+                singlePhaseEnlistment.Aborted(error);
+            }
         }
     }
 
@@ -38,14 +60,22 @@ internal sealed class PgAmbientTransactionEnlistment(
     public void Prepare(PreparingEnlistment preparingEnlistment)
     {
         ArgumentNullException.ThrowIfNull(preparingEnlistment);
+        if (Interlocked.CompareExchange(ref _state, StateCommitting, StateActive) != StateActive)
+        {
+            preparingEnlistment.ForceRollback(
+                new TransactionAbortedException("The PostgreSQL ambient transaction has already ended."));
+            return;
+        }
+
         var error = TryCommit(out _);
         if (error is null)
         {
-            _committedInPrepare = true;
+            Volatile.Write(ref _state, StateCommitted);
             preparingEnlistment.Prepared();
         }
         else
         {
+            Volatile.Write(ref _state, StateEnded);
             preparingEnlistment.ForceRollback(error);
         }
     }
@@ -56,12 +86,47 @@ internal sealed class PgAmbientTransactionEnlistment(
         enlistment.Done();
     }
 
-    public void Rollback(Enlistment enlistment)
+    public void Rollback(Enlistment enlistment) => HandleRollback(enlistment);
+
+    public void InDoubt(Enlistment enlistment) => HandleRollback(enlistment);
+
+    private void HandleRollback(Enlistment enlistment)
     {
         ArgumentNullException.ThrowIfNull(enlistment);
         try
         {
-            RollbackUnlessCommitted();
+            while (true)
+            {
+                var state = Volatile.Read(ref _state);
+                if (state == StateActive)
+                {
+                    if (Interlocked.CompareExchange(ref _state, StateEnded, StateActive) == StateActive)
+                    {
+                        RollbackBestEffort();
+                        break;
+                    }
+
+                    continue;
+                }
+
+                if (state == StateCommitting)
+                {
+                    if (Interlocked.CompareExchange(
+                        ref _state,
+                        StateRollbackRequested,
+                        StateCommitting) == StateCommitting)
+                    {
+                        // Prepare/SinglePhaseCommit already owns the active COMMIT attempt; do not
+                        // enqueue a concurrent ROLLBACK behind it.
+                        break;
+                    }
+
+                    continue;
+                }
+
+                // StateCommitted, StateRollbackRequested, or StateEnded: nothing to do.
+                break;
+            }
         }
         finally
         {
@@ -69,51 +134,87 @@ internal sealed class PgAmbientTransactionEnlistment(
         }
     }
 
-    public void InDoubt(Enlistment enlistment)
+    private void RollbackBestEffort()
     {
-        ArgumentNullException.ThrowIfNull(enlistment);
-        try
+        if (transaction.IsCompleted)
         {
-            RollbackUnlessCommitted();
+            return;
         }
-        finally
-        {
-            enlistment.Done();
-        }
-    }
 
-    private void RollbackUnlessCommitted()
-    {
-        if (_committedInPrepare)
+        var connection = transaction.Connection;
+        if (!connection.IsUsable || connection.IsCopyActive || connection.HasActiveReader)
         {
+            // Either the session is already unusable, or a COPY / row reader holds the scheduler
+            // barrier (calling RollbackAsync would throw InvalidOperationException or deadlock
+            // System.Transactions). Abort the transport so PostgreSQL rolls back on disconnect
+            // and the connection is never returned to a pool with an open transaction.
+            connection.AbortForAmbientTransaction(
+                new TransactionAbortedException(
+                    "The PostgreSQL connection was aborted while rolling back an ambient transaction."));
+            transaction.MarkCompleted();
             return;
         }
 
         try
         {
-            transaction.RollbackAsync(CancellationToken.None)
-                .AsTask().GetAwaiter().GetResult();
+            var rollbackTask = transaction.RollbackAsync(CancellationToken.None).AsTask();
+            if (!rollbackTask.Wait(_rollbackTimeout))
+            {
+                connection.AbortForAmbientTransaction(
+                    new TimeoutException("Timed out rolling back the PostgreSQL ambient transaction."));
+                transaction.MarkCompleted();
+                _ = rollbackTask.ContinueWith(
+                    static task => _ = task.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+            }
         }
-        catch (Exception exception) when (PgConnection.IsFatalConnectionError(exception))
+        catch (Exception exception)
         {
-            // The session is gone, and PostgreSQL rolls back an open transaction on disconnect.
+            // Never allow an unhandled exception to escape Rollback/InDoubt (which may execute on
+            // a System.Transactions timeout thread and terminate the process). If ROLLBACK did not
+            // complete cleanly, abort the transport so the connection cannot return to a pool with
+            // an open transaction.
+            if (!transaction.IsCompleted)
+            {
+                connection.AbortForAmbientTransaction(exception);
+                transaction.MarkCompleted();
+            }
         }
     }
 
     private Exception? TryCommit(out bool inDoubt)
     {
         inDoubt = false;
+        if (Volatile.Read(ref _state) == StateRollbackRequested)
+        {
+            RollbackBestEffort();
+            return new TransactionAbortedException(
+                "The PostgreSQL ambient transaction was rolled back before COMMIT.");
+        }
+
+        PgConnection.CommitAttemptState attempt = new();
         try
         {
-            transaction.CommitAmbientAsync().AsTask().GetAwaiter().GetResult();
+            transaction.CommitAmbientAsync(attempt).AsTask().GetAwaiter().GetResult();
             return null;
         }
         catch (Exception exception)
         {
-            // The transaction is completed only when the server answered and the session is idle
-            // again, which means it rolled back. Otherwise (connection lost) nobody knows, except
-            // for a transaction that had already failed: PostgreSQL never commits one of those.
-            inDoubt = !transaction.IsCompleted && exception is not TransactionException;
+            // Report InDoubt only when COMMIT was actually written/sent for a non-failed
+            // transaction and no definitive completion arrived from PostgreSQL. Pre-send failures
+            // (disposed/dead connection, active COPY or row reader, or an already-failed
+            // transaction) could never have committed on the server.
+            inDoubt = attempt.CommitStarted &&
+                      !transaction.IsCompleted &&
+                      exception is not TransactionException;
+            if (!transaction.IsCompleted)
+            {
+                transaction.Connection.AbortForAmbientTransaction(exception);
+                transaction.MarkCompleted();
+            }
+
             return exception;
         }
     }

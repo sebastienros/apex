@@ -5,13 +5,18 @@ namespace Apex.PgClient;
 public sealed class PgTransaction : ISqlTransaction
 {
     private readonly PgConnection _connection;
+    private int _completed;
 
     internal PgTransaction(PgConnection connection)
     {
         _connection = connection;
     }
 
-    public bool IsCompleted { get; private set; }
+    internal PgConnection Connection => _connection;
+
+    public bool IsCompleted => Volatile.Read(ref _completed) != 0;
+
+    internal void MarkCompleted() => Volatile.Write(ref _completed, 1);
 
     public async ValueTask CommitAsync(CancellationToken cancellationToken = default)
     {
@@ -19,19 +24,32 @@ public sealed class PgTransaction : ISqlTransaction
         try
         {
             await _connection.ExecuteTransactionControlAsync("COMMIT", cancellationToken).ConfigureAwait(false);
-            IsCompleted = true;
+            MarkCompleted();
         }
         catch (PgException) when (_connection.IsReadyForPool)
         {
-            IsCompleted = true;
+            MarkCompleted();
             throw;
         }
     }
 
     // A transaction that hit an error answers COMMIT with a ROLLBACK tag and no error. That is fine
     // for an explicit commit, but an ambient transaction must learn that PostgreSQL rolled back.
-    internal async ValueTask CommitAmbientAsync()
+    internal async ValueTask CommitAmbientAsync(PgConnection.CommitAttemptState attempt)
     {
+        ThrowIfCompleted();
+        if (_connection.HasActiveReader)
+        {
+            throw new InvalidOperationException(
+                "Cannot commit an ambient PostgreSQL transaction while a row reader is active.");
+        }
+
+        if (_connection.IsCopyActive)
+        {
+            throw new InvalidOperationException(
+                "Cannot commit an ambient PostgreSQL transaction while a COPY operation is active.");
+        }
+
         if (_connection.IsTransactionFailed)
         {
             try
@@ -43,11 +61,25 @@ public sealed class PgTransaction : ISqlTransaction
                 // Losing the session also ends the failed transaction without committing it.
             }
 
-            throw new System.Transactions.TransactionException(
+            throw new System.Transactions.TransactionAbortedException(
                 "The PostgreSQL transaction failed before COMMIT and was rolled back.");
         }
 
-        await CommitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            var result = await _connection.ExecuteCommitAsync(attempt, CancellationToken.None).ConfigureAwait(false);
+            MarkCompleted();
+            if (string.Equals(result.CommandTag, "ROLLBACK", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new System.Transactions.TransactionAbortedException(
+                    "The PostgreSQL transaction failed before COMMIT and was rolled back.");
+            }
+        }
+        catch (PgException) when (_connection.IsReadyForPool)
+        {
+            MarkCompleted();
+            throw;
+        }
     }
 
     public async ValueTask RollbackAsync(CancellationToken cancellationToken = default)
@@ -58,7 +90,7 @@ public sealed class PgTransaction : ISqlTransaction
         }
 
         await _connection.ExecuteTransactionControlAsync("ROLLBACK", cancellationToken).ConfigureAwait(false);
-        IsCompleted = true;
+        MarkCompleted();
     }
 
     public ValueTask CreateSavepointAsync(
@@ -100,7 +132,7 @@ public sealed class PgTransaction : ISqlTransaction
 
         if (!_connection.IsUsable)
         {
-            IsCompleted = true;
+            MarkCompleted();
             return;
         }
 
@@ -110,7 +142,7 @@ public sealed class PgTransaction : ISqlTransaction
         }
         catch (Exception exception) when (PgConnection.IsFatalConnectionError(exception))
         {
-            IsCompleted = true;
+            MarkCompleted();
         }
     }
 

@@ -95,7 +95,7 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
         };
     }
 
-    private object DecodeProviderValue(SqlColumn column, ReadOnlyMemory<byte> value)
+    private object? DecodeProviderValue(SqlColumn column, ReadOnlyMemory<byte> value)
     {
         if (column.Format == SqlDataFormat.Binary &&
             _typeRegistry.TryDecode(column.TypeId, value, out var decoded))
@@ -277,9 +277,11 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
             }
 
             _typeRegistry.TryDecode(column.TypeId, field.Value, out var decoded);
-            return decoded as string ??
-                throw new InvalidCastException(
-                    $"PostgreSQL type OID {column.TypeId} does not decode as System.String.");
+            return decoded is null
+                ? null
+                : decoded as string ??
+                    throw new InvalidCastException(
+                        $"PostgreSQL type OID {column.TypeId} does not decode as System.String.");
         }
 
         EnsureStringType(column, typeof(string));
@@ -1362,6 +1364,26 @@ internal sealed class PgRowDecoder : ISqlRowDecoder
         {
             value = default!;
             return false;
+        }
+
+        if (registeredValue is null)
+        {
+            var targetType = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
+            if (!_typeRegistry.CanDecode(column.TypeId, typeof(T)) &&
+                !_typeRegistry.CanDecode(column.TypeId, targetType))
+            {
+                throw new InvalidCastException(
+                    $"PostgreSQL type OID {column.TypeId} decoded as NULL and cannot be read as {typeof(T).FullName}.");
+            }
+
+            if (default(T) is not null)
+            {
+                throw new InvalidCastException(
+                    $"PostgreSQL type OID {column.TypeId} decoded as NULL, which cannot be assigned to {typeof(T).FullName}.");
+            }
+
+            value = default!;
+            return true;
         }
 
         value = registeredValue is T typed

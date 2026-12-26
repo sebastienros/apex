@@ -23,9 +23,10 @@ public sealed class PgSubscriber : IPgSubscriber
     private CancellationTokenSource? _waitCancellation;
     private TaskCompletionSource? _resumeWait;
     private int _pauseDepth;
-    private PgConnection _connection;
+    private PgConnection? _connection;
     private readonly Task _listenLoop;
     private Exception? _listenError;
+    private Exception? _lastReconnectError;
     private int _disposed;
 
     private PgSubscriber(
@@ -35,8 +36,8 @@ public sealed class PgSubscriber : IPgSubscriber
     {
         _options = options;
         _disposeToken = _disposeCancellation.Token;
-        _connection = connection;
-        _connection.Notification += OnNotification;
+        Volatile.Write(ref _connection, connection);
+        connection.Notification += OnNotification;
         _reconnectPolicy = reconnectPolicy;
         _listenLoop = ListenAsync();
     }
@@ -44,7 +45,7 @@ public sealed class PgSubscriber : IPgSubscriber
     public IAsyncEnumerable<PgNotification> Notifications =>
       _notifications.Reader.ReadAllAsync(_disposeToken);
 
-    public int ProcessId => _connection.ProcessId;
+    public int ProcessId => Volatile.Read(ref _connection)?.ProcessId ?? 0;
 
     public IReadOnlyCollection<string> Channels
     {
@@ -80,11 +81,16 @@ public sealed class PgSubscriber : IPgSubscriber
         await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ThrowIfDisposed();
             ThrowIfStopped();
+            var connection = Volatile.Read(ref _connection) ??
+                throw new IOException(
+                    "The PostgreSQL subscriber is currently disconnected while reconnecting.",
+                    Volatile.Read(ref _lastReconnectError));
             BeginPause();
             try
             {
-                await _connection.ExecuteAsync(
+                await connection.ExecuteAsync(
                   "LISTEN " + QuoteIdentifier(channel),
                   cancellationToken).ConfigureAwait(false);
                 lock (_channels)
@@ -112,11 +118,16 @@ public sealed class PgSubscriber : IPgSubscriber
         await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ThrowIfDisposed();
             ThrowIfStopped();
+            var connection = Volatile.Read(ref _connection) ??
+                throw new IOException(
+                    "The PostgreSQL subscriber is currently disconnected while reconnecting.",
+                    Volatile.Read(ref _lastReconnectError));
             BeginPause();
             try
             {
-                await _connection.ExecuteAsync(
+                await connection.ExecuteAsync(
                   "UNLISTEN " + QuoteIdentifier(channel),
                   cancellationToken).ConfigureAwait(false);
                 lock (_channels)
@@ -150,13 +161,20 @@ public sealed class PgSubscriber : IPgSubscriber
         await _lifecycle.WaitAsync().ConfigureAwait(false);
         try
         {
-            _connection.Notification -= OnNotification;
-            await _connection.DisposeAsync().ConfigureAwait(false);
+            var connection = Volatile.Read(ref _connection);
+            if (connection is not null)
+            {
+                Volatile.Write(ref _connection, null);
+                connection.Notification -= OnNotification;
+                await connection.DisposeAsync().ConfigureAwait(false);
+            }
         }
         finally
         {
+            // Do not dispose _lifecycle here: concurrent callers already queued in WaitAsync will
+            // wake after Release(), observe ThrowIfDisposed(), and call Release() in their finally.
+            // SemaphoreSlim allocates no OS handle unless AvailableWaitHandle is accessed.
             _lifecycle.Release();
-            _lifecycle.Dispose();
             _notifications.Writer.TryComplete();
             _disposeCancellation.Dispose();
             lock (_waitGate)
@@ -193,8 +211,43 @@ public sealed class PgSubscriber : IPgSubscriber
     private async Task ListenCoreAsync()
     {
         var retry = 0;
+        Exception? pendingError = null;
         while (!_disposeCancellation.IsCancellationRequested)
         {
+            if (pendingError is not null)
+            {
+                var delay = _reconnectPolicy(retry++);
+                if (delay is null)
+                {
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo
+                        .Capture(pendingError)
+                        .Throw();
+                }
+
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay.Value, _disposeCancellation.Token).ConfigureAwait(false);
+                }
+
+                try
+                {
+                    await ReconnectAsync(_disposeCancellation.Token).ConfigureAwait(false);
+                    pendingError = null;
+                    Volatile.Write(ref _lastReconnectError, null);
+                }
+                catch (OperationCanceledException) when (_disposeCancellation.IsCancellationRequested)
+                {
+                    return;
+                }
+                catch (Exception reconnectError) when (PgConnection.IsFatalConnectionError(reconnectError))
+                {
+                    pendingError = reconnectError;
+                    Volatile.Write(ref _lastReconnectError, reconnectError);
+                }
+
+                continue;
+            }
+
             var pause = GetPauseTask();
             if (pause is not null)
             {
@@ -208,7 +261,15 @@ public sealed class PgSubscriber : IPgSubscriber
                 continue;
             }
 
-            var connection = _connection;
+            var connection = Volatile.Read(ref _connection);
+            if (connection is null)
+            {
+                ClearWaitCancellation(wait);
+                pendingError = Volatile.Read(ref _lastReconnectError) ??
+                    new IOException("The PostgreSQL subscriber connection was closed.");
+                continue;
+            }
+
             try
             {
                 _ = await connection.WaitForNotificationAsync(wait.Token).ConfigureAwait(false);
@@ -221,24 +282,8 @@ public sealed class PgSubscriber : IPgSubscriber
             }
             catch (Exception exception) when (PgConnection.IsFatalConnectionError(exception))
             {
-                var delay = _reconnectPolicy(retry++);
-                if (delay is null)
-                {
-                    throw;
-                }
-
-                if (delay > TimeSpan.Zero)
-                {
-                    await Task.Delay(delay.Value, _disposeCancellation.Token).ConfigureAwait(false);
-                }
-
-                try
-                {
-                    await ReconnectAsync(_disposeCancellation.Token).ConfigureAwait(false);
-                }
-                catch (Exception reconnectError) when (PgConnection.IsFatalConnectionError(reconnectError))
-                {
-                }
+                pendingError = exception;
+                Volatile.Write(ref _lastReconnectError, exception);
             }
             finally
             {
@@ -252,8 +297,15 @@ public sealed class PgSubscriber : IPgSubscriber
         await _lifecycle.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            _connection.Notification -= OnNotification;
-            await _connection.DisposeAsync().ConfigureAwait(false);
+            ThrowIfDisposed();
+            var previous = Volatile.Read(ref _connection);
+            if (previous is not null)
+            {
+                Volatile.Write(ref _connection, null);
+                previous.Notification -= OnNotification;
+                await previous.DisposeAsync().ConfigureAwait(false);
+            }
+
             PgConnection? replacement = null;
             try
             {
@@ -273,7 +325,7 @@ public sealed class PgSubscriber : IPgSubscriber
                       cancellationToken).ConfigureAwait(false);
                 }
 
-                _connection = replacement;
+                Volatile.Write(ref _connection, replacement);
             }
             catch
             {
@@ -366,7 +418,7 @@ public sealed class PgSubscriber : IPgSubscriber
     }
 
     private void ThrowIfDisposed() =>
-      ObjectDisposedException.ThrowIf(_disposed != 0, this);
+      ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
     // Once the listen loop has failed nothing would deliver notifications for a new channel.
     private void ThrowIfStopped()

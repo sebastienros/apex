@@ -39,6 +39,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     private int _secretKey;
     private int _statementSequence;
     private int _copyActive;
+    private int _activeReaders;
     private int _portalSequence;
     private byte _transactionStatus = (byte)'I';
     private DatabaseMetadata _databaseMetadata =
@@ -99,10 +100,17 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
     internal bool IsUsable => !IsDisposed && !_scheduler.IsStopped && _socket.Connected;
 
-    internal bool IsReadyForPool =>
-        IsUsable && _transactionStatus == (byte)'I' && Volatile.Read(ref _copyActive) == 0;
+    internal bool IsCopyActive => Volatile.Read(ref _copyActive) != 0;
 
-    internal bool IsTransactionFailed => _transactionStatus == (byte)'E';
+    internal bool HasActiveReader => Volatile.Read(ref _activeReaders) > 0;
+
+    internal bool IsReadyForPool =>
+        IsUsable &&
+        Volatile.Read(ref _transactionStatus) == (byte)'I' &&
+        Volatile.Read(ref _copyActive) == 0 &&
+        Volatile.Read(ref _activeReaders) == 0;
+
+    internal bool IsTransactionFailed => Volatile.Read(ref _transactionStatus) == (byte)'E';
 
     internal static async ValueTask<PgConnection> ConnectAsync(
         PgConnectOptions options,
@@ -421,7 +429,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         ObjectDisposedException.ThrowIf(IsDisposed, this);
         ThrowIfCopyActive();
         ArgumentException.ThrowIfNullOrWhiteSpace(sql);
-        if (_options.UseLayer7Proxy && _transactionStatus != (byte)'T')
+        if (_options.UseLayer7Proxy && Volatile.Read(ref _transactionStatus) != (byte)'T')
         {
             throw new InvalidOperationException(
               "Explicit prepared statements require an active transaction with a layer-7 proxy.");
@@ -538,7 +546,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
           {
               token.ThrowIfCancellationRequested();
               ThrowIfCopyActive();
-              if (_transactionStatus != (byte)'I')
+              if (Volatile.Read(ref _transactionStatus) != (byte)'I')
               {
                   throw new InvalidOperationException("A transaction is already active.");
               }
@@ -587,7 +595,17 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
         catch
         {
-           await pgTransaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+           try
+           {
+               await pgTransaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
+           }
+           catch (Exception rollbackException)
+           {
+               // Never mask the original enlistment failure; invalidate the connection so it
+               // cannot be returned to a pool with an open transaction.
+               AbortForAmbientTransaction(rollbackException);
+           }
+
            throw;
         }
     }
@@ -1543,6 +1561,15 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         }
     }
 
+    internal sealed class CommitAttemptState
+    {
+        private int _commitStarted;
+
+        internal bool CommitStarted => Volatile.Read(ref _commitStarted) != 0;
+
+        internal void MarkCommitStarted() => Volatile.Write(ref _commitStarted, 1);
+    }
+
     internal async ValueTask ExecuteTransactionControlAsync(
         string sql,
         CancellationToken cancellationToken)
@@ -1561,6 +1588,47 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
           cancellationToken).ConfigureAwait(false);
     }
 
+    internal ValueTask<SqlCommandResult> ExecuteCommitAsync(
+        CommitAttemptState attempt,
+        CancellationToken cancellationToken)
+    {
+        ObjectDisposedException.ThrowIf(IsDisposed, this);
+        return _scheduler.ExecuteAsync(
+          (Connection: this, Attempt: attempt),
+          static (state, token) =>
+          {
+              token.ThrowIfCancellationRequested();
+              state.Connection.ThrowIfCopyActive();
+              if (!state.Connection._socket.Connected)
+              {
+                  throw new IOException("The PostgreSQL connection is closed.");
+              }
+
+              if (!state.Connection.IsTransactionFailed)
+              {
+                  state.Attempt.MarkCommitStarted();
+              }
+
+              return state.Connection._writer.WriteQueryAsync("COMMIT", CancellationToken.None);
+          },
+          static (state, _) => state.Connection.ReadCommandResultAsync(CancellationToken.None),
+          barrier: true,
+          cancellationToken);
+    }
+
+    internal void AbortForAmbientTransaction(Exception reason)
+    {
+        try
+        {
+            _socket.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        _scheduler.Fault(reason);
+    }
+
     internal ValueTask WriteCopyDataAsync(
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken)
@@ -1570,7 +1638,51 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             throw new InvalidOperationException("No COPY operation is active.");
         }
 
-        return _writer.WriteCopyDataAsync(payload, cancellationToken);
+        ValueTask write;
+        try
+        {
+            write = _writer.WriteCopyDataAsync(payload, cancellationToken);
+        }
+        catch (Exception exception)
+        {
+            InvalidateCopyConnection(exception);
+            throw;
+        }
+
+        if (write.IsCompletedSuccessfully)
+        {
+            write.GetAwaiter().GetResult();
+            return ValueTask.CompletedTask;
+        }
+
+        return AwaitWriteCopyDataAsync(write);
+    }
+
+    private async ValueTask AwaitWriteCopyDataAsync(ValueTask write)
+    {
+        try
+        {
+            await write.ConfigureAwait(false);
+        }
+        catch (Exception exception)
+        {
+            InvalidateCopyConnection(exception);
+            throw;
+        }
+    }
+
+    private void InvalidateCopyConnection(Exception exception)
+    {
+        try
+        {
+            _socket.Dispose();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        _scheduler.Fault(exception);
+        Volatile.Write(ref _copyActive, 0);
     }
 
     internal async ValueTask CompleteCopyAsync(CancellationToken cancellationToken)
@@ -1678,7 +1790,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(IsDisposed, this);
-        if (_transactionStatus != (byte)'T')
+        if (Volatile.Read(ref _transactionStatus) != (byte)'T')
         {
             throw new InvalidOperationException(
               "PostgreSQL cursors require an active transaction.");
@@ -1874,21 +1986,20 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
     {
         while (true)
         {
-            var isSslStream = SqlClientFeatures.EnableTls && _stream is SslStream;
-            if (isSslStream &&
+            if (SqlClientFeatures.EnableTls &&
+                _stream is SslStream ssl &&
                 !_reader.HasBufferedData &&
                 cancellationToken.CanBeCanceled)
             {
-                // Cancelling an active SslStream.ReadAsync aborts the TLS stream; wait for socket
-                // readiness with a zero-byte receive first so interrupting WAIT leaves TLS intact.
-                _ = await _socket.ReceiveAsync(
-                    Memory<byte>.Empty,
-                    SocketFlags.None,
-                    cancellationToken).ConfigureAwait(false);
+                // Wait for decrypted application data (or EOF) rather than raw socket readiness:
+                // TLS 1.3 post-handshake control records (such as NewSessionTicket or KeyUpdate)
+                // wake the socket with zero plaintext bytes and would wedge a non-cancellable
+                // SslStream.ReadAsync. Zero-byte SslStream.ReadAsync consumes control records and
+                // cancels cleanly while idle without corrupting TLS state.
+                _ = await ssl.ReadAsync(Memory<byte>.Empty, cancellationToken).ConfigureAwait(false);
             }
 
-            var readToken = isSslStream ? CancellationToken.None : cancellationToken;
-            using var message = await _reader.ReadAsync(readToken).ConfigureAwait(false);
+            using var message = await _reader.ReadAsync(cancellationToken).ConfigureAwait(false);
             switch (message.Type)
             {
                 case (byte)'A':
@@ -3000,7 +3111,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             throw new InvalidDataException("The PostgreSQL transaction status is invalid.");
         }
 
-        _transactionStatus = payload[0];
+        Volatile.Write(ref _transactionStatus, payload[0]);
     }
 
     private static string GetOperation(string sql)
@@ -3253,31 +3364,34 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
 
     private static byte[] GetChannelBindingDataCore(Stream stream)
     {
-        X509Certificate? certificate = stream is SslStream ssl ? ssl.RemoteCertificate : null;
 #if NET11_0_OR_GREATER
-        if (certificate is null &&
-            SqlClientFeatures.EnableExperimentalLowLevelTls &&
+        if (SqlClientFeatures.EnableExperimentalLowLevelTls &&
             stream is LowLevelTlsStream tls)
         {
-            certificate = tls.RemoteCertificate;
+            using var remoteCertificate = tls.RemoteCertificate ??
+                throw new AuthenticationException(
+                    "The TLS server certificate is unavailable for PostgreSQL channel binding.");
+            return ComputeChannelBindingHash(remoteCertificate);
         }
 #endif
-        if (certificate is null)
-        {
+        var certificate = (stream is SslStream ssl ? ssl.RemoteCertificate : null) ??
             throw new AuthenticationException(
                 "The TLS server certificate is unavailable for PostgreSQL channel binding.");
-        }
-
         using var certificate2 =
           X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
-        var signatureAlgorithm = certificate2.SignatureAlgorithm.Value ?? string.Empty;
+        return ComputeChannelBindingHash(certificate2);
+    }
+
+    private static byte[] ComputeChannelBindingHash(X509Certificate2 certificate)
+    {
+        var signatureAlgorithm = certificate.SignatureAlgorithm.Value ?? string.Empty;
         return signatureAlgorithm switch
         {
             "1.2.840.113549.1.1.12" or "1.2.840.10045.4.3.3" =>
-              SHA384.HashData(certificate2.RawData),
+              SHA384.HashData(certificate.RawData),
             "1.2.840.113549.1.1.13" or "1.2.840.10045.4.3.4" =>
-              SHA512.HashData(certificate2.RawData),
-            _ => SHA256.HashData(certificate2.RawData),
+              SHA512.HashData(certificate.RawData),
+            _ => SHA256.HashData(certificate.RawData),
         };
     }
 
@@ -3335,6 +3449,11 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         {
             ArgumentException.ThrowIfNullOrWhiteSpace(options.Proxy.Host);
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.Proxy.Port);
+            if (options.Proxy.Port > ushort.MaxValue)
+            {
+                throw new ArgumentOutOfRangeException(nameof(options), "Proxy port must be at most 65535.");
+            }
+
             if (IsUnixSocket(options))
             {
                 throw new ArgumentException(
@@ -3505,6 +3624,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
         private bool _readPending;
         private bool _readSignaled;
         private int _disposed;
+        private int _readerReleased;
 
         private readonly struct ReaderSendState(
             PgRowReader reader,
@@ -3533,16 +3653,26 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             _results = preserveResultBoundaries ? new SqlResultReaderState() : null;
             _operationCancellationToken = cancellationToken;
             _readCompletion.RunContinuationsAsynchronously = true;
-            _operationCancellation = cancellationToken.CanBeCanceled
-              ? cancellationToken.Register(CancelAction)
-              : default;
-            var scheduled = connection._scheduler.ExecuteAsync(
-              new ReaderSendState(this, sql, statementName, parameters, simpleQuery),
-              s_sendAsync,
-              s_pumpAsync,
-              barrier: true,
-              cancellationToken);
-            _operation = RunOperationAsync(scheduled);
+            Interlocked.Increment(ref connection._activeReaders);
+            try
+            {
+                _operationCancellation = cancellationToken.CanBeCanceled
+                  ? cancellationToken.Register(CancelAction)
+                  : default;
+                var scheduled = connection._scheduler.ExecuteAsync(
+                  new ReaderSendState(this, sql, statementName, parameters, simpleQuery),
+                  s_sendAsync,
+                  s_pumpAsync,
+                  barrier: true,
+                  cancellationToken);
+                _operation = RunOperationAsync(scheduled);
+            }
+            catch
+            {
+                ReleaseActiveReader();
+                _operationCancellation.Dispose();
+                throw;
+            }
         }
 
         private Action CancelAction => _cancelAction ??= Cancel;
@@ -4032,6 +4162,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             }
             finally
             {
+                ReleaseActiveReader();
                 _operationCancellation.Dispose();
                 DisposeCurrent();
             }
@@ -4244,6 +4375,14 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
             _results?.Advance.Set();
         }
 
+        private void ReleaseActiveReader()
+        {
+            if (Interlocked.Exchange(ref _readerReleased, 1) == 0)
+            {
+                Interlocked.Decrement(ref _connection._activeReaders);
+            }
+        }
+
         private void Complete(Exception? error)
         {
             lock (_gate)
@@ -4258,6 +4397,7 @@ public sealed class PgConnection : ISqlConnection, ISqlResultReaderConnection
                 _results?.Complete(error);
             }
 
+            ReleaseActiveReader();
             SignalRead(result: false, error);
         }
 

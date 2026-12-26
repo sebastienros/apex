@@ -60,7 +60,9 @@ public sealed class PgTypeRegistry
                     $"PostgreSQL type OID {oid} expects {codec.ClrType.FullName}, not {value.GetType().FullName}.");
             }
 
-            payload = codec.EncodeBinary(value);
+            payload = codec.EncodeBinary(value) ??
+                throw new InvalidOperationException(
+                    $"The binary encoder registered for PostgreSQL type OID {oid} returned null.");
             return true;
         }
 
@@ -68,7 +70,7 @@ public sealed class PgTypeRegistry
         return false;
     }
 
-    internal bool TryDecode(uint oid, ReadOnlyMemory<byte> value, out object decoded)
+    internal bool TryDecode(uint oid, ReadOnlyMemory<byte> value, out object? decoded)
     {
         if (_hasCodecs && _codecs.TryGetValue(oid, out var codec))
         {
@@ -76,7 +78,7 @@ public sealed class PgTypeRegistry
             return true;
         }
 
-        decoded = null!;
+        decoded = null;
         return false;
     }
 
@@ -88,6 +90,8 @@ public sealed class PgTypeRegistry
 
     internal void RegisterType(PgType type)
     {
+        ArgumentOutOfRangeException.ThrowIfZero(type.Oid);
+        ArgumentException.ThrowIfNullOrWhiteSpace(type.Name);
         _typesByOid[type.Oid] = type;
         _typesByName[type.Name] = type;
     }
