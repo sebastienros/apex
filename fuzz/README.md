@@ -6,17 +6,20 @@ Coverage-guided fuzzing campaigns for all three Apex database wire drivers using
 
 | Driver | Project | Targets |
 | --- | --- | --- |
-| **PostgreSQL** (`pg`) | `fuzz/Apex.PgClient.Fuzz` | `connection-string`, `wire-reader`, `text-codec`, `binary-codec`, `array-parser`, `row-decoder`, `scram-auth`, `sql-text`, `wire-session`, `stateful-pool`, `differential` |
-| **MySQL / MariaDB** (`mysql`) | `fuzz/Apex.MySqlClient.Fuzz` | `connection-string`, `packet-reader`, `packets`, `text-codec`, `binary-codec`, `auth-handshake`, `wire-session`, `stateful-pool`, `differential` |
-| **Microsoft SQL Server** (`mssql`) | `fuzz/Apex.MsSqlClient.Fuzz` | `connection-string`, `packet-io`, `prelogin-fedauth`, `token-reader`, `streaming-token-reader`, `type-row-codec`, `query-parser`, `wire-session`, `stateful-pool`, `differential` |
+| **PostgreSQL** (`pg`) | `fuzz/Apex.PgClient.Fuzz` | `connection-string`, `wire-reader`, `text-codec`, `binary-codec`, `array-parser`, `row-decoder`, `scram-auth`, `sql-text`, `wire-session`, `stateful-pool`, `differential`, `adonet`, `submachines`, `pool-chaos` |
+| **MySQL / MariaDB** (`mysql`) | `fuzz/Apex.MySqlClient.Fuzz` | `connection-string`, `packet-reader`, `packets`, `text-codec`, `binary-codec`, `auth-handshake`, `wire-session`, `stateful-pool`, `differential`, `adonet`, `submachines`, `pool-chaos` |
+| **Microsoft SQL Server** (`mssql`) | `fuzz/Apex.MsSqlClient.Fuzz` | `connection-string`, `packet-io`, `prelogin-fedauth`, `token-reader`, `streaming-token-reader`, `type-row-codec`, `query-parser`, `wire-session`, `stateful-pool`, `differential`, `adonet`, `submachines`, `pool-chaos` |
 
 Each project includes:
 - Programmatic seed generation (`--generate-seeds <dir>`) covering valid wire frames, edge cases, and boundary values
 - Protocol-specific libFuzzer dictionaries (`dicts/*.dict`)
 - Standalone crash/corpus replay (`--replay <target> <file-or-dir>`) with uninstrumented IL for clean stack traces
-- Security invariants (password redaction checks across `ToString()` and thrown exceptions)
+- Security invariants (password redaction checks across `ToString()` and thrown exceptions, and MySQL `LOCAL INFILE` zero-exfiltration canary checks when `AllowLoadLocalInfile=false`)
 - Stateful multi-command / cancellation / early-dispose / pool-reuse / protocol-sync sentinel targets (`stateful-pool`)
 - Differential targets (`differential`) comparing connection-string parsers, numeric/decimal codecs, and wire round-trips against `Npgsql`, `MySqlConnector`, and `Microsoft.Data.SqlClient`
+- Full ADO.NET runtime targets (`adonet`) driving `DbConnection`, `DbCommand`, `DbBatch`, `DbDataReader`, `DbTransaction`, and `DbParameter` / `DbType` conversion over synthetic wire streams
+- Protocol sub-machine targets (`submachines`) covering server/streaming cursors (`PgCursor`, `MySqlCursor`, `MsSqlCursor`, `LeaseCursor`), `PgSubscriber` (`LISTEN`/`NOTIFY`), `PgBinaryImporter` (`COPY FROM STDIN BINARY`), MySQL `LOCAL INFILE` (`0xFB`), SQL Server `ENVCHANGE` routing & multi-result tokens, and ADO.NET SQL lexers
+- Multi-task concurrent contention chaos targets (`pool-chaos`) stressing `SqlConnectionPool`, `SqlPipelinePool`, `BoundedOrderedCommandScheduler`, and `MsSqlCommandGate` with deadlock watchdogs and full-capacity slot-leak checks
 
 ## Prerequisites
 

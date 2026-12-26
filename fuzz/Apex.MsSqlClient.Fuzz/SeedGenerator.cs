@@ -19,6 +19,9 @@ internal static class SeedGenerator
         GenerateWireSessionSeeds(Path.Combine(rootDir, "wire-session"));
         GenerateStatefulPoolSeeds(Path.Combine(rootDir, "stateful-pool"));
         GenerateDifferentialSeeds(Path.Combine(rootDir, "differential"));
+        GenerateAdoNetSeeds(Path.Combine(rootDir, "adonet"));
+        GenerateSubmachinesSeeds(Path.Combine(rootDir, "submachines"));
+        GeneratePoolChaosSeeds(Path.Combine(rootDir, "pool-chaos"));
     }
 
     private static void WriteSeed(string dir, string name, ReadOnlySpan<byte> content)
@@ -472,6 +475,198 @@ internal static class SeedGenerator
                 7, 0x39, 0x30, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0D,
                 12, 0x10, 0x27, 0x00, 0x00, 0x00, 0x10, 0x20, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
                 13, 10, 65, 130, 210, 245, 246, 20, 150, 220, 250, 10,
+            ]);
+    }
+
+    private static void GenerateAdoNetSeeds(string dir)
+    {
+        // Format: [header][opCountMod7][op, profile, arg1, arg2]...
+        // op % 10: 0=CmdReader, 1=CmdScalar, 2=CmdNonQuery, 3=Prepared, 4=BatchReader,
+        //          5=BatchNonQuery/Scalar, 6=BatchPrepared, 7=Tx, 8=CancelTimeout, 9=Params+TypeConv
+
+        // 01: Reader across all behaviors & multi-result sets (explicit open)
+        WriteSeed(dir, "01_reader_behaviors_multi.bin",
+            [0x77, 0x02, 0, 2, 0x18, 0x00, 0, 2, 0x19, 0x41, 0, 2, 0x1A, 0x00, 0, 2, 0x1C, 0x00]);
+
+        // 02: Reader over all 24 TDS types (IntN, FloatN, MoneyN, DateTimeN, DecimalN, Xml, Json, Udt) + NBC+PLP
+        WriteSeed(dir, "02_reader_all_types_and_plp.bin",
+            [0x67, 0x01, 0, 3, 0x18, 0x00, 0, 16, 0x18, 0x00, 0, 19, 0x18, 0x00]);
+
+        // 03: Command ExecuteScalar & ExecuteNonQuery (DML fast path, OUTPUT, multi-stmt, named params)
+        WriteSeed(dir, "03_scalar_and_nonquery_routing.bin",
+            [0x57, 0x03, 1, 0, 0x00, 0x00, 2, 4, 0x00, 0x00, 2, 4, 0x01, 0x00, 2, 17, 0x02, 0x00, 2, 17, 0x03, 0x40]);
+
+        // 04: Auto-open connections (autoOpenForCommands: true) across Reader/Scalar/NonQuery/Batch
+        WriteSeed(dir, "04_auto_open_commands.bin",
+            [0xF7, 0x02, 0, 0, 0x18, 0x00, 1, 3, 0x01, 0x00, 2, 4, 0x00, 0x00, 4, 2, 0x02, 0x00]);
+
+        // 05: Prepared command lifecycle: prepare, reuse, CommandText invalidation, type fallback, early conn close
+        WriteSeed(dir, "05_prepared_command_lifecycle.bin",
+            [0x65, 0x02, 3, 0, 0x00, 0x00, 3, 0, 0x0A, 0x40, 3, 0, 0x14, 0x00, 3, 0, 0x20, 0x00]);
+
+        // 06: MsSqlDbBatch ExecuteReaderAsync: multi-command NextResult, mid-batch error, early close, SingleResult
+        WriteSeed(dir, "06_batch_reader_multi_and_err.bin",
+            [0x53, 0x02, 4, 0, 0x62, 0x00, 4, 2, 0x62, 0x05, 4, 0, 0x6B, 0x01, 4, 0, 0x72, 0x42]);
+
+        // 07: MsSqlDbBatch ExecuteNonQueryAsync, ExecuteScalarAsync, empty batch
+        WriteSeed(dir, "07_batch_nonquery_scalar.bin",
+            [0x77, 0x02, 5, 17, 0x00, 0x00, 5, 17, 0x02, 0x00, 5, 0, 0x12, 0x00, 5, 2, 0x13, 0x00]);
+
+        // 08: MsSqlDbBatch PrepareAsync + PreparedBatchState reuse & mutations
+        WriteSeed(dir, "08_batch_prepared_mutations.bin",
+            [0x67, 0x02, 6, 0, 0x00, 0x00, 6, 0, 0x01, 0x00, 6, 0, 0x02, 0x00, 6, 0, 0x03, 0x00]);
+
+        // 09: MsSqlDbTransaction commit, rollback, uncommitted dispose, batch in tx, unsupported isolation
+        WriteSeed(dir, "09_transaction_lifecycle.bin",
+            [0x67, 0x03, 7, 0, 0x00, 0x00, 7, 0, 0x05, 0x00, 7, 0, 0x09, 0x00, 7, 0, 0x0D, 0x00, 7, 6, 0x02, 0x00]);
+
+        // 10: Command Cancel(), Batch Cancel(), CommandTimeout, mid-read attention
+        WriteSeed(dir, "10_cancel_timeout_attention.bin",
+            [0x12, 0x02, 8, 11, 0x00, 0x00, 8, 11, 0x05, 0x02, 8, 11, 0x0A, 0x00, 8, 0, 0x0F, 0x00]);
+
+        // 11: Parameters & ApexDbTypeConverter & ExtractParameterNames (named, Unicode, >128, mixed)
+        WriteSeed(dir, "11_parameters_type_converter.bin",
+            [0x77, 0x03, 9, 0, 0x43, 0x04, 9, 0, 0x45, 0x0C, 9, 0, 0x46, 0x16, 9, 0, 0x47, 0x0F, 9, 0, 0x48, 0x14, (byte)'@', (byte)'p']);
+
+        // 12: Server errors (non-fatal sev 16, mid-result error, deadlock, fatal sev 20, truncation, bad header)
+        WriteSeed(dir, "12_error_translation_and_eviction.bin",
+            [0x44, 0x04, 0, 6, 0x18, 0x00, 0, 7, 0x18, 0x00, 1, 9, 0x00, 0x00, 2, 12, 0x00, 0x00, 0, 14, 0x18, 0x00, 1, 15, 0x00, 0x00]);
+
+        // 13: Small 1-byte chunking + 16-byte server packets across mixed ADO.NET ops
+        WriteSeed(dir, "13_tiny_framing_mixed_ops.bin",
+            [0x00, 0x02, 0, 3, 0x18, 0x00, 3, 16, 0x02, 0x40, 4, 18, 0x62, 0x00, 7, 10, 0x01, 0x00]);
+
+        // 14: Unpooled named parameters + prepared named parameters + GetBytes/GetChars boundaries
+        WriteSeed(dir, "14_unpooled_named_and_getbytes.bin",
+            [0x77, 0x02, 0, 19, 0x19, 0x41, 0, 19, 0x1A, 0x45, 3, 0, 0x02, 0x40, 4, 19, 0x62, 0x42]);
+    }
+
+    private static void GenerateSubmachinesSeeds(string dir)
+    {
+        // Mode 0 (control % 3 == 0): MsSqlCursor & LeaseCursor
+        WriteSeed(dir, "m0_cursor_basic_multipage.bin",
+            [0x00, 0x77, 0x02, 1, 2, 0x05, 2, 3, 4, 0, 3, 0x00, 3, 4, 5, 2, 4, 0x01, 0, 1, 7]);
+        WriteSeed(dir, "m0_cursor_edge_fetch_and_counts.bin",
+            [0x03, 0x11, 0x02, 1, 0, 0x08, 0, 1, 7, 1, 1, 0x03, 2, 3, 7, 1, 6, 0x02, 7, 2, 0]);
+        WriteSeed(dir, "m0_cursor_early_lease_stmt_dispose.bin",
+            [0x06, 0x55, 0x02, 1, 2, 0x20, 3, 3, 3, 1, 2, 0x60, 3, 3, 3, 1, 2, 0xE0, 3, 3, 3]);
+        WriteSeed(dir, "m0_cursor_empty_nbc_errors.bin",
+            [0x00, 0x44, 0x03, 0, 2, 0x00, 3, 3, 3, 4, 3, 0x00, 3, 3, 3, 6, 2, 0x00, 3, 3, 3, 7, 2, 0x00, 3, 3, 3]);
+
+        // Mode 1 (control % 3 == 1): Routing, ResultReader, RETURNVALUE/ENVCHANGE
+        // subMode = (control >> 2) & 3 => control=0x01 (sub0), 0x05 (sub1), 0x09 (sub2), 0x0D (sub3)
+        WriteSeed(dir, "m1_routing_structured_valid.bin",
+            [0x71, 0x63, 0x01, 0x99, 0x05, 11, (byte)'s', (byte)'q', (byte)'l', (byte)'2', (byte)'.', (byte)'d', (byte)'b', (byte)'.', (byte)'l', (byte)'o', (byte)'c']);
+        WriteSeed(dir, "m1_routing_structured_edge.bin",
+            [0x71, 0x7B, 0x08, 0x00, 0x00, 4, (byte)'h', (byte)'o', (byte)'s', (byte)'t', 0x31, 0x99, 0x05, 5, 0x41, 0x00, 0x42, 0x00, 0x43]);
+        WriteSeed(dir, "m1_routing_raw_login.bin",
+            Prepend(0x75, BuildLoginResponseStream(includeRouting: true, includeFedAuthAck: true)));
+        WriteSeed(dir, "m1_result_reader_rich.bin",
+            Prepend(0x79, Prepend(0x07, BuildRichTokenStream())));
+        WriteSeed(dir, "m1_result_reader_nbc_plp.bin",
+            Prepend(0x09, Prepend(0x11, BuildNbcAndPlpStream())));
+        WriteSeed(dir, "m1_result_reader_error_info.bin",
+            Prepend(0x49, Prepend(0x03, BuildErrorAndInfoStream())));
+        WriteSeed(dir, "m1_result_reader_multi_done.bin",
+            Prepend(0x79, Prepend(0x0F, BuildMultiDoneStream())));
+        WriteSeed(dir, "m1_direct_envchange_routing.bin",
+            Prepend(0x0D, BuildRoutingEnvChangeBody("route.sql.internal", 1434).AsSpan(1)));
+        WriteSeed(dir, "m1_direct_returnvalue_handle.bin",
+            Prepend(0x0D, BuildRawReturnValueBody(42)));
+
+        // Mode 2 (control % 3 == 2): TdsQueryParser reuse + SQL Lexer
+        // bit 2 set (0x06, 0x07) => TdsQueryParser reuse; bit 2 clear (0x02) => SQL Lexer
+        WriteSeed(dir, "m2_query_parser_reuse_rich.bin",
+            Prepend(0x3E, [.. BuildRichTokenStream(), .. BuildNbcAndPlpStream()]));
+        WriteSeed(dir, "m2_query_parser_reuse_nonquery.bin",
+            Prepend(0x7F, [.. BuildMultiDoneStream(), .. BuildErrorAndInfoStream()]));
+        WriteSeed(dir, "m2_query_parser_reuse_alltypes.bin",
+            Prepend(0x0E, [.. BuildAllScalarTypesStream(), .. BuildPreparedReturnValueStream(19)]));
+
+        WriteSeed(dir, "m2_lexer_basic_dml.bin",
+            Prepend(0x02, "INSERT INTO [dbo].[t]]1] ([a;b]) VALUES (N'O''Brien; -- not comment')"u8));
+        WriteSeed(dir, "m2_lexer_multi_statement.bin",
+            Prepend(0x02, "UPDATE [t] SET [v] = 1; DELETE FROM [t]"u8));
+        WriteSeed(dir, "m2_lexer_output_and_comments.bin",
+            Prepend(0x02, "-- lead\n/* block */ DELETE FROM [t] OUTPUT deleted.id WHERE id = @id"u8));
+        WriteSeed(dir, "m2_lexer_structured_clean.bin",
+            [0x02, 0x00, 0x00, 0x01, 0x02, 0x01]);
+        WriteSeed(dir, "m2_lexer_structured_single.bin",
+            [0x02, 0x02, 0x01, 0x02, 0x00, 0x01]);
+    }
+
+    private static void GeneratePoolChaosSeeds(string dir)
+    {
+        // Format: [header][poolCfg][workerCountMod5][opsMod6][timeoutMsMod21][workerScripts: workerCount * ops * 3]
+        // 01: 3 workers, MaxSize=1, unlimited queue, mixed queries/readers/streams/leases
+        WriteSeed(dir, "01_high_contention_max1.bin",
+            [
+                0xF7, 0x00, 0x01, 0x02, 0x05,
+                0, 0, 0, 2, 11, 1, 4, 11, 5, 5, 0, 0, 7, 11, 0,
+                1, 5, 1, 3, 2, 1, 6, 0, 0, 8, 11, 1, 9, 11, 2,
+                2, 11, 0, 5, 11, 9, 6, 8, 3, 7, 0, 1, 10, 0, 1,
+            ]);
+
+        // 02: 4 workers, MaxSize=2, WaitQueue=2, AcquisitionTimeout enabled, async yields
+        WriteSeed(dir, "02_waitqueue_and_acq_timeout.bin",
+            [
+                0xC4, 0x19, 0x02, 0x01, 0x00,
+                0, 11, 0, 2, 11, 0, 9, 11, 1, 8, 11, 1,
+                1, 6, 0, 3, 2, 0, 6, 0, 2, 5, 11, 8,
+                2, 9, 0, 4, 11, 1, 7, 11, 3, 0, 0, 1,
+                3, 12, 0, 2, 13, 0, 11, 11, 0, 10, 0, 1,
+            ]);
+
+        // 03: 4 workers, MaxSize=2, Expiration + CleanerTimer + TimeProvider advance + CleanAsync
+        WriteSeed(dir, "03_expiration_cleaner_storm.bin",
+            [
+                0xA3, 0x61, 0x02, 0x01, 0x05,
+                10, 0, 1, 0, 0, 0, 10, 0, 1, 5, 11, 0,
+                2, 11, 1, 10, 0, 1, 6, 0, 1, 7, 11, 1,
+                4, 2, 5, 8, 11, 0, 10, 0, 1, 3, 2, 1,
+                9, 11, 2, 1, 5, 1, 11, 11, 0, 10, 0, 1,
+            ]);
+
+        // 04: Fatal errors (sev 20, truncation, corrupt token, bad header, unexpected tx) under contention
+        WriteSeed(dir, "04_fatal_faults_and_eviction.bin",
+            [
+                0x92, 0x01, 0x02, 0x02, 0x05,
+                0, 9, 0, 2, 12, 0, 3, 13, 0, 4, 14, 0, 0, 15, 0,
+                1, 9, 1, 5, 9, 0, 6, 8, 0, 7, 12, 0, 8, 9, 1,
+                2, 14, 1, 9, 11, 2, 6, 6, 0x81, 0, 0, 0, 10, 0, 0,
+                3, 15, 0, 2, 11, 0xD0, 11, 11, 0, 5, 11, 9, 1, 0, 0,
+            ]);
+
+        // 05: Shared-lease MsSqlCommandGate + early lease disposal with active child readers/cursors/tx
+        WriteSeed(dir, "05_command_gate_and_early_lease_dispose.bin",
+            [
+                0xB5, 0x02, 0x01, 0x02, 0x05,
+                8, 11, 1, 7, 11, 0, 7, 11, 1, 8, 9, 1, 6, 0, 3,
+                8, 2, 0, 5, 11, 8, 7, 2, 2, 11, 11, 0, 8, 12, 1,
+                7, 11, 3, 8, 6, 1, 6, 8, 3, 5, 0, 9, 9, 11, 3,
+            ]);
+
+        // 06: Concurrent pool.DisposeAsync() mid-storm!
+        WriteSeed(dir, "06_concurrent_dispose_mid_storm.bin",
+            [
+                0xD3, 0xB9, 0x03, 0x02, 0x02,
+                0, 11, 0, 2, 11, 1, 8, 11, 1, 5, 11, 0, 6, 0, 0,
+                1, 9, 0, 3, 2, 0, 7, 11, 1, 9, 11, 2, 10, 0, 1,
+                4, 11, 5, 6, 8, 3, 11, 11, 0, 2, 12, 0, 0, 0, 0,
+                5, 11, 8, 8, 2, 0, 7, 0, 3, 9, 11, 1, 3, 13, 0,
+                2, 14, 0, 4, 2, 1, 6, 0, 2, 0, 15, 0, 1, 5, 1,
+            ]);
+
+        // 07: MaximumWaitQueueSize = 0 (immediate wait-queue full rejection under 6 workers, MaxSize=1)
+        WriteSeed(dir, "07_zero_waitqueue_6workers.bin",
+            [
+                0x80, 0x04, 0x04, 0x00, 0x05,
+                0, 0, 0, 2, 11, 0, 5, 0, 0,
+                1, 0, 1, 3, 2, 1, 6, 0, 0,
+                4, 11, 1, 7, 11, 0, 8, 11, 1,
+                9, 11, 2, 10, 0, 1, 11, 11, 0,
+                0, 9, 0, 2, 6, 0, 5, 11, 8,
+                1, 12, 0, 6, 8, 3, 7, 11, 1,
             ]);
     }
 
