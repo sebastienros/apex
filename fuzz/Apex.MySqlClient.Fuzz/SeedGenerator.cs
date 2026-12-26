@@ -35,6 +35,8 @@ internal static class SeedGenerator
         GenerateAdoNetSeeds(Path.Combine(rootDir, "adonet"));
         GenerateSubmachinesSeeds(Path.Combine(rootDir, "submachines"));
         GeneratePoolChaosSeeds(Path.Combine(rootDir, "pool-chaos"));
+        GenerateHandshakeSecuritySeeds(Path.Combine(rootDir, "handshake-security"));
+        GenerateWriterPoolStressSeeds(Path.Combine(rootDir, "writer-pool-stress"));
     }
 
     private static void WriteSeed(string dir, string name, ReadOnlySpan<byte> data)
@@ -935,6 +937,130 @@ internal static class SeedGenerator
         // 10: MaxSize=3, all 12 ops mixed with cleaners, timers, cancellations, and faults
         WriteSeed(dir, "10_full_chaos_mix",
             [0xFA, 0xFC, 0x37, 0x00, 0x20, 0x01, 0x21, 0x09, 0x02, 0x33, 0x28, 0x03, 0x04, 0x24, 0x05, 0x25, 0x2C, 0x02, 0x06, 0x20, 0x41, 0x07, 0x2E, 0x45, 0x08, 0x05, 0x42, 0x09, 0x20, 0x01, 0x0A, 0x07, 0x06, 0x0B, 0x00, 0x05]);
+    }
+
+    private static void GenerateHandshakeSecuritySeeds(string dir)
+    {
+        // Mode 0 (prefix 0x00): Scripted/repeating adversarial auth streams
+        // 01: Endless AuthSwitchRequest (0xFE) loop hitting MaxAuthenticationRounds=8 cap
+        WriteSeed(dir, "01_m0_endless_auth_switch_loop", [0x00, 0x00, 0xC0, 0x81, 0x0C, 0x00]);
+        // 02: Endless AuthFastSuccess (0x01 0x03) loop on caching_sha2_password
+        WriteSeed(dir, "02_m0_endless_fast_success_loop", [0x00, 0x00, 0xC1, 0x81, 0x0D, 0x00]);
+        // 03: Endless AuthFullAuthentication (0x01 0x04) over TLS on caching_sha2_password
+        WriteSeed(dir, "03_m0_endless_full_auth_tls_loop", [0x00, 0x08, 0xC1, 0x81, 0x0E, 0x00]);
+        // 04: Endless 0x01 0x04 + valid RSA PEM loop without TLS (AllowPublicKeyRetrieval=true)
+        WriteSeed(dir, "04_m0_endless_rsa_pem_loop", [0x00, 0x20, 0xC1, 0x81, 0x0F, 0x00]);
+        // 05: Multi-step AuthSwitch + FastSuccess + OK (succeeds cleanly)
+        WriteSeed(dir, "05_m0_switch_to_sha2_fast_ok", [0x00, 0x00, 0xC0, 0x03, 0x01, 0x00, 0x05, 0x00, 0x09, 0x00]);
+        // 06: BearerToken + ClearPassword over TLS + switch attempt to native (must reject!)
+        WriteSeed(dir, "06_m0_bearer_token_downgrade_reject", [0x00, 0x9C, 0xC3, 0x02, 0x00, 0x00, 0x09, 0x00]);
+        // 07: Unencrypted ClearPassword switch attempt (must reject with AuthenticationException & zero canary leak!)
+        WriteSeed(dir, "07_m0_plain_clear_switch_reject", [0x00, 0x10, 0xC0, 0x02, 0x03, 0x00, 0x09, 0x00]);
+        // 08: sha256_password without TLS + preset RSA key + AuthSwitch + unsolicited 0x01 0x04
+        WriteSeed(dir, "08_m0_sha256_preset_rsa_unsolicited", [0x00, 0x43, 0x42, 0x02, 0x06, 0x00, 0x09, 0x00]);
+
+        // Mode 1 (prefix 0x01): Dedicated unsolicited 0x01 0x04 & pinned AuthSwitchRequest matrix
+        // 09: Unsolicited 0x01 0x04 over TLS (!AllowCleartextPassword) on mysql_native_password
+        WriteSeed(dir, "09_m1_unsolicited_0104_native_tls", [0x01, 0x08, 0x00, 0x00]);
+        // 10: Unsolicited 0x01 0x04 over TLS (!AllowCleartextPassword) on sha256_password
+        WriteSeed(dir, "10_m1_unsolicited_0104_sha256_tls", [0x01, 0x09, 0x01, 0x00]);
+        // 11: caching_sha2_password over TLS with 0x01 0x03 -> 0x01 0x04 -> OK
+        WriteSeed(dir, "11_m1_caching_sha2_tls_full_ok", [0x01, 0x0A, 0x16, 0x00]);
+        // 12: Pinned CachingSha2Password + AuthSwitchRequest to mysql_native_password (MUST reject!)
+        WriteSeed(dir, "12_m1_pinned_sha2_downgrade_native", [0x01, 0x03, 0x01, 0x00]);
+        // 13: Pinned Sha256Password + legacy 1-byte [0xFE] switch (defaults to native -> MUST reject!)
+        WriteSeed(dir, "13_m1_pinned_sha256_legacy_fe_switch", [0x01, 0x23, 0x82, 0x00]);
+        // 14: Pinned NativePassword over TLS + AllowCleartext=true + switch to mysql_clear_password (MUST reject!)
+        WriteSeed(dir, "14_m1_pinned_native_clear_switch", [0x01, 0x1B, 0x30, 0x00]);
+        // 15: Pinned CachingSha2Password + AuthSwitchRequest to SAME plugin + OK (MUST succeed!)
+        WriteSeed(dir, "15_m1_pinned_same_plugin_ok", [0x01, 0x03, 0x11, 0x00]);
+        // 16: AuthSwitchRequest to mysql_native_password followed by unsolicited 0x01 0x04 over TLS
+        WriteSeed(dir, "16_m1_switch_native_then_0104_tls", [0x01, 0x0C, 0x00, 0x00]);
+        // 17: Unsolicited 0x01 <valid RSA PEM> when not awaiting public key
+        WriteSeed(dir, "17_m1_unsolicited_pem_reply", [0x01, 0x25, 0x08, 0x00]);
+        // 18: Endless pinned AuthSwitchRequest loop to same plugin
+        WriteSeed(dir, "18_m1_endless_pinned_switch_loop", [0x01, 0x86, 0x02, 0x00]);
+
+        // Mode 2 (prefix 0x02): SessionVariables SQLi/validation & HandleCompletionPacket strict headers
+        // 19: Valid multi-entry SessionVariables + valid OK completion
+        WriteSeed(dir, "19_m2_session_vars_valid_ok", [0x02, 0x01, 0x01, 0x00, 0x00, 0x04]);
+        // 20: SessionVariables SQLi attacks (; SELECT 1, , GLOBAL ..., --, /*, \0, \r\n, \')
+        WriteSeed(dir, "20_m2_session_vars_sqli_attacks", [0x02, 0x01, 0x03, 0x00, 0x10, 0x00, 0x14, 0x02, 0x18, 0x05, 0x1C, 0x0D]);
+        // 21: SessionVariables invalid names + raw fuzzed strings
+        WriteSeed(dir, "21_m2_session_vars_bad_names", [0x02, 0x01, 0x02, 0x01, 0x01, 0x11, 0x01, 0x22, 0x05, (byte)'a', (byte)';', (byte)'b', (byte)'=', (byte)'1', 0x08, (byte)'1', (byte)';', (byte)' ', (byte)'S', (byte)'E', (byte)'L', (byte)'E', (byte)'C']);
+        // 22: HandleCompletionPacket forbidden headers: 0x01, 0x05, 0xFB, empty, 9-byte 0xFE, truncated OK/ERR
+        WriteSeed(dir, "22_m2_completion_bad_header_01", [0x02, 0x01, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x02, 0x00]);
+        WriteSeed(dir, "23_m2_completion_bad_header_05", [0x02, 0x02, 0x00, 0x07, 0x00, 0x05, 0x00, 0x00, 0x02, 0x00]);
+        WriteSeed(dir, "24_m2_completion_long_fe_9bytes", [0x02, 0x01, 0x00, 0x03, 0x00, 0xFE, 0, 0, 2, 0, 0, 0, 0, 0]);
+        WriteSeed(dir, "25_m2_completion_empty_and_fb", [0x02, 0x00, 0x00, 0x05, 0x00, 0xFB, (byte)'/', (byte)'e', (byte)'t', (byte)'c']);
+
+        // Mode 3 (prefix 0x03): End-to-end SslMode.Preferred fallback & AuthenticationProvider once-only oracle
+        // 26: SslMode.Preferred + AllowCleartext=false + AuthProvider + TLS drop -> plaintext fallback (providerCalls MUST == 1!)
+        WriteSeed(dir, "26_m3_preferred_fallback_provider_once", [0x03, 0x10, 0x21]);
+        // 27: SslMode.Preferred + AllowCleartext=true + AuthProvider + TLS garbage -> MUST fail AuthenticationException without fallback!
+        WriteSeed(dir, "27_m3_preferred_cleartext_tls_fail_reject", [0x03, 0x18, 0x02]);
+        // 28: SslMode.Preferred + AllowCleartext=true + AuthProvider + server lacks TLS -> MUST fail AuthenticationException!
+        WriteSeed(dir, "28_m3_preferred_cleartext_no_tls_reject", [0x03, 0x18, 0x00]);
+        // 29: SslMode.Preferred + real TLS handshake + cert callback rejected -> fallback (providerCalls MUST == 1!)
+        WriteSeed(dir, "29_m3_preferred_real_tls_reject_fallback", [0x03, 0x10, 0x53]);
+        // 30: SslMode.Required + real TLS handshake + unsolicited 0x01 0x04 on mysql_native_password
+        WriteSeed(dir, "30_m3_required_real_tls_unsolicited_0104", [0x03, 0x04, 0x1B]);
+    }
+
+    private static void GenerateWriterPoolStressSeeds(string dir)
+    {
+        // Mode 0A (prefix 0x00): MySqlPacketWriter IValueTaskSource contract + sync/async fault/cancel + shrink
+        WriteSeed(dir, "01_m0a_vts_sync_and_async_ok", [0x00, 0x06, 0x00, 0x80, 0x01, 0x04, 1, 2, 3, 4, 0x89, 0x00, 0x8B, 0x02, 0x05, 65, 66, 67, 68, 69, 0x82, 7, 0, 0, 0, 0x05, 0x87, 0x09, 0x03, 1, 2, 3]);
+        WriteSeed(dir, "02_m0a_sync_async_faults_no_stale_leak", [0x00, 0x07, 0x01, 0x90, 0x01, 0x05, 11, 22, 33, 44, 55, 0x98, 0x02, 0x03, 66, 77, 88, 0xA0, 0x03, 0x04, 1, 2, 3, 4, 0xA8, 0x04, 0x02, 9, 8, 0xB0, 0x05, 0x03, 7, 6, 5, 0xC0, 0x06, 0x03, 4, 3, 2]);
+        WriteSeed(dir, "03_m0a_oversized_1mb_shrink_on_ok_and_fail", [0x00, 0x04, 0x01, 0x86, 0x01, 0x96, 0x02, 0xA4, 0x00, 0x83, 0x00, 0x08, 65, 66, 67, 68, 69, 70, 71, 72]);
+
+        // Mode 0B (prefix 0x02): PipeWriter.AsStream() + 0xFFFFFF (16 MiB) split boundary framing
+        WriteSeed(dir, "04_m0b_pipe_writer_backpressure", [0x02, 0x10, 0x04, 0x00, 0x01, 0x08, 1, 2, 3, 4, 5, 6, 7, 8, 0x01, 0x02, 42, 0, 0, 0, 0x03, 0x01, 0x05, 65, 66, 67, 68, 69]);
+        WriteSeed(dir, "05_m0b_split_0xFFFFFF_minus_1", [0x02, 0x0F, 0x01, 0x00, 0x00, 0x02, 1, 2, 0x05, 0x00]);
+        WriteSeed(dir, "06_m0b_split_0xFFFFFF_exact_zero_term", [0x02, 0x2F, 0x01, 0x00, 0x00, 0x02, 1, 2, 0xFE, 0x00]);
+        WriteSeed(dir, "07_m0b_split_0xFFFFFF_plus_k_seq_wrap", [0x02, 0x4F, 0x01, 0x00, 0x00, 0x02, 1, 2, 0xFF, 0x10]);
+        WriteSeed(dir, "08_m0b_split_text_cmd_over_16mib", [0x02, 0x6F, 0x01, 0x00, 0x00, 0x02, 1, 2, 0x00, 0x00]);
+        WriteSeed(dir, "09_m0b_split_16mib_fail_shrinks_buffer", [0x02, 0xAF, 0x01, 0x00, 0x00, 0x02, 1, 2, 0x03, 0x00]);
+
+        // Mode 0C (prefix 0x04): Full MySqlParameterEncoder -> Writer -> Reader -> RowDecoder round-trips
+        // 10: Zero parameters + mismatch + invalid BitArray(65) + unsupported object checks
+        WriteSeed(dir, "10_m0c_params_zero_and_errors", [0x04, 0x38]);
+        // 11: All 33 parameter kinds (including Half, BigInteger, Int128, UInt128, ReadOnlyMemory, DateTimeOffset, char, char[], IPv6, BitArray, JsonDocument/JsonElement, MySqlDecimal >128B)
+        var allTypes = new List<byte> { 0x04, 0x18, 31 }; // 32 params!
+        for (byte k = 0; k < 32; k++)
+        {
+            allTypes.Add(k);
+            allTypes.Add((byte)(k * 17 + 3));
+            allTypes.Add((byte)(k * 31 + 7));
+            allTypes.Add((byte)(k * 7 + 1));
+            allTypes.Add((byte)(k + 11));
+        }
+
+        WriteSeed(dir, "11_m0c_params_all_types_roundtrip", [.. allTypes]);
+        // 12: > 512 parameters crossing the 64-byte stackalloc null bitmap boundary!
+        WriteSeed(dir, "12_m0c_params_513_heap_bitmap", [0x04, 0xC0, 0x03, 0, 1, 2, 3, 4, 5, 6, 7]);
+        // 13: Boundary temporals (TimeSpan.MinValue microsecond-aligned) + MySqlDecimal >128B + Half/Float/Double NaN & -0
+        WriteSeed(dir, "13_m0c_params_edge_boundaries", [0x04, 0x00, 0x05, 12, 0x00, 0x7E, 14, 0x03, 0x02, 27, 0xD0, 0x07, 5, 10, 12, 30, 45, 100, 0, 0, 0, 10, 28, 0x03, 0x00, 31, 64, 1, 0, 1, 1, 32, 1, 42, 0, 0, 0]);
+
+        // Mode 1 (prefix odd: (scenario << 1) | 1): Synthetic SqlConnectionPool<FakeSqlConnection> chaos
+        // 14: Scenario 0 (0x01): Tight inline cancellation around RentAsync (maxWaitQueue=1) + _liveWaiters leak oracle
+        WriteSeed(dir, "14_m1_s0_inline_cancel_live_waiters_q1", [0x01, 0x3C, 0x03, 0x18, 0x20, 0x30, 0x08, 0x10]);
+        WriteSeed(dir, "15_m1_s0_inline_cancel_live_waiters_q2", [0x01, 0x47, 0x02, 0x38, 0x12, 0x24, 0x18]);
+        // 16: Scenario 1 (0x03): Repeated burst enqueue + cancel while slots held busy (head/mid/tail + timeout + unhealthy release)
+        WriteSeed(dir, "16_m1_s1_burst_enqueue_cancel_waves", [0x03, 0x4B, 0x86, 0x00, 0x01, 0x02, 0x03, 0x0B, 0x00, 0x02]);
+        // 17: Scenario 2 (0x05): Concurrent LeasePreparedStatement ops racing stmt.DisposeAsync() after early lease.DisposeAsync()
+        WriteSeed(dir, "17_m1_s2_prepared_stmt_dispose_race", [0x05, 0xFC, 0x40, 0x40, 0x49, 0x52, 0x5B, 0x64, 0x6D, 0x76, 0x7F]);
+        WriteSeed(dir, "18_m1_s2_prepared_stmt_race_max1_sync", [0x05, 0xC8, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]);
+        // 19: Scenario 3 (0x07): Faulting _reusePredicate across RentAsync, RentAfterSlotAsync, CleanAsync, ReturnFastOrAsync
+        WriteSeed(dir, "19_m1_s3_faulting_reuse_predicate_all4", [0x07, 0x1C, 0x55]);
+        WriteSeed(dir, "20_m1_s3_faulting_reuse_pred_first_clean", [0x07, 0x08, 0xAA]);
+        // 21: Scenario 4 (0x09): Overlapping ScheduleClean / CleanAsync + concurrent pool.DisposeAsync() (immediate Size==0!)
+        WriteSeed(dir, "21_m1_s4_overlap_clean_concurrent_dispose", [0x09, 0x7D, 0x00]);
+        WriteSeed(dir, "22_m1_s4_overlap_clean_pred_throw_dispose", [0x09, 0x3B, 0x01]);
+        // 23: Scenario 5 (0x0B): Combined all-in-one synthetic pool chaos (with concurrent DisposeAsync!)
+        WriteSeed(dir, "23_m1_s5_combined_chaos_concurrent_dispose", [0x0B, 0xFF, 0xFA, 0x00, 0x24, 0x14, 0x25, 0x06, 0x27, 0x04, 0x12]);
+        // 24: Scenario 6 (0x0D): Combined all-in-one synthetic pool chaos (no concurrent dispose, faults + wait queue cap)
+        WriteSeed(dir, "24_m1_s6_combined_chaos_faults_q2", [0x0D, 0xDD, 0x3B, 0x24, 0x25, 0x07, 0x20, 0x11, 0x26, 0x04, 0x27]);
     }
 
     private static byte TypeIdx(MySqlType type)

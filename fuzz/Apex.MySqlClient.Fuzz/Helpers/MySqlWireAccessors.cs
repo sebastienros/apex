@@ -73,6 +73,11 @@ internal static class MySqlWireAccessors
         ApexDbDataReader reader,
         CancellationToken cancellationToken);
 
+    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "ValidateOptions")]
+    internal static extern void ValidateOptions(
+        MySqlConnection? ignored,
+        MySqlConnectOptions options);
+
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "ToSqlValue")]
     internal static extern SqlValue ParameterToSqlValue(ApexDbParameter parameter);
 }

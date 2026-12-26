@@ -338,6 +338,9 @@ internal static class PgInternals
     internal static readonly Func<PgConnection, CancellationToken, ValueTask> InitializeAsync =
         CreateInstanceDelegate<Func<PgConnection, CancellationToken, ValueTask>>(typeof(PgConnection), "InitializeAsync");
 
+    internal static readonly Action<PgConnectOptions> ValidateOptions =
+        CreateStaticDelegate<Action<PgConnectOptions>>(typeof(PgConnection), "ValidateOptions");
+
     internal static readonly Func<Stream, PgConnectOptions, PgProxyOptions, CancellationToken, ValueTask> ConnectHttpAsync =
         CreateStaticDelegate<Func<Stream, PgConnectOptions, PgProxyOptions, CancellationToken, ValueTask>>(typeof(PgProxyConnector), "ConnectHttpAsync");
 
@@ -380,7 +383,7 @@ internal static class PgInternals
         SqlAuthenticationMethod authenticationMethod = SqlAuthenticationMethod.Password) =>
         CreateConnection(options, CreateVirtualConnectedSocket(), stream, secure, channelBindingData, authenticationMethod);
 
-    private static Socket CreateVirtualConnectedSocket()
+    internal static Socket CreateVirtualConnectedSocket()
     {
         var socket = (Socket)RuntimeHelpers.GetUninitializedObject(typeof(Socket));
         GC.SuppressFinalize(socket);

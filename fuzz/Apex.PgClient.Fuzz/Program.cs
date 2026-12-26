@@ -23,6 +23,9 @@ internal static class Program
         ("adonet", AdoNetTarget.Run),
         ("submachines", SubmachinesTarget.Run),
         ("pool-chaos", PoolChaosTarget.Run),
+        ("scheduler-chaos", SchedulerChaosTarget.Run),
+        ("ambient-tx-subscriber", AmbientTxSubscriberTarget.Run),
+        ("wire-proxy-security", WireProxySecurityTarget.Run),
     ];
 
     public static int Main(string[] args)

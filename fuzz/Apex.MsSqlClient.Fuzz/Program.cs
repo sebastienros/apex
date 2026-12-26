@@ -22,6 +22,8 @@ internal static class Program
         ("adonet", AdoNetTarget.Run),
         ("submachines", SubmachinesTarget.Run),
         ("pool-chaos", PoolChaosTarget.Run),
+        ("tls-framing-writer", TlsFramingWriterTarget.Run),
+        ("pipeline-pool-azure", PipelinePoolAzureTarget.Run),
     ];
 
     public static int Main(string[] args)

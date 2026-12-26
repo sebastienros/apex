@@ -22,6 +22,9 @@ internal static class SeedGenerator
         GenerateAdoNetSeeds(Path.Combine(rootDir, "adonet"));
         GenerateSubmachinesSeeds(Path.Combine(rootDir, "submachines"));
         GeneratePoolChaosSeeds(Path.Combine(rootDir, "pool-chaos"));
+        GenerateSchedulerChaosSeeds(Path.Combine(rootDir, "scheduler-chaos"));
+        GenerateAmbientTxSubscriberSeeds(Path.Combine(rootDir, "ambient-tx-subscriber"));
+        GenerateWireProxySecuritySeeds(Path.Combine(rootDir, "wire-proxy-security"));
     }
 
     private static void WriteSeeds(string dir, IReadOnlyList<byte[]> seeds)
@@ -738,6 +741,150 @@ internal static class SeedGenerator
             J([1, 0x30, 0x09, 0x11], [4, 0, 5, 0, 0, 8, 5, 12, 6, 0, 4, 8, 5, 16, 3, 2, 7, 0, 0, 9]),
             // 9: Mid-storm SqlPipelinePool.DisposeAsync() racing with PrepareAsync, ReplaceAsync, RepairAsync, and workers!
             J([1, 0x71, 0x18, 0x10], [4, 8, 5, 0, 0, 8, 5, 4, 3, 2, 6, 0, 4, 0, 5, 12, 7, 0]),
+        ];
+
+        WriteSeeds(dir, seeds);
+    }
+
+    private static void GenerateSchedulerChaosSeeds(string dir)
+    {
+        var J = FuzzHelpers.Join;
+
+        List<byte[]> seeds =
+        [
+            // Mode 0: BoundedOrderedCommandScheduler chaos: [0, cfg0, cfg1, cfg2, cfg3, (opByte, timingByte)*]
+            // 0: Tiny inFlight=2, queue=1, flushBatch + abortTransport + CloseAsync, mixed sync/async + barrier + flushBatch
+            J([0, 0x71, 0x25, 0x16, 0x10], [0x02, 0x00, 0x06, 0x07, 0x23, 0x04, 0x02, 0x00, 0x00, 0x05, 0x24, 0x06]),
+            // 1: Tiny inFlight=4, queue=2, sync fatal flush failure + queued/mid-send/mid-receive cancel + concurrent DisposeAsync
+            J([0, 0xf7, 0x15, 0x28, 0x23], [0x02, 0x04, 0x02, 0x03, 0x06, 0x05, 0x22, 0x06, 0x0a, 0x07, 0x42, 0x00]),
+            // 2: Stalling send/receive & stalling goodbye rescued by closeTimeout + abortGracePeriod + abortTransport!
+            J([0, 0x35, 0x15, 0x64, 0x1d], [0x1e, 0x07, 0xe2, 0x00, 0x02, 0x04, 0x01, 0x03]),
+            // 3: Async fatal flush failure + mid-enqueue Fault() + 4 producers hammering queueCapacity=1
+            J([0, 0x30, 0x15, 0x38, 0x32], [0x02, 0x84, 0x02, 0x05, 0x12, 0x06, 0x06, 0x07, 0x02, 0x00, 0x03, 0x04]),
+            // 4: Non-fatal send/receive errors interleaved with valid pipelined commands + strict FIFO verification
+            J([0, 0x57, 0x25, 0x86, 0x00], [0x00, 0x00, 0x08, 0x07, 0x04, 0x00, 0x40, 0x07, 0x0c, 0x00, 0x60, 0x00]),
+            // 5: Direct DisposeAsync racing with concurrent DisposeAsync and pre-cancelled / queued-cancelled tokens
+            J([0, 0xb2, 0x05, 0x1a, 0x23], [0x00, 0x03, 0x02, 0x04, 0x01, 0x05, 0x22, 0x06, 0x10, 0x07, 0x04, 0x04]),
+
+            // Mode 1: LruCache<int, string> differential oracle + AsyncAutoResetEvent stress
+            // 6: capacity=1, default comparer, add/evict/tryget/remove/drain
+            J([1, 0x00], [0, 4, 8, 1, 5, 2, 12, 0, 4, 15, 0, 8]),
+            // 7: capacity=4, custom ModuloIntComparer (colliding keys!), initialSignaled=true, inline Set
+            J([1, 0x7b], [0, 64, 4, 68, 8, 72, 12, 76, 1, 65, 2, 66, 15, 16, 80, 3]),
+            // 8: capacity=8, full lifecycle with repeated DrainValues and concurrent event ping-pong
+            J([1, 0x57], [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 1, 5, 9, 2, 6, 15, 40, 44, 48]),
+
+            // Mode 2: SqlRowPageCollectionBuilder / SqlRowPageBuilder / SqlRowSet / SqlColumnOrdinalMap oracle
+            // 9: retainScratch=false, 2 cycles, 256-row uniform boundary burst + GetScratchSpan + 0-byte rows
+            J([2, 0x02], [1, 0, 5, 0, 3, 2, 16, 3, 2, 128, 1, 8, 0]),
+            // 10: retainScratch=true, 3 cycles, 64 KiB byte boundary + 32 KiB oversized DedicatedPageBytes + Reset/Release
+            J([2, 0x05], [2, 1, 7, 4, 5, 6, 2, 240, 7, 3, 1, 0, 1]),
+            // 11: Multi-cycle Build(columns) vs BuildRowSet + default(SqlColumn) / duplicate / case-sensitive ordinal map
+            J([2, 0x07], [0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 3, 4, 5, 2, 200, 1]),
+        ];
+
+        WriteSeeds(dir, seeds);
+    }
+
+    private static void GenerateAmbientTxSubscriberSeeds(string dir)
+    {
+        var J = FuzzHelpers.Join;
+
+        List<byte[]> seeds =
+        [
+            // Mode 0: Ambient Tx 1PC & 2PC: [0, cfg0, scenario(0..10), cfg2, cfg3]
+            // 0: Clean 1PC Commit + sentinel probe
+            [0, 0x00, 0, 0x00, 0x0f],
+            // 1: Pipelined failing SQL right before Commit() -> PG returns ROLLBACK tag -> MUST throw TransactionAbortedException!
+            [0, 0x00, 1, 0x00, 0x0f],
+            // 2: 2PC (second Prepared) + direct COMMIT returning ROLLBACK tag
+            [0, 0x01, 2, 0x00, 0x0f],
+            // 3: 1PC deferred constraint error on COMMIT -> Aborted (not InDoubt) + pool-ready
+            [0, 0x00, 3, 0x00, 0x00],
+            // 4: 2PC (second ForceRollback) + concurrent rollback race
+            [0, 0x05, 0, 0x40, 0x0f],
+            // 5: Active PgBinaryImporter (COPY) + ambient timeout rollback + commit
+            [0, 0x00, 4, 0x03, 0x0f],
+            [0, 0x00, 4, 0x00, 0x0f],
+            // 6: Open PgRowReader + commit & rollback
+            [0, 0x00, 5, 0x00, 0x0f],
+            [0, 0x00, 5, 0x02, 0x0f],
+            // 7: Pre-wire connection drop (disposed & dead) -> MUST be Aborted (NEVER InDoubt)
+            [0, 0x00, 6, 0x00, 0x00],
+            [0, 0x00, 6, 0x00, 0x01],
+            // 8: Post-wire connection drop after COMMIT -> 1PC InDoubt vs 2PC Aborted
+            [0, 0x00, 7, 0x00, 0x0f],
+            [0, 0x01, 7, 0x00, 0x0f],
+            // 9: Hanging ROLLBACK with bounded 15ms rollbackTimeout -> aborts transport cleanly
+            [0, 0x00, 8, 0x02, 0x05],
+            // 10: Enlistment failure race (tx.Rollback during BEGIN + dead socket cleanup) -> TransactionException not masked!
+            [0, 0x00, 9, 0x00, 0x01],
+            // 11: Guard checks (aborted tx, double enlist, IsolationLevel.Chaos)
+            [0, 0xc0, 10, 0x00, 0x00],
+
+            // Mode 1: PgSubscriber reconnect chaos: [1, cfg0, cfg1, cfg2, ops...]
+            // 12: Real Unix socket connect + Subscribe + push + drop -> ReconnectAsync + re-subscribe + Unsubscribe
+            J([1, 0x02, 0x08, 0x03], [0, 0, 3, 0, 4, 0, 7, 0, 0, 1, 3, 1, 1, 0]),
+            // 13: Exhausted reconnects against nonexistent Unix path -> real SocketException preserved (never ObjectDisposedException!)
+            J([1, 0x31, 0x04, 0x00], [0, 0, 4, 0, 2, 0, 7, 0]),
+            // 14: Concurrent Subscribe/Unsubscribe racing with mid-storm DisposeAsync -> zero SemaphoreSlim ODE!
+            J([1, 0xa2, 0x09, 0x04], [0, 0, 0, 1, 1, 0, 6, 1, 5, 0, 0, 2, 3, 0, 4, 0]),
+            // 15: Throwing reconnectPolicy + FATAL error + reconnect to non-fatal 28P01 server
+            J([1, 0x62, 0x00, 0x02], [0, 0, 5, 0, 7, 0, 0, 1, 2, 0]),
+
+            // Mode 2: PgBinaryImporter mid-write faults + PgTypeRegistry & exotic 1D arrays
+            // 16: Sync IO fault on CopyData #2 + custom codecs + non-zero lower-bound arrays
+            J([2, 0x10, 0x10, 0x03], [0x01, 0x02, 0x03, 0x04, 0x05, 0x06]),
+            // 17: Async IO fault on CopyData #1 (header) + null-returning custom codec
+            J([2, 0x0a, 0x11, 0x03], [0x02, 0x03, 0x04, 0x05, 0x06, 0x07]),
+            // 18: Pre-canceled StartRowAsync/CompleteAsync + built-in OID override + throwing custom codec
+            J([2, 0x15, 0x12, 0x03], [0x05, 0x07, 0x02, 0x03, 0x04]),
+            // 19: Async cancel on CopyData + server recoverable/FATAL/EOF on CompleteAsync
+            J([2, 0x18, 0x13, 0x03], [0x00, 0x01, 0x02, 0x03, 0x04]),
+            J([2, 0x00, 0x14, 0x01], [0x03, 0x04, 0x05, 0x06]),
+            J([2, 0x00, 0x17, 0x03], [0x00, 0x01, 0x02, 0x03, 0x04, 0x05]),
+        ];
+
+        WriteSeeds(dir, seeds);
+    }
+
+    private static void GenerateWireProxySecuritySeeds(string dir)
+    {
+        var J = FuzzHelpers.Join;
+
+        List<byte[]> seeds =
+        [
+            // Mode 0: PgWireWriter fault-injection & rollback invariants: [0, cfg, (op, strA, strB, fault)...]
+            // 0: Seed clean prefix + all control writers failing on NUL & unpaired surrogates -> exact rollback!
+            J([0, 0x3d], [3, 2, 1, 0, 4, 5, 1, 0, 5, 9, 1, 16, 9, 2, 0, 0, 10, 5, 0, 0, 11, 2, 0, 0, 12, 6, 0, 0]),
+            // 1: Batch & ExtendedQuery failing on bad params/codecs + sync/async FlushAsync IO faults -> buffer reset!
+            J([0, 0x2d], [6, 1, 4, 0, 2, 1, 5, 0, 1, 1, 7, 0, 7, 10, 0, 3, 9, 1, 0, 0, 7, 10, 0, 4]),
+            // 2: Huge >1 MiB payload CopyData + huge invalid Prepare -> retained buffer shrinks back <= 1 MiB!
+            J([0, 0x97], [7, 0, 0, 0, 7, 0, 0, 4, 3, 1, 13, 0]),
+            // 3: StartupMessage + Password + SASL + long >64/>256/>2048 strings + pre-canceled/async-canceled flush
+            J([0, 0x3c], [14, 1, 1, 0, 13, 7, 8, 0, 0, 12, 1, 5, 5, 8, 1, 6, 15, 0, 0, 0]),
+
+            // Mode 1: PgProxyConnector request-smuggling & adversarial replies: [1, cfg0, port, vPort, vProxyPort, hostSel, pHostSel, (userSel), (passSel), reply...]
+            // 4: HTTP CONNECT valid host + 200 OK
+            J([1, 0x80, 0, 0, 0, 0, 0], Utf8("HTTP/1.1 200 Connection Established\r\n\r\n")),
+            // 5: HTTP CONNECT with Basic Auth + IPv6 host + 200 OK
+            J([1, 0x8c, 0, 0, 0, 2, 0, 0, 1], Utf8("HTTP/1.1 200 OK\r\nProxy-Agent: test\r\n\r\n")),
+            // 6: HTTP CONNECT CRLF/NUL/space smuggling attempts -> must reject with 0 written bytes!
+            J([1, 0x00, 0, 0, 0, 4, 0], Utf8("HTTP/1.1 200 OK\r\n\r\n")),
+            J([1, 0x00, 0, 0, 0, 6, 0], Utf8("HTTP/1.1 200 OK\r\n\r\n")),
+            J([1, 0x00, 0, 0, 0, 7, 0], Utf8("HTTP/1.1 200 OK\r\n\r\n")),
+            // 7: SOCKS4a valid + embedded NUL in host/user + invalid reply VN != 0
+            J([1, 0x01, 0, 0, 0, 0, 0], [0, 90, 0x15, 0x38, 127, 0, 0, 1]),
+            J([1, 0x05, 0, 0, 0, 6, 0, 6], [0, 90, 0, 0, 0, 0, 0, 0]),
+            J([1, 0x01, 0, 0, 0, 0, 0], [1, 90, 0, 0, 0, 0, 0, 0]),
+            // 8: SOCKS5 no-auth (Username=null) with rogue proxy picking method 2 -> MUST NOT send auth!
+            J([1, 0x0a, 0, 0, 0, 0, 0, 15], [5, 2]),
+            // 9: SOCKS5 with auth + valid RFC 1929 [1,0] + IPv6 reply
+            J([1, 0x0e, 0, 0, 0, 1, 0, 0, 1], [5, 2, 1, 0, 5, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x15, 0x38]),
+            // 10: SOCKS5 with auth + invalid RFC 1929 VER=2 -> MUST reject!
+            J([1, 0x0e, 0, 0, 0, 0, 0, 0, 1], [5, 2, 2, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0x15, 0x38]),
+            // 11: ValidateOptions invalid proxy port >65535 + Unix socket with proxy
+            J([1, 0x82, 0, 3, 4, 14, 0], [5, 0, 5, 0, 0, 1, 127, 0, 0, 1, 0x15, 0x38]),
         ];
 
         WriteSeeds(dir, seeds);

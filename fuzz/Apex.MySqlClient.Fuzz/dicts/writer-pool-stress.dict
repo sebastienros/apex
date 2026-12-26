@@ -1,0 +1,33 @@
+# MySQL Wave 4 writer-pool-stress tokens
+# Mode 0 (writer & parameter encoder) selectors
+"\x00"
+"\x02"
+"\x04"
+"\x06"
+# Mode 0B 16 MiB split gate bytes (lower nibble 0x0F)
+"\x02\x0F"
+"\x02\x2F"
+"\x02\x4F"
+"\x02\x6F"
+"\x02\x8F"
+"\x02\xAF"
+"\x02\xCF"
+"\x02\xEF"
+# Mode 0C 513+ param bitmap boundary & edge values
+"\x04\xC0"
+"\x04\x20"
+"\x04\x18"
+"\x00\x00\x00\x80"
+"\x00\x00\xC0\x7F"
+"\x00\x00\x00\x00\x00\x00\x00\x80"
+"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"
+# Mode 1 (synthetic SqlConnectionPool<T> chaos) scenario selectors
+"\x01"
+"\x03"
+"\x05"
+"\x07"
+"\x09"
+"\x0B"
+"\x0D"
+"\x0F"
+"\xFF\xFF\xFF"
