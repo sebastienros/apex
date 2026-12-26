@@ -1146,26 +1146,35 @@ internal static class WireProxySecurityTarget
 
             if (selMethod == 2)
             {
-                // Verify RFC 1929 auth packet if emitted.
-                if (wOff < written.Length)
+                // Verify RFC 1929 auth packet if emitted; if not emitted, credentials must have been
+                // rejected locally (>255 UTF-8 bytes or invalid UTF-16) before writing to the proxy.
+                if (wOff >= written.Length)
                 {
-                    if (written[wOff] != 1)
+                    if (connectEx is not (ArgumentException or EncoderFallbackException))
                     {
-                        throw new InvalidOperationException($"SOCKS5 RFC1929 AUTH VERSION CORRUPT: {written[wOff]}.");
+                        throw new InvalidOperationException(
+                            $"SOCKS5 RFC1929 AUTH SKIPPED UNEXPECTEDLY: ex={connectEx?.GetType().Name ?? "NONE"}!");
                     }
 
-                    var uLen = written[wOff + 1];
-                    var emittedUser = s_strictUtf8.GetString(written, wOff + 2, uLen);
-                    var pLen = written[wOff + 2 + uLen];
-                    var emittedPass = s_strictUtf8.GetString(written, wOff + 3 + uLen, pLen);
-                    if (!string.Equals(emittedUser, proxy.Username ?? string.Empty, StringComparison.Ordinal) ||
-                        !string.Equals(emittedPass, proxy.Password ?? string.Empty, StringComparison.Ordinal))
-                    {
-                        throw new InvalidOperationException("SOCKS5 RFC1929 CREDENTIALS MISMATCH.");
-                    }
-
-                    wOff += 3 + uLen + pLen;
+                    return;
                 }
+
+                if (written[wOff] != 1)
+                {
+                    throw new InvalidOperationException($"SOCKS5 RFC1929 AUTH VERSION CORRUPT: {written[wOff]}.");
+                }
+
+                var uLen = written[wOff + 1];
+                var emittedUser = s_strictUtf8.GetString(written, wOff + 2, uLen);
+                var pLen = written[wOff + 2 + uLen];
+                var emittedPass = s_strictUtf8.GetString(written, wOff + 3 + uLen, pLen);
+                if (!string.Equals(emittedUser, proxy.Username ?? string.Empty, StringComparison.Ordinal) ||
+                    !string.Equals(emittedPass, proxy.Password ?? string.Empty, StringComparison.Ordinal))
+                {
+                    throw new InvalidOperationException("SOCKS5 RFC1929 CREDENTIALS MISMATCH.");
+                }
+
+                wOff += 3 + uLen + pLen;
 
                 // STRICT INVARIANT: RFC 1929 reply MUST have VER == 1 and STATUS == 0!
                 if (reply.Length < rOff + 2)
