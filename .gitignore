@@ -7,3 +7,10 @@ TestResults/
 *.suo
 .DS_Store
 .playwright-cli/
+fuzz/out/
+fuzz/work/
+fuzz/results/
+crash-*
+timeout-*
+oom-*
+slow-unit-*

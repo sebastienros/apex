@@ -6,6 +6,11 @@
     <Project Path="benchmarks/Apex.Fortunes.Platform/Apex.Fortunes.Platform.csproj" />
     <Project Path="benchmarks/Apex.PipeliningApplication/Apex.PipeliningApplication.csproj" />
   </Folder>
+  <Folder Name="/fuzz/">
+    <Project Path="fuzz/Apex.MsSqlClient.Fuzz/Apex.MsSqlClient.Fuzz.csproj" />
+    <Project Path="fuzz/Apex.MySqlClient.Fuzz/Apex.MySqlClient.Fuzz.csproj" />
+    <Project Path="fuzz/Apex.PgClient.Fuzz/Apex.PgClient.Fuzz.csproj" />
+  </Folder>
   <Folder Name="/src/">
     <Project Path="src/Apex.SqlClient.AdoNet/Apex.SqlClient.AdoNet.csproj" />
     <Project Path="src/Apex.PgClient.AdoNet/Apex.PgClient.AdoNet.csproj" />
